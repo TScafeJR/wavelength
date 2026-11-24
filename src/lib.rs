@@ -41,6 +41,8 @@ pub mod page;
 pub mod paint;
 pub mod report;
 pub mod session;
+pub mod sfnt;
+pub mod shape;
 pub mod style;
 pub mod url;
 
