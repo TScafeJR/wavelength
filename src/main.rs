@@ -57,6 +57,8 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "render" => render(parse_options(arguments)?),
         "compare" => compare(parse_options(arguments)?),
         "browse" => browse(arguments.collect()),
+        "styles" => styles(parse_options(arguments)?),
+        "boxes" => boxes(parse_options(arguments)?),
         "" | "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -131,9 +133,13 @@ fn render(options: Options) -> Result<()> {
     };
     let out = options.out.unwrap_or_else(|| PathBuf::from("render.png"));
     let target = url::from_input(&page.to_string_lossy());
-    Page::fetch(&target, options.viewport)?
-        .render()
-        .save(&out)?;
+    let page = Page::fetch(&target, options.viewport)?;
+    match std::env::var("WAVELENGTH_ENGINE").as_deref() {
+        Ok("old") => page.render(),
+        Ok("full") => page.render_new(true),
+        _ => page.render_new(false),
+    }
+    .save(&out)?;
     println!("wrote {}", out.display());
     Ok(())
 }
@@ -165,5 +171,109 @@ fn compare(options: Options) -> Result<()> {
             )));
         }
     }
+    Ok(())
+}
+
+fn styles(options: Options) -> Result<()> {
+    let target = url::from_input(&options.pages[0].to_string_lossy());
+    let page = Page::fetch(&target, options.viewport)?;
+    let doc = page.document();
+    let mut out = String::from("[");
+    let mut first = true;
+    let mut order = Vec::new();
+    let mut stack = vec![doc.root()];
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        stack.extend(doc.node(id).children.iter().rev());
+    }
+    for id in order {
+        let Some(element) = doc.element(id) else {
+            continue;
+        };
+        let s = &page.tree.styles[id.index()];
+        let c = s.color.to_u8();
+        let bg = s.background_color.resolve(s.color).to_u8();
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&format!(
+            "\n[\"{}\",\"{:?}\",\"{:?}\",{},{},[{},{},{},{}],[{},{},{},{}],\"{:?}\",{},{},{},{},{},{}]",
+            element.name, s.display, s.position, s.font_size, s.font_weight, c[0], c[1], c[2], c[3],
+            bg[0], bg[1], bg[2], bg[3], s.line_height, s.letter_spacing, s.opacity,
+            s.margin_top.map_or("null".to_owned(), |m| m.px.to_string()), s.padding_left.px, s.border_widths()[0], s.flex_grow
+        ));
+    }
+    out.push_str("\n]");
+    println!("{out}");
+    Ok(())
+}
+
+fn boxes(options: Options) -> Result<()> {
+    use std::collections::HashMap;
+    use wavelength::engine::layout::{BoxFragment, Content, Fragment};
+    let target = url::from_input(&options.pages[0].to_string_lossy());
+    let page = Page::fetch(&target, options.viewport)?;
+    let doc = page.document();
+    let mut rects: HashMap<usize, [f64; 4]> = HashMap::new();
+    fn walk(frag: &BoxFragment, rects: &mut HashMap<usize, [f64; 4]>) {
+        if frag.content != Content::Anonymous {
+            let r = [
+                frag.rect.x.to_f64(),
+                frag.rect.y.to_f64(),
+                frag.rect.right().to_f64(),
+                frag.rect.bottom().to_f64(),
+            ];
+            rects
+                .entry(frag.node.index())
+                .and_modify(|u| {
+                    *u = [
+                        u[0].min(r[0]),
+                        u[1].min(r[1]),
+                        u[2].max(r[2]),
+                        u[3].max(r[3]),
+                    ]
+                })
+                .or_insert(r);
+        }
+        for child in &frag.children {
+            if let Fragment::Box(child) = child {
+                walk(child, rects);
+            }
+        }
+    }
+    if let Some(root) = page.fragments() {
+        walk(root, &mut rects);
+    }
+    let mut order = Vec::new();
+    let mut stack = vec![doc.root()];
+    while let Some(id) = stack.pop() {
+        order.push(id);
+        stack.extend(doc.node(id).children.iter().rev());
+    }
+    let mut out = String::from("[");
+    let mut first = true;
+    for id in order {
+        let Some(element) = doc.element(id) else {
+            continue;
+        };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        match rects.get(&id.index()) {
+            Some(r) => out.push_str(&format!(
+                "\n[\"{}\",{},{},{},{}]",
+                element.name,
+                r[0],
+                r[1],
+                r[2] - r[0],
+                r[3] - r[1]
+            )),
+            None => out.push_str(&format!("\n[\"{}\"]", element.name)),
+        }
+    }
+    out.push_str("\n]");
+    println!("{out}");
     Ok(())
 }

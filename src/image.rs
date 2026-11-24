@@ -57,6 +57,16 @@ impl Image {
         }
     }
 
+    /// Replaces every pixel with RGBA bytes of the same dimensions, making them opaque.
+    pub fn copy_rgba(&mut self, rgba: &[u8]) {
+        if rgba.len() == self.pixels.len() {
+            self.pixels.copy_from_slice(rgba);
+            for alpha in self.pixels.iter_mut().skip(3).step_by(4) {
+                *alpha = 255;
+            }
+        }
+    }
+
     /// Writes the image as a PNG file.
     pub fn save(&self, path: &Path) -> Result<()> {
         let file = BufWriter::new(File::create(path)?);

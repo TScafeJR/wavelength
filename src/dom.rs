@@ -8,6 +8,13 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub(crate) usize);
 
+impl NodeId {
+    /// The node's position in the document's arena, which is also its place in document order.
+    pub fn index(self) -> usize {
+        self.0
+    }
+}
+
 /// An element's tag name and attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
@@ -133,6 +140,14 @@ impl Document {
     pub fn find_element(&self, name: &str) -> Option<NodeId> {
         self.ids()
             .find(|&id| self.element(id).is_some_and(|element| element.name == name))
+    }
+
+    /// The content of a text node.
+    pub fn text(&self, id: NodeId) -> Option<&str> {
+        match &self.node(id).data {
+            NodeData::Text(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// The concatenated text of a node and its descendants.

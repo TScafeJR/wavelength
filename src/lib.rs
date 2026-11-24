@@ -25,12 +25,14 @@
 //! assert_eq!(page.render().pixel(8, 8), Some([0, 128, 128, 255]));
 //! ```
 
+pub mod brotli;
 #[cfg(feature = "window")]
 pub mod browse;
 pub mod chrome;
 pub mod css;
 pub mod diff;
 pub mod dom;
+pub mod engine;
 pub mod error;
 pub mod font;
 pub mod html;
@@ -41,8 +43,13 @@ pub mod page;
 pub mod paint;
 pub mod report;
 pub mod session;
+pub mod sfnt;
+pub mod shape;
 pub mod style;
+pub mod units;
 pub mod url;
+pub mod values;
+pub mod woff2;
 
 pub use error::{Error, Result};
 pub use page::{Page, Viewport};

@@ -19,11 +19,39 @@ pub struct Media {
     pub height: f32,
 }
 
-/// A parsed stylesheet.
+/// A parsed stylesheet, or several parsed into one so that their layers share an order.
 #[derive(Debug, Clone, Default)]
 pub struct Stylesheet {
     /// Style rules in source order, including those inside media queries that apply.
     pub rules: Vec<Rule>,
+    /// Cascade layer names in the order they were first declared.
+    pub layers: Vec<String>,
+    /// Custom properties registered with `@property`.
+    pub properties: Vec<RegisteredProperty>,
+    /// The declaration block of each `@font-face` rule.
+    pub font_faces: Vec<Vec<Declaration>>,
+    /// `@keyframes` rules by name: each keyframe's offset from 0 to 1 and its declarations.
+    pub keyframes: Vec<(String, Vec<(f32, Vec<Declaration>)>)>,
+}
+
+/// A custom property registered with `@property`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    /// The property name, including the leading dashes.
+    pub name: String,
+    /// Whether the property inherits.
+    pub inherits: bool,
+    /// The initial value, if one was given.
+    pub initial: Option<String>,
+}
+
+/// One `@container` condition a rule sits inside.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerQuery {
+    /// The container name the query asks for, if any.
+    pub name: Option<String>,
+    /// The condition, such as `(width>=28rem)`, lowercased.
+    pub condition: String,
 }
 
 /// One style rule: a selector list and its declaration block.
@@ -33,6 +61,10 @@ pub struct Rule {
     pub selectors: Vec<Selector>,
     /// Declarations in source order.
     pub declarations: Vec<Declaration>,
+    /// The index into [`Stylesheet::layers`] of the layer the rule is in, if any.
+    pub layer: Option<usize>,
+    /// The container queries around the rule, all of which must hold.
+    pub containers: Vec<ContainerQuery>,
 }
 
 /// A `name: value` pair. The value is kept as written and interpreted by the style pass.
@@ -53,6 +85,23 @@ pub struct Selector {
     compounds: Vec<Compound>,
     /// `combinators[i]` joins `compounds[i]` to `compounds[i + 1]`.
     combinators: Vec<Combinator>,
+    /// The pseudo-element the selector styles, if it ends in one.
+    pseudo_element: Option<PseudoElement>,
+}
+
+/// A pseudo-element a selector can target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    /// `::before`.
+    Before,
+    /// `::after`.
+    After,
+    /// `::placeholder`.
+    Placeholder,
+    /// `::marker`.
+    Marker,
+    /// Any pseudo-element the engine does not render.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +148,10 @@ enum Pseudo {
     Checked,
     Disabled,
     Enabled,
+    /// `:placeholder-shown`.
+    PlaceholderShown,
+    /// `:open`.
+    Open,
     /// `:nth-child(an + b)` and its relatives: the position is counted from
     /// the end when `from_end` is set, and among same-named siblings when `of_type` is.
     Nth {
@@ -115,22 +168,58 @@ enum Pseudo {
     Not(Vec<Selector>),
     /// `:is()` and `:where()`. The flag says whether it counts towards specificity.
     Is(Vec<Selector>, bool),
-    /// Something real browsers understand that never matches here, such as `:hover` or `::before`.
+    /// Something real browsers understand that never matches here, such as `:hover`.
     Never,
+    /// A pseudo-element, which is recorded on the selector and does not restrict the element.
+    Always,
 }
 
 /// Parses a stylesheet. Rules that cannot be understood are skipped.
 pub fn parse(source: &str, media: Media) -> Stylesheet {
-    let mut rules = Vec::new();
-    parse_rules(&strip_comments(source), media, &mut rules);
-    Stylesheet { rules }
+    let mut sheet = Stylesheet::default();
+    parse_into(&mut sheet, source, media);
+    sheet
 }
 
-fn parse_rules(source: &str, media: Media, rules: &mut Vec<Rule>) {
+/// Parses a stylesheet and appends it to `sheet`, sharing its layer order.
+pub fn parse_into(sheet: &mut Stylesheet, source: &str, media: Media) {
+    let scope = Scope {
+        media,
+        layer: None,
+        containers: Vec::new(),
+    };
+    parse_rules(&strip_comments(source), &scope, sheet);
+}
+
+#[derive(Clone)]
+struct Scope {
+    media: Media,
+    layer: Option<usize>,
+    containers: Vec<ContainerQuery>,
+}
+
+fn layer_index(sheet: &mut Stylesheet, name: &str) -> usize {
+    match sheet.layers.iter().position(|layer| layer == name) {
+        Some(index) => index,
+        None => {
+            sheet.layers.push(name.to_owned());
+            sheet.layers.len() - 1
+        }
+    }
+}
+
+fn parse_rules(source: &str, scope: &Scope, sheet: &mut Stylesheet) {
     let mut rest = source;
     while let Some(stop) = find_top_level(rest, &['{', ';']) {
         if rest.as_bytes()[stop] == b';' {
             // A statement at-rule such as `@import`, or stray text.
+            let statement = rest[..stop].trim();
+            if let Some(names) = statement.strip_prefix("@layer") {
+                for name in names.split(',') {
+                    let full = qualified_layer(sheet, scope.layer, name.trim());
+                    layer_index(sheet, &full);
+                }
+            }
             rest = &rest[stop + 1..];
             continue;
         }
@@ -140,22 +229,167 @@ fn parse_rules(source: &str, media: Media, rules: &mut Vec<Rule>) {
         rest = rest.get(block_end + 1..).unwrap_or_default();
 
         if let Some(at_rule) = prelude.strip_prefix('@') {
-            let (name, condition) = at_rule
-                .split_once(|c: char| c.is_whitespace())
-                .unwrap_or((at_rule, ""));
+            let split = at_rule
+                .find(|c: char| c.is_whitespace() || c == '(')
+                .unwrap_or(at_rule.len());
+            let (name, condition) = (&at_rule[..split], at_rule[split..].trim());
             match name.to_ascii_lowercase().as_str() {
-                "media" if media.matches(condition) => parse_rules(block, media, rules),
-                // Cascade layers are flattened: their rules apply in source order.
-                "layer" => parse_rules(block, media, rules),
+                "media" if scope.media.matches(condition) => parse_rules(block, scope, sheet),
+                "supports" if supports(&condition.to_ascii_lowercase()) => {
+                    parse_rules(block, scope, sheet);
+                }
+                "layer" => {
+                    let name = if condition.is_empty() {
+                        format!("<anonymous {}>", sheet.layers.len())
+                    } else {
+                        condition.to_owned()
+                    };
+                    let full = qualified_layer(sheet, scope.layer, &name);
+                    let inner = Scope {
+                        layer: Some(layer_index(sheet, &full)),
+                        ..scope.clone()
+                    };
+                    parse_rules(block, &inner, sheet);
+                }
+                "container" => {
+                    let condition = condition.to_ascii_lowercase();
+                    let open = condition.find('(').unwrap_or(condition.len());
+                    let name = condition[..open].trim();
+                    let mut inner = scope.clone();
+                    inner.containers.push(ContainerQuery {
+                        name: (!name.is_empty()).then(|| name.replace('\\', "")),
+                        condition: condition[open..].trim().to_owned(),
+                    });
+                    parse_rules(block, &inner, sheet);
+                }
+                "property" => {
+                    let declarations = parse_declarations(block);
+                    let find = |name: &str| {
+                        declarations
+                            .iter()
+                            .find(|declaration| declaration.name == name)
+                            .map(|declaration| declaration.value.as_str())
+                    };
+                    sheet.properties.push(RegisteredProperty {
+                        name: condition.to_owned(),
+                        inherits: find("inherits") != Some("false"),
+                        initial: find("initial-value").map(str::to_owned),
+                    });
+                }
+                "font-face" => sheet.font_faces.push(parse_declarations(block)),
+                "keyframes" | "-webkit-keyframes" => {
+                    sheet
+                        .keyframes
+                        .push((condition.to_ascii_lowercase(), parse_keyframes(block)));
+                }
                 _ => {}
             }
         } else if let Some(selectors) = parse_selector_list(prelude) {
-            rules.push(Rule {
+            sheet.rules.push(Rule {
                 selectors,
                 declarations: parse_declarations(block),
+                layer: scope.layer,
+                containers: scope.containers.clone(),
             });
         }
     }
+}
+
+fn qualified_layer(sheet: &Stylesheet, parent: Option<usize>, name: &str) -> String {
+    match parent {
+        Some(parent) => format!("{}.{name}", sheet.layers[parent]),
+        None => name.to_owned(),
+    }
+}
+
+fn parse_keyframes(block: &str) -> Vec<(f32, Vec<Declaration>)> {
+    let mut frames = Vec::new();
+    let mut rest = block;
+    while let Some(open) = find_top_level(rest, &['{']) {
+        let end = matching_brace(&rest[open..]).map_or(rest.len(), |end| open + end);
+        let declarations = parse_declarations(&rest[open + 1..end]);
+        for selector in rest[..open].split(',') {
+            let offset = match selector.trim().to_ascii_lowercase().as_str() {
+                "from" => Some(0.0),
+                "to" => Some(1.0),
+                other => other
+                    .strip_suffix('%')
+                    .and_then(|percent| percent.parse::<f32>().ok())
+                    .map(|percent| percent / 100.0),
+            };
+            if let Some(offset) = offset {
+                frames.push((offset, declarations.clone()));
+            }
+        }
+        rest = rest.get(end + 1..).unwrap_or_default();
+    }
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    frames
+}
+
+/// Whether an `@supports` condition holds, answering as Chrome would.
+fn supports(condition: &str) -> bool {
+    let condition = condition.trim();
+    if let Some(rest) = condition.strip_prefix("not") {
+        let rest = rest.trim();
+        if rest.starts_with('(') {
+            return !supports(rest);
+        }
+    }
+    // Split on top-level `and` / `or`.
+    let mut parts = Vec::new();
+    let mut operators = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    let bytes = condition.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 => {
+                for (word, operator) in [(" and ", true), (" or ", false)] {
+                    if condition[index..].starts_with(word) {
+                        parts.push(&condition[start..index]);
+                        operators.push(operator);
+                        start = index + word.len();
+                        index = start - 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(&condition[start..]);
+    if parts.len() > 1 {
+        let mut result = supports(parts[0]);
+        for (part, is_and) in parts[1..].iter().zip(operators) {
+            let value = supports(part);
+            result = if is_and {
+                result && value
+            } else {
+                result || value
+            };
+        }
+        return result;
+    }
+    let Some(inner) = condition
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let inner = inner.trim();
+    if inner.starts_with('(') || inner.starts_with("not") {
+        return supports(inner);
+    }
+    let (name, value) = inner.split_once(':').unwrap_or((inner, ""));
+    let (name, value) = (name.trim(), value.trim());
+    const UNSUPPORTED: &[&str] = &["margin-trim", "-webkit-hyphens"];
+    !(name.starts_with("-moz-")
+        || UNSUPPORTED.contains(&name)
+        || value.contains("-apple-")
+        || value.is_empty())
 }
 
 /// Parses a comma-separated selector list. Returns `None` if any selector in it is invalid.
@@ -387,6 +621,7 @@ fn is_identifier_character(character: char) -> bool {
 struct SelectorParser<'a> {
     text: &'a str,
     position: usize,
+    pseudo_element: Option<PseudoElement>,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -457,6 +692,7 @@ impl<'a> SelectorParser<'a> {
         Some(Selector {
             compounds,
             combinators,
+            pseudo_element: self.pseudo_element,
         })
     }
 
@@ -509,8 +745,19 @@ impl<'a> SelectorParser<'a> {
         } else {
             None
         };
-        if is_element {
-            return Some(Pseudo::Never);
+        let legacy_element = matches!(
+            name.as_str(),
+            "before" | "after" | "first-line" | "first-letter"
+        );
+        if is_element || legacy_element {
+            self.pseudo_element = Some(match name.as_str() {
+                "before" => PseudoElement::Before,
+                "after" => PseudoElement::After,
+                "placeholder" => PseudoElement::Placeholder,
+                "marker" => PseudoElement::Marker,
+                _ => PseudoElement::Other,
+            });
+            return Some(Pseudo::Always);
         }
         let nth = |from_end, of_type| {
             let (step, offset) = parse_nth(argument?)?;
@@ -534,6 +781,8 @@ impl<'a> SelectorParser<'a> {
             "checked" => Pseudo::Checked,
             "disabled" => Pseudo::Disabled,
             "enabled" => Pseudo::Enabled,
+            "placeholder-shown" => Pseudo::PlaceholderShown,
+            "open" => Pseudo::Open,
             "first-child" => edge(false, false),
             "last-child" => edge(true, false),
             "first-of-type" => edge(false, true),
@@ -639,7 +888,11 @@ impl Selector {
     /// Parses one complex selector. Returns `None` if it is not valid.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        let mut parser = SelectorParser { text, position: 0 };
+        let mut parser = SelectorParser {
+            text,
+            position: 0,
+            pseudo_element: None,
+        };
         let selector = parser.complex()?;
         (parser.position == text.len()).then_some(selector)
     }
@@ -653,9 +906,29 @@ impl Selector {
             .fold((0, 0, 0), add)
     }
 
-    /// Whether the selector matches the given node.
+    /// Whether the selector matches the given node itself, not one of its pseudo-elements.
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
+        self.pseudo_element.is_none() && self.matches_from(doc, node, self.compounds.len() - 1)
+    }
+
+    /// Whether the selector matches the node, ignoring any pseudo-element it targets.
+    pub fn matches_origin(&self, doc: &Document, node: NodeId) -> bool {
         self.matches_from(doc, node, self.compounds.len() - 1)
+    }
+
+    /// The pseudo-element the selector targets, if any.
+    pub fn pseudo_element(&self) -> Option<PseudoElement> {
+        self.pseudo_element
+    }
+
+    /// The id, class and tag the subject compound requires, used to index rules.
+    pub fn subject_keys(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        let subject = &self.compounds[self.compounds.len() - 1];
+        (
+            subject.id.as_deref(),
+            subject.classes.first().map(String::as_str),
+            subject.tag.as_deref(),
+        )
     }
 
     /// Whether compound `index` matches `node` and everything to its left matches around it.
@@ -712,6 +985,7 @@ impl Compound {
                     specificity = (specificity.0 + a, specificity.1 + b, specificity.2 + c);
                 }
                 Pseudo::Is(_, false) => {}
+                Pseudo::Always => specificity.2 += 1,
                 _ => specificity.1 += 1,
             }
         }
@@ -780,6 +1054,14 @@ impl Pseudo {
         };
         match self {
             Self::Never => false,
+            Self::Always => true,
+            Self::PlaceholderShown => {
+                matches!(element.name.as_str(), "input" | "textarea")
+                    && element.attribute("placeholder").is_some()
+                    && element.attribute("value").is_none_or(str::is_empty)
+                    && doc.node(node).children.is_empty()
+            }
+            Self::Open => element.attribute("open").is_some(),
             Self::Root => doc.node(node).parent == Some(doc.root()),
             Self::Empty => doc.node(node).children.is_empty(),
             Self::Link => {
@@ -910,6 +1192,9 @@ mod tests {
                 .collect()
         };
         assert_eq!(widths(DESKTOP), ["1px", "4px", "6px", "7px", "8px"]);
+        let sheet = parse(css, DESKTOP);
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert_eq!(sheet.rules[3].layer, Some(0));
         let phone = Media {
             width: 400.0,
             height: 800.0,
@@ -932,7 +1217,7 @@ mod tests {
         assert_eq!(specificity("div"), Some((0, 0, 1)));
         assert_eq!(specificity("div.a.b"), Some((0, 2, 1)));
         assert_eq!(specificity("#x .a > div + p"), Some((1, 1, 2)));
-        assert_eq!(specificity("a[href]:hover::before"), Some((0, 3, 1)));
+        assert_eq!(specificity("a[href]:hover::before"), Some((0, 2, 2)));
         assert_eq!(specificity("li:not(.a, #b):first-child"), Some((1, 1, 1)));
         assert_eq!(specificity(":where(#a) :is(.b, p)"), Some((0, 1, 0)));
         assert_eq!(specificity(""), None);

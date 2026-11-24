@@ -10,6 +10,9 @@
 use std::collections::HashMap;
 
 use crate::dom::{Document, NodeId};
+use crate::engine::cascade::StyleEngine;
+use crate::engine::layout::{BoxFragment, Layout as BoxLayout};
+use crate::engine::text::{FontContext, WebFont, parse_font_face};
 use crate::error::{Error, Result};
 use crate::font::Fonts;
 use crate::image::Image;
@@ -50,6 +53,10 @@ pub struct Page {
     /// Text typed into form fields.
     values: HashMap<NodeId, String>,
     focused: Option<NodeId>,
+    /// Styles from the new engine.
+    pub tree: crate::engine::cascade::StyleTree,
+    fonts: std::rc::Rc<FontContext>,
+    fragments: Option<BoxFragment>,
 }
 
 impl Page {
@@ -77,23 +84,51 @@ impl Page {
         let document = html::parse(html);
         let mut stylesheets = HashMap::new();
         let mut images = HashMap::new();
+        let mut web_fonts = Vec::new();
+        let mut load_fonts =
+            |css: &str, base: &str, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>| {
+                for (family, weight, italic, ranges, target) in font_faces(css, base) {
+                    if let Some(data) = loader(&target) {
+                        web_fonts.push(WebFont {
+                            family,
+                            weight,
+                            italic,
+                            ranges,
+                            data: std::rc::Rc::new(data),
+                        });
+                    }
+                }
+            };
+        for id in document.ids() {
+            if document
+                .element(id)
+                .is_some_and(|element| element.name == "style")
+            {
+                load_fonts(&document.text_content(id), base_url, loader);
+            }
+        }
         for (id, is_stylesheet, resource) in resource_references(&document, base_url) {
             let Some(bytes) = loader(&resource) else {
                 continue;
             };
             if is_stylesheet {
-                stylesheets.insert(id, String::from_utf8_lossy(&bytes).into_owned());
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                load_fonts(&text, &resource, loader);
+                stylesheets.insert(id, text);
             } else if let Ok(picture) = Image::decode(&bytes) {
                 images.insert(id, picture);
             }
         }
-        Self::build(
+        let mut page = Self::build(
             document,
             Some(base_url.to_owned()),
             viewport,
             stylesheets,
             images,
-        )
+        );
+        page.fonts = std::rc::Rc::new(FontContext::new(&web_fonts));
+        page.relayout();
+        page
     }
 
     /// Fetches the page at `target` and everything it refers to.
@@ -102,7 +137,37 @@ impl Page {
     pub fn fetch(target: &str, viewport: Viewport) -> Result<Self> {
         let response = net::fetch(target)?;
         let html = response.text();
-        let fetched = net::fetch_all(&Self::resource_urls(&html, &response.url));
+        let mut fetched = net::fetch_all(&Self::resource_urls(&html, &response.url));
+        // Fonts are only known once the stylesheets that name them have arrived.
+        let mut font_urls: Vec<String> = Vec::new();
+        let mut note = |css: &str, base: &str| {
+            for (.., target) in font_faces(css, base) {
+                if !font_urls.contains(&target) {
+                    font_urls.push(target);
+                }
+            }
+        };
+        for (target, body) in &fetched {
+            if let Some(body) = body
+                && !body.contains(&0)
+                && target
+                    .split(['?', '#'])
+                    .next()
+                    .is_some_and(|path| !path.ends_with(".png"))
+            {
+                note(&String::from_utf8_lossy(body), target);
+            }
+        }
+        let parsed = html::parse(&html);
+        for id in parsed.ids() {
+            if parsed
+                .element(id)
+                .is_some_and(|element| element.name == "style")
+            {
+                note(&parsed.text_content(id), &response.url);
+            }
+        }
+        fetched.extend(net::fetch_all(&font_urls));
         let mut loader = |resource: &str| fetched.get(resource).cloned().flatten();
         Ok(Self::open(&html, &response.url, viewport, &mut loader))
     }
@@ -139,6 +204,9 @@ impl Page {
             images,
             values: HashMap::new(),
             focused: None,
+            tree: Default::default(),
+            fonts: std::rc::Rc::new(FontContext::new(&[])),
+            fragments: None,
         };
         page.relayout();
         page
@@ -159,6 +227,72 @@ impl Page {
             focused: self.focused,
         };
         self.layout = layout::layout(context, self.viewport.width as f32);
+
+        // The new engine. Container queries need sizes from a previous pass.
+        let size = (self.viewport.width as f32, self.viewport.height as f32);
+        let engine = StyleEngine::new(&self.document, &self.stylesheets, size);
+        let mut containers = HashMap::new();
+        for _ in 0..4 {
+            self.tree = engine.compute(&self.document, &containers);
+            let layout = BoxLayout::new(
+                &self.document,
+                &self.tree,
+                &self.fonts,
+                (self.viewport.width, self.viewport.height),
+                &image_sizes,
+                &self.values,
+            );
+            self.fragments = layout.run();
+            let measured = layout.containers.take();
+            if measured == containers {
+                break;
+            }
+            containers = measured;
+        }
+    }
+
+    /// Paints with the new engine: the viewport, or the whole page when `full` is set.
+    pub fn render_new(&self, full: bool) -> Image {
+        let scene = crate::engine::paint::Scene {
+            doc: &self.document,
+            tree: &self.tree,
+            fonts: &self.fonts,
+            images: &self.images,
+            root: self.fragments.as_ref(),
+        };
+        let height = if full {
+            fn bottom(frag: &BoxFragment) -> i32 {
+                let own = frag.rect.bottom().ceil();
+                frag.children
+                    .iter()
+                    .filter_map(|child| match child {
+                        crate::engine::layout::Fragment::Box(child)
+                            if !child.style.overflow_y.clips() || true =>
+                        {
+                            Some(bottom(child))
+                        }
+                        _ => None,
+                    })
+                    .fold(own, i32::max)
+            }
+            self.fragments
+                .as_ref()
+                .map_or(0, |root| {
+                    root.rect
+                        .bottom()
+                        .ceil()
+                        .max(bottom(root).min(root.rect.bottom().ceil()))
+                })
+                .max(self.viewport.height as i32) as u32
+        } else {
+            self.viewport.height
+        };
+        crate::engine::paint::paint(&scene, self.viewport.width, height, 0.0)
+    }
+
+    /// The root of the fragment tree, or `None` if the page generates no boxes.
+    pub fn fragments(&self) -> Option<&BoxFragment> {
+        self.fragments.as_ref()
     }
 
     /// The document tree.
@@ -545,4 +679,30 @@ mod tests {
         );
         Ok(())
     }
+}
+
+/// The `@font-face` rules of a stylesheet, with their URLs made absolute.
+#[allow(
+    clippy::type_complexity,
+    reason = "a one-off tuple of font descriptors"
+)]
+fn font_faces(
+    css_text: &str,
+    base: &str,
+) -> Vec<(String, (f32, f32), bool, Vec<(u32, u32)>, String)> {
+    if !css_text.contains("@font-face") {
+        return Vec::new();
+    }
+    let media = css::Media {
+        width: 1024.0,
+        height: 768.0,
+    };
+    css::parse(css_text, media)
+        .font_faces
+        .iter()
+        .filter_map(|declarations| {
+            let (family, weight, italic, ranges, target) = parse_font_face(declarations)?;
+            Some((family, weight, italic, ranges, url::resolve(base, &target)?))
+        })
+        .collect()
 }
