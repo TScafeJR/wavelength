@@ -37,7 +37,7 @@ impl Layout<'_> {
         let mut items = Vec::new();
         let mut out_of_flow = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
-        let mut flush = |run: &mut Vec<NodeId>, items: &mut Vec<ItemKind>| {
+        let flush = |run: &mut Vec<NodeId>, items: &mut Vec<ItemKind>| {
             let blank = run.iter().all(|&text| {
                 self.doc
                     .text(text)
@@ -477,7 +477,7 @@ impl Layout<'_> {
                         .max(item.min)
                         .max(extra);
                     violation += bounded - target;
-                    clamped.push((index, (bounded.0 - target.0).signum() as i8));
+                    clamped.push((index, bounded.cmp(&target) as i8));
                     item.main = bounded;
                 }
                 for (index, direction) in clamped {
@@ -616,11 +616,15 @@ impl Layout<'_> {
                 })
                 .sum();
             let (mut cursor, mut between) = (Lu::ZERO, Lu::ZERO);
+            // Space-between offsets come from the running total, so their rounding never adds up.
+            let mut space_between: Option<i32> = None;
             if auto_margins == 0 || free.0 <= 0 {
                 match style.justify_content {
                     Align::Center => cursor = free / 2,
                     Align::End => cursor = free,
-                    Align::SpaceBetween if count > 1 && free.0 > 0 => between = free / (count - 1),
+                    Align::SpaceBetween if count > 1 && free.0 > 0 => {
+                        space_between = Some(count - 1)
+                    }
                     Align::SpaceAround if free.0 > 0 => {
                         between = free / count;
                         cursor = between / 2;
@@ -637,7 +641,7 @@ impl Layout<'_> {
             } else {
                 Lu::ZERO
             };
-            for item in &mut items[line.0..line.1] {
+            for (placed, item) in items[line.0..line.1].iter_mut().enumerate() {
                 let (start, end) = if column { (0, 2) } else { (3, 1) };
                 let (margin_start, margin_end) = if column {
                     (item.margin.top, item.margin.bottom)
@@ -647,7 +651,14 @@ impl Layout<'_> {
                 if item.model.margin[start].is_none() {
                     cursor += auto_share;
                 }
-                item.main_pos = cursor + margin_start;
+                let spread = match space_between {
+                    Some(gaps) => {
+                        let scaled = i64::from(free.0) * placed as i64 * 2 / i64::from(gaps);
+                        Lu(((scaled + 1) / 2) as i32)
+                    }
+                    None => Lu::ZERO,
+                };
+                item.main_pos = cursor + margin_start + spread;
                 cursor += margin_start + item.main + margin_end + main_gap + between;
                 if item.model.margin[end].is_none() {
                     cursor += auto_share;

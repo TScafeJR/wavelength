@@ -3,6 +3,8 @@
 //!
 //! Nothing here is written to disk, so a session's history ends with it.
 
+use std::time::{Duration, SystemTime};
+
 /// One tab's back and forward list.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct History {
@@ -65,40 +67,10 @@ pub struct Visit {
     pub url: String,
     /// The page's title, or an empty string if it had none.
     pub title: String,
-}
-
-/// Builds the history page: every visit of the session as a link, newest first.
-pub fn history_page(visits: &[Visit]) -> String {
-    let mut html = String::from(
-        "<!doctype html><title>History</title>
-<style>
-  :root { --ink: #1f2330; --muted: #6a7080; --line: #e2e5ec; }
-  body { margin: 0; background: #f3f4f8; color: var(--ink); font: 15px/1.5 sans-serif; }
-  main { max-width: 720px; margin: 0 auto; padding: 44px 20px; }
-  h1 { font-size: 26px; margin: 0 0 4px; }
-  p { margin: 0 0 20px; }
-  .muted { color: var(--muted); }
-  .visit { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; margin-bottom: 8px; }
-  .visit a { color: var(--ink); text-decoration: none; font-weight: 700; }
-  .address { color: var(--muted); font-size: 12px; }
-</style>
-<main>
-<h1>History</h1>
-<p class=muted>Pages opened since this window started, newest first. Nothing is saved when you quit.</p>
-",
-    );
-    if visits.is_empty() {
-        html.push_str("<p>No pages have been visited yet.</p>");
-    }
-    for visit in visits.iter().rev() {
-        let (url, title) = (escape(&visit.url), escape(&visit.title));
-        let label = if title.is_empty() { &url } else { &title };
-        html.push_str(&format!(
-            "<div class=visit><a href=\"{url}\">{label}</a><div class=address>{url}</div></div>\n"
-        ));
-    }
-    html.push_str("</main>");
-    html
+    /// How long it took to load.
+    pub took: Duration,
+    /// When it was loaded.
+    pub at: SystemTime,
 }
 
 /// Escapes text for use in HTML content and double-quoted attributes.
@@ -158,28 +130,5 @@ mod tests {
         history.visit("a");
         history.visit("a");
         assert!(!history.can_go_back());
-    }
-
-    #[test]
-    fn the_history_page_lists_visits_newest_first_and_escapes_them() {
-        let visits = [
-            Visit {
-                url: "https://example.com/?a=1&b=2".to_owned(),
-                title: "First <page>".to_owned(),
-            },
-            Visit {
-                url: "https://second.example/".to_owned(),
-                title: String::new(),
-            },
-        ];
-        let html = history_page(&visits);
-        let first = html.find("First &lt;page&gt;");
-        let second = html.find(">https://second.example/</a>");
-        assert!(
-            first.is_some() && second.is_some() && second < first,
-            "{html}"
-        );
-        assert!(html.contains("href=\"https://example.com/?a=1&amp;b=2\""));
-        assert!(history_page(&[]).contains("No pages have been visited yet."));
     }
 }

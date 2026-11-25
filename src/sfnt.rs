@@ -113,6 +113,10 @@ pub struct FontNames {
 /// are magnitudes.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FaceMetrics {
+    /// The average width of a character, from `OS/2`.
+    pub average_width: f32,
+    /// How wide the box around all glyphs is, from `head`.
+    pub widest: f32,
     /// `hhea` ascender.
     pub hhea_ascender: f32,
     /// `hhea` descender, normally negative.
@@ -185,6 +189,53 @@ pub enum PathCommand {
 }
 
 impl Outline {
+    /// Makes every stroke thicker by `amount`, half of it on either side.
+    pub fn embolden(&mut self, amount: f32) {
+        // Twice the area; which way the outside runs decides which side is out.
+        let area: f32 = self
+            .contours
+            .iter()
+            .flat_map(|contour| {
+                let next = contour.iter().cycle().skip(1);
+                contour.iter().zip(next).map(|(a, b)| a.x * b.y - b.x * a.y)
+            })
+            .sum();
+        let half = amount / 2.0 * if area < 0.0 { 1.0 } else { -1.0 };
+        for contour in &mut self.contours {
+            let points: Vec<(f32, f32)> = contour.iter().map(|p| (p.x, p.y)).collect();
+            let count = points.len();
+            let toward = |from: (f32, f32), to: (f32, f32)| {
+                let (x, y) = (to.0 - from.0, to.1 - from.1);
+                let length = (x * x + y * y).sqrt();
+                (length > 0.0).then(|| (x / length, y / length, length))
+            };
+            for (index, point) in contour.iter_mut().enumerate() {
+                let at = points[index];
+                // Points on top of each other turn together.
+                let before =
+                    (1..count).find_map(|back| toward(points[(index + count - back) % count], at));
+                let after = (1..count).find_map(|on| toward(at, points[(index + on) % count]));
+                let (Some(before), Some(after)) = (before, after) else {
+                    continue;
+                };
+                let along = before.0 * after.0 + before.1 * after.1;
+                if along <= -0.9375 {
+                    continue;
+                }
+                let spread = along + 1.0;
+                let shift = (-(before.1 + after.1), before.0 + after.0);
+                let turn = (before.0 * after.1 - before.1 * after.0).max(0.0);
+                let shortest = before.2.min(after.2);
+                let factor = match half.abs() * turn <= shortest * spread {
+                    true => half / spread,
+                    false => half.signum() * shortest / turn,
+                };
+                point.x += shift.0 * factor;
+                point.y += shift.1 * factor;
+            }
+        }
+    }
+
     /// Whether the glyph draws nothing.
     pub fn is_empty(&self) -> bool {
         self.contours.is_empty()
@@ -703,7 +754,10 @@ impl Face {
         let post = self.file.bytes(b"post");
         let var = |tag: &[u8; 4]| self.metric_delta(tag);
         let has_heights = os2.u16(0) >= 2 && os2.0.len() >= 90;
+        let head = self.file.bytes(b"head");
         FaceMetrics {
+            average_width: f32::from(os2.i16(2)),
+            widest: f32::from(head.i16(40)) - f32::from(head.i16(36)),
             hhea_ascender: f32::from(hhea.i16(4)) + var(b"hasc"),
             hhea_descender: f32::from(hhea.i16(6)) + var(b"hdsc"),
             hhea_line_gap: f32::from(hhea.i16(8)) + var(b"hlgp"),
@@ -777,7 +831,7 @@ impl Face {
         if hvar.is_empty() {
             let unvaried = f32::from(self.hmtx_advance(glyph));
             return self
-                .load(glyph, 0, &mut MAX_COMPONENTS.clone())
+                .load(glyph, 0, &mut MAX_COMPONENTS.clone(), false)
                 .map_or(0.0, |g| g.advance_point - g.origin - unvaried);
         }
         let store = hvar.sub(hvar.u32(4) as usize);
@@ -810,7 +864,18 @@ impl Face {
     /// plain contours. Glyphs without a `glyf` outline (spaces, missing
     /// glyphs, CFF fonts) come back empty.
     pub fn outline(&self, glyph: u16) -> Outline {
-        let Some(loaded) = self.load(glyph, 0, &mut MAX_COMPONENTS.clone()) else {
+        self.outline_with(glyph, false)
+    }
+
+    /// The glyph's outline as a hinter loads it: like [`Face::outline`], but
+    /// every variation delta is rounded to a whole font unit first, so all
+    /// coordinates are integers.
+    pub fn grid_outline(&self, glyph: u16) -> Outline {
+        self.outline_with(glyph, true)
+    }
+
+    fn outline_with(&self, glyph: u16, grid: bool) -> Outline {
+        let Some(loaded) = self.load(glyph, 0, &mut MAX_COMPONENTS.clone(), grid) else {
             return Outline::default();
         };
         let mut contours = Vec::with_capacity(loaded.ends.len());
@@ -871,7 +936,24 @@ impl Face {
         }
     }
 
-    fn load(&self, glyph: u16, depth: u32, budget: &mut u32) -> Option<Loaded> {
+    /// The glyph's `gvar` deltas, rounded half up to whole units for `grid`.
+    fn deltas(
+        &self,
+        glyph: u16,
+        points: &[(f32, f32)],
+        ends: &[usize],
+        grid: bool,
+    ) -> Option<Vec<(f32, f32)>> {
+        let mut deltas = self.glyph_deltas(glyph, points, ends)?;
+        if grid {
+            for delta in &mut deltas {
+                *delta = ((delta.0 + 0.5).floor(), (delta.1 + 0.5).floor());
+            }
+        }
+        Some(deltas)
+    }
+
+    fn load(&self, glyph: u16, depth: u32, budget: &mut u32, grid: bool) -> Option<Loaded> {
         if glyph >= self.glyph_count() || depth > MAX_COMPOSITE_DEPTH || *budget == 0 {
             return None;
         }
@@ -879,7 +961,7 @@ impl Face {
         let data = self.glyph_data(glyph);
         let contour_count = data.i16(0);
         if data.is_empty() || contour_count == 0 {
-            let deltas = self.glyph_deltas(glyph, &[(0.0, 0.0); 4], &[]);
+            let deltas = self.deltas(glyph, &[(0.0, 0.0); 4], &[], grid);
             let (origin, advance_point) = self.phantoms(glyph, data, deltas.as_deref());
             return Some(Loaded {
                 points: Vec::new(),
@@ -889,13 +971,19 @@ impl Face {
             });
         }
         if contour_count > 0 {
-            self.load_simple(glyph, data, contour_count as usize)
+            self.load_simple(glyph, data, contour_count as usize, grid)
         } else {
-            self.load_composite(glyph, data, depth, budget)
+            self.load_composite(glyph, data, depth, budget, grid)
         }
     }
 
-    fn load_simple(&self, glyph: u16, data: Bytes, contour_count: usize) -> Option<Loaded> {
+    fn load_simple(
+        &self,
+        glyph: u16,
+        data: Bytes,
+        contour_count: usize,
+        grid: bool,
+    ) -> Option<Loaded> {
         let ends: Vec<usize> = (0..contour_count)
             .map(|i| data.u16(10 + 2 * i) as usize)
             .collect();
@@ -943,7 +1031,7 @@ impl Face {
 
         let mut coords: Vec<(f32, f32)> = xs.into_iter().zip(ys).collect();
         coords.extend([(0.0, 0.0); 4]);
-        let deltas = self.glyph_deltas(glyph, &coords, &ends);
+        let deltas = self.deltas(glyph, &coords, &ends, grid);
         let points = flags
             .iter()
             .enumerate()
@@ -971,6 +1059,7 @@ impl Face {
         data: Bytes,
         depth: u32,
         budget: &mut u32,
+        grid: bool,
     ) -> Option<Loaded> {
         let mut components = Vec::new();
         let mut at = 10;
@@ -1033,13 +1122,13 @@ impl Face {
             })
             .collect();
         anchors.extend([(0.0, 0.0); 4]);
-        let deltas = self.glyph_deltas(glyph, &anchors, &[]);
+        let deltas = self.deltas(glyph, &anchors, &[], grid);
 
         let (mut origin, mut advance_point) = self.phantoms(glyph, data, deltas.as_deref());
         let mut points: Vec<OutlinePoint> = Vec::new();
         let mut ends = Vec::new();
         for (i, component) in components.iter().enumerate() {
-            let Some(child) = self.load(component.glyph, depth + 1, budget) else {
+            let Some(child) = self.load(component.glyph, depth + 1, budget, grid) else {
                 continue;
             };
             // USE_MY_METRICS: the composite takes this component's metrics.
@@ -1047,7 +1136,14 @@ impl Face {
                 (origin, advance_point) = (child.origin, child.advance_point);
             }
             let [a, b, c, d] = component.transform;
-            let apply = |x: f32, y: f32| (x * a + y * c, x * b + y * d);
+            let snap = |v: f32| {
+                if grid && component.flags & 0x00C8 != 0 {
+                    (v + 0.5).floor()
+                } else {
+                    v
+                }
+            };
+            let apply = |x: f32, y: f32| (snap(x * a + y * c), snap(x * b + y * d));
             let (dx, dy) = if component.flags & 0x02 != 0 {
                 let delta = deltas.as_ref().map_or((0.0, 0.0), |d| d[i]);
                 let offset = (anchors[i].0 + delta.0, anchors[i].1 + delta.1);
@@ -1567,6 +1663,8 @@ mod tests {
         assert_eq!(
             metrics,
             FaceMetrics {
+                average_width: metrics.average_width,
+                widest: metrics.widest,
                 hhea_ascender: 1900.0,
                 hhea_descender: -450.0,
                 hhea_line_gap: 0.0,

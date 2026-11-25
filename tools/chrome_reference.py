@@ -59,11 +59,15 @@ async def main():
                            deviceScaleFactor=1, mobile=False)
                 await call("Page.navigate", url=url)
                 await asyncio.sleep(1.0)
+                # Animations are switched off so that an endless one rests at its start;
+                # the full-page capture relayouts and would otherwise restart it mid-flight.
+                css = "*,*::before,*::after{animation:none!important}" + os.environ.get("WL_INJECT_CSS", "")
+                await call("Runtime.evaluate", expression="(()=>{const s=document.createElement('style');s.textContent=%s;document.head.appendChild(s)})()" % json.dumps(css))
                 await call("Runtime.evaluate", expression="document.fonts.ready.then(()=>1)",
                            awaitPromise=True)
-                # Freeze every animation at its start so the capture is deterministic.
+                # Cancel running animations: an endless one then rests on its un-animated style.
                 await call("Runtime.evaluate", expression="""
-                    for (const a of document.getAnimations()) { a.pause(); a.currentTime = 0; }
+                    for (const a of document.getAnimations()) { a.cancel(); }
                     new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
                 """, awaitPromise=True)
                 if js:

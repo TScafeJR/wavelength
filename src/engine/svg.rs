@@ -1,11 +1,13 @@
 //! Inline SVG: shapes and paths drawn from the DOM subtree of an `svg` element.
 
+use super::canvas::{Brush, Paint as Shade};
 use super::layout::{BoxFragment, LRect};
-use super::paint::Painter;
+use super::paint::{Painter, Scene};
 use super::raster::{FillRule, Path, Transform};
 use super::style::{Display, Paint};
-use crate::dom::NodeId;
-use crate::values::Rgba;
+use crate::dom::{Document, NodeData, NodeId};
+use crate::sfnt::PathCommand;
+use crate::values::{CssColor, Rgba};
 
 fn numbers(text: &str) -> Vec<f32> {
     let mut out = Vec::new();
@@ -132,10 +134,7 @@ fn arc(
         cos * cxp - sin * cyp + (x1 + x2) / 2.0,
         sin * cxp + cos * cyp + (y1 + y2) / 2.0,
     );
-    let angle = |ux: f64, uy: f64, vx: f64, vy: f64| {
-        let value = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
-        value
-    };
+    let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let start = angle(1.0, 0.0, (xp - cxp) / rx, (yp - cyp) / ry);
     let mut delta = angle(
         (xp - cxp) / rx,
@@ -413,12 +412,24 @@ pub(crate) fn paint_svg(painter: &mut Painter<'_>, frag: &BoxFragment) {
     let to_device = outer.then_inner(&viewport);
     let children = scene.doc.node(frag.node).children.clone();
     for child in children {
-        paint_node(painter, child, &to_device, 1.0);
+        paint_node(painter, child, &to_device, 1.0, 0);
     }
     painter.set_transform(outer);
 }
 
-fn paint_node(painter: &mut Painter<'_>, node: NodeId, parent: &Transform, opacity: f32) {
+/// How deep references and groups may go into each other.
+const MAX_DEPTH: usize = 64;
+
+fn paint_node(
+    painter: &mut Painter<'_>,
+    node: NodeId,
+    parent: &Transform,
+    opacity: f32,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
     let scene = painter.scene();
     let Some(element) = scene.doc.element(node) else {
         return;
@@ -439,11 +450,49 @@ fn paint_node(painter: &mut Painter<'_>, node: NodeId, parent: &Transform, opaci
             .unwrap_or(0.0)
     };
     let path = match element.name.as_str() {
-        "g" | "svg" | "a" => {
+        "g" | "a" | "switch" => {
             let children = scene.doc.node(node).children.clone();
             for child in children {
-                paint_node(painter, child, &transform, opacity);
+                paint_node(painter, child, &transform, opacity, depth + 1);
             }
+            return;
+        }
+        "svg" => {
+            let place = transform.then_inner(&Transform::translate(number("x"), number("y")));
+            paint_inside(
+                painter,
+                node,
+                &place,
+                (number("width"), number("height")),
+                opacity,
+                depth,
+            );
+            return;
+        }
+        "use" => {
+            let target = element
+                .attribute("href")
+                .or_else(|| element.attribute("xlink:href"))
+                .and_then(|href| href.trim().strip_prefix('#'))
+                .and_then(|id| element_with_id(scene.doc, id));
+            let Some(target) = target else {
+                return;
+            };
+            let place = transform.then_inner(&Transform::translate(number("x"), number("y")));
+            let whole = scene
+                .doc
+                .element(target)
+                .is_some_and(|element| matches!(element.name.as_str(), "symbol" | "svg"));
+            if whole {
+                let size = (number("width"), number("height"));
+                paint_inside(painter, target, &place, size, opacity, depth);
+            } else {
+                paint_node(painter, target, &place, opacity, depth + 1);
+            }
+            return;
+        }
+        "text" => {
+            paint_svg_text(painter, node, &transform, opacity);
             return;
         }
         "path" => parse_path(element.attribute("d").unwrap_or_default()),
@@ -486,35 +535,389 @@ fn paint_node(painter: &mut Painter<'_>, node: NodeId, parent: &Transform, opaci
     if !style.visible || path.segments.is_empty() {
         return;
     }
+    // Circles, ellipses and rectangles that stay axis-aligned are drawn analytically, as Chrome's shaders do.
+    let [a, b, c, d, e, f] = transform.m;
+    let analytic = (b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0)
+        .then(|| match element.name.as_str() {
+            "circle" | "ellipse" => {
+                let (rx, ry) = if element.name == "circle" {
+                    (number("r"), number("r"))
+                } else {
+                    (number("rx"), number("ry"))
+                };
+                let (cx, cy) = (number("cx") * a + e, number("cy") * d + f);
+                Some((
+                    (cx - rx * a, cy - ry * d, cx + rx * a, cy + ry * d),
+                    [(rx * a, ry * d); 4],
+                ))
+            }
+            "rect" => {
+                let (x, y, width, height) =
+                    (number("x"), number("y"), number("width"), number("height"));
+                let (rx, ry) = (number("rx"), number("ry"));
+                let (rx, ry) = match (rx > 0.0, ry > 0.0) {
+                    (true, false) => (rx, rx),
+                    (false, true) => (ry, ry),
+                    _ => (rx, ry),
+                };
+                let (rx, ry) = (rx.min(width / 2.0) * a, ry.min(height / 2.0) * d);
+                Some((
+                    (
+                        x * a + e,
+                        y * d + f,
+                        (x + width) * a + e,
+                        (y + height) * d + f,
+                    ),
+                    [(rx, ry); 4],
+                ))
+            }
+            _ => None,
+        })
+        .flatten();
     let device = path.transformed(&transform);
     painter.set_transform(Transform::IDENTITY);
-    if let Paint::Color(color) = style.fill {
-        let color = color
-            .resolve(style.color)
-            .with_opacity(style.fill_opacity * opacity);
-        let rule = if style.fill_even_odd {
-            FillRule::EvenOdd
-        } else {
-            FillRule::NonZero
-        };
-        if color.a > 0.0 {
-            // An open contour is filled as if it were closed.
-            painter.fill_path(&device, rule, color, false);
+    let rule = if style.fill_even_odd {
+        FillRule::EvenOdd
+    } else {
+        FillRule::NonZero
+    };
+    let fill_opacity = style.fill_opacity * opacity;
+    match &style.fill {
+        Paint::None => {}
+        Paint::Color(color) => {
+            let color = color.resolve(style.color).with_opacity(fill_opacity);
+            if color.a > 0.0 {
+                // An open contour is filled as if it were closed.
+                match analytic {
+                    Some((rect, radii)) => painter.fill_device_rounded(rect, radii, color),
+                    None => painter.fill_path(&device, rule, color, true),
+                }
+            }
+        }
+        Paint::Url(id, fallback) => {
+            let shade = gradient(scene, id, &path, &transform);
+            match (shade, fallback) {
+                (Some(shade), _) => {
+                    let brush = Brush::new(&shade, true);
+                    painter.fill_shaded(&device, rule, fill_opacity, &brush);
+                }
+                (None, Some(color)) => {
+                    let color = color.resolve(style.color).with_opacity(fill_opacity);
+                    painter.fill_path(&device, rule, color, true);
+                }
+                _ => {}
+            }
         }
     }
-    if let Paint::Color(color) = style.stroke {
-        let color: Rgba = color
-            .resolve(style.color)
-            .with_opacity(style.stroke_opacity * opacity);
-        let width = style.stroke_width * transform.mean_scale();
-        if color.a > 0.0 && width > 0.0 {
-            let outline = device.stroke(
-                width,
-                style.stroke_linecap,
-                style.stroke_linejoin,
-                style.stroke_miterlimit,
-            );
-            painter.fill_path(&outline, FillRule::NonZero, color, true);
+    let width = style.stroke_width * transform.mean_scale();
+    if width <= 0.0 || style.stroke == Paint::None {
+        return;
+    }
+    let outline = device.stroke(
+        width,
+        style.stroke_linecap,
+        style.stroke_linejoin,
+        style.stroke_miterlimit,
+    );
+    let stroke_opacity = style.stroke_opacity * opacity;
+    let plain = |color: &CssColor| color.resolve(style.color).with_opacity(stroke_opacity);
+    match &style.stroke {
+        Paint::None => {}
+        Paint::Color(color) => {
+            let color: Rgba = plain(color);
+            if color.a > 0.0 {
+                painter.fill_path(&outline, FillRule::NonZero, color, true);
+            }
+        }
+        Paint::Url(id, fallback) => {
+            let shade = gradient(scene, id, &path, &transform);
+            if let Some(shade) = shade {
+                let brush = Brush::new(&shade, true);
+                painter.fill_shaded(&outline, FillRule::NonZero, stroke_opacity, &brush);
+            } else if let Some(color) = fallback {
+                painter.fill_path(&outline, FillRule::NonZero, plain(color), true);
+            }
+        }
+    }
+}
+
+fn element_with_id(doc: &Document, id: &str) -> Option<NodeId> {
+    doc.ids().find(|&node| {
+        doc.element(node)
+            .is_some_and(|element| element.attribute("id") == Some(id))
+    })
+}
+
+/// Draws what is in a nested drawing or symbol, fitted to its size if it says how.
+fn paint_inside(
+    painter: &mut Painter<'_>,
+    node: NodeId,
+    place: &Transform,
+    size: (f32, f32),
+    opacity: f32,
+    depth: usize,
+) {
+    let scene = painter.scene();
+    let Some(element) = scene.doc.element(node) else {
+        return;
+    };
+    let mut place = *place;
+    if let [min_x, min_y, box_w, box_h] =
+        numbers(element.attribute("viewbox").unwrap_or_default())[..]
+        && box_w > 0.0
+        && box_h > 0.0
+    {
+        let width = if size.0 > 0.0 { size.0 } else { box_w };
+        let height = if size.1 > 0.0 { size.1 } else { box_h };
+        let scale = (width / box_w).min(height / box_h);
+        place = place
+            .then_inner(&Transform::translate(
+                (width - box_w * scale) / 2.0,
+                (height - box_h * scale) / 2.0,
+            ))
+            .then_inner(&Transform::scale(scale, scale))
+            .then_inner(&Transform::translate(-min_x, -min_y));
+    }
+    for child in scene.doc.node(node).children.clone() {
+        paint_node(painter, child, &place, opacity, depth + 1);
+    }
+}
+
+/// The gradient with an id, as it falls on a shape.
+fn gradient(scene: &Scene<'_>, id: &str, path: &Path, transform: &Transform) -> Option<Shade> {
+    let node = element_with_id(scene.doc, id)?;
+    // What a gradient does not say, the one it refers to may.
+    let mut chain = vec![node];
+    while let Some(next) = chain
+        .last()
+        .and_then(|&last| scene.doc.element(last))
+        .and_then(|e| e.attribute("href").or_else(|| e.attribute("xlink:href")))
+        .and_then(|href| href.trim().strip_prefix('#'))
+        .and_then(|id| element_with_id(scene.doc, id))
+        && chain.len() < 8
+        && !chain.contains(&next)
+    {
+        chain.push(next);
+    }
+    let attribute = |name: &str| {
+        chain
+            .iter()
+            .filter_map(|&node| scene.doc.element(node))
+            .find_map(|element| element.attribute(name))
+    };
+    let share = |text: &str| -> Option<f32> {
+        let text = text.trim();
+        match text.strip_suffix('%') {
+            Some(percent) => percent.trim().parse::<f32>().ok().map(|p| p / 100.0),
+            None => text.parse().ok(),
+        }
+    };
+    let number = |name: &str, default: f32| attribute(name).and_then(share).unwrap_or(default);
+    let mut stops = Vec::new();
+    for &node in &chain {
+        for &child in &scene.doc.node(node).children {
+            let Some(stop) = scene.doc.element(child).filter(|e| e.name == "stop") else {
+                continue;
+            };
+            let style = &scene.tree.styles[child.index()];
+            let color = style.stop_color.resolve(style.color);
+            let at = stop.attribute("offset").and_then(share).unwrap_or(0.0);
+            let at = at
+                .clamp(0.0, 1.0)
+                .max(stops.last().map_or(0.0, |s: &(f32, _)| s.0));
+            stops.push((
+                at,
+                [color.r, color.g, color.b, color.a * style.stop_opacity],
+            ));
+        }
+        if !stops.is_empty() {
+            break;
+        }
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    let mut place = *transform;
+    if attribute("gradientunits") != Some("userSpaceOnUse") {
+        let (left, top, right, bottom) = path.bounds()?;
+        place = place
+            .then_inner(&Transform::translate(left, top))
+            .then_inner(&Transform::scale(
+                (right - left).max(1e-6),
+                (bottom - top).max(1e-6),
+            ));
+    }
+    if let Some(text) = attribute("gradienttransform") {
+        place = place.then_inner(&parse_transform(text));
+    }
+    match scene.doc.element(node)?.name.as_str() {
+        "lineargradient" => {
+            let line = [
+                number("x1", 0.0),
+                number("y1", 0.0),
+                number("x2", 1.0),
+                number("y2", 0.0),
+            ];
+            Some(Shade::Linear(line, stops, place))
+        }
+        "radialgradient" => {
+            let (cx, cy, r) = (number("cx", 0.5), number("cy", 0.5), number("r", 0.5));
+            let circles = [number("fx", cx), number("fy", cy), 0.0, cx, cy, r];
+            Some(Shade::Radial(circles, stops, place))
+        }
+        _ => None,
+    }
+}
+
+/// A stretch of text with one style, and where it is told to be.
+struct Run {
+    node: NodeId,
+    text: String,
+    x: Option<f32>,
+    y: Option<f32>,
+    dx: f32,
+    dy: f32,
+    length: Option<f32>,
+}
+
+fn paint_svg_text(painter: &mut Painter<'_>, node: NodeId, transform: &Transform, opacity: f32) {
+    fn gather(doc: &Document, node: NodeId, runs: &mut Vec<Run>) {
+        let Some(element) = doc.element(node) else {
+            return;
+        };
+        let number = |name: &str| {
+            numbers(element.attribute(name).unwrap_or_default())
+                .first()
+                .copied()
+        };
+        let mut place = (
+            number("x"),
+            number("y"),
+            number("dx").unwrap_or(0.0),
+            number("dy").unwrap_or(0.0),
+            number("textlength"),
+        );
+        for &child in &doc.node(node).children {
+            match &doc.node(child).data {
+                NodeData::Text(text) => {
+                    let words: Vec<&str> = text.split_whitespace().collect();
+                    let mut joined = words.join(" ");
+                    if text.ends_with(char::is_whitespace) && !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    if joined.is_empty() {
+                        continue;
+                    }
+                    let (x, y, dx, dy, length) = std::mem::take(&mut place);
+                    runs.push(Run {
+                        node,
+                        text: joined,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        length,
+                    });
+                }
+                NodeData::Element(inner) if matches!(inner.name.as_str(), "tspan" | "a") => {
+                    let before = runs.len();
+                    gather(doc, child, runs);
+                    if let (Some(run), (x, y, dx, dy, _)) = (runs.get_mut(before), place) {
+                        run.x = run.x.or(x);
+                        run.y = run.y.or(y);
+                        run.dx += dx;
+                        run.dy += dy;
+                        place = (None, None, 0.0, 0.0, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let scene = painter.scene();
+    let mut runs = Vec::new();
+    gather(scene.doc, node, &mut runs);
+    if let Some(last) = runs.last_mut() {
+        last.text.truncate(last.text.trim_end().len());
+    }
+    let shaped: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            scene
+                .fonts
+                .shape(&scene.tree.styles[run.node.index()], &run.text)
+        })
+        .collect();
+    let widths: Vec<f32> = runs
+        .iter()
+        .zip(&shaped)
+        .map(|(run, shaped)| run.length.unwrap_or(shaped.width))
+        .collect();
+    let (mut x, mut y) = (0.0f32, 0.0f32);
+    for (index, run) in runs.iter().enumerate() {
+        let style = &scene.tree.styles[run.node.index()];
+        if let Some(at) = run.x {
+            // An anchor holds for everything up to the next place that is given.
+            let count = runs[index + 1..]
+                .iter()
+                .take_while(|next| next.x.is_none())
+                .count();
+            let total: f32 = widths[index..=index + count].iter().sum();
+            x = at
+                - match style.text_anchor {
+                    1 => total / 2.0,
+                    2 => total,
+                    _ => 0.0,
+                };
+        } else if index == 0 {
+            x -= match style.text_anchor {
+                1 => widths[0] / 2.0,
+                2 => widths[0],
+                _ => 0.0,
+            };
+        }
+        y = run.y.unwrap_or(y) + run.dy;
+        x += run.dx;
+        let glyphs = &shaped[index].glyphs;
+        let gaps = glyphs.len().saturating_sub(1).max(1) as f32;
+        let extra = (widths[index] - shaped[index].width) / gaps;
+        let mut path = Path::new();
+        for (count, glyph) in glyphs.iter().enumerate() {
+            let left = x + glyph.x + extra * count as f32;
+            let base = y - glyph.y;
+            for command in scene
+                .fonts
+                .outline_at(glyph.font, glyph.id, shaped[index].size)
+            {
+                match command {
+                    PathCommand::MoveTo(px, py) => path.move_to(left + px, base - py),
+                    PathCommand::LineTo(px, py) => path.line_to(left + px, base - py),
+                    PathCommand::QuadTo(cx, cy, px, py) => {
+                        path.quad_to(left + cx, base - cy, left + px, base - py);
+                    }
+                    PathCommand::Close => path.close(),
+                }
+            }
+        }
+        x += widths[index];
+        if !style.visible || path.segments.is_empty() {
+            continue;
+        }
+        let device = path.transformed(transform);
+        painter.set_transform(Transform::IDENTITY);
+        let fill_opacity = style.fill_opacity * opacity;
+        match &style.fill {
+            Paint::None => {}
+            Paint::Color(color) => {
+                let color = color.resolve(style.color).with_opacity(fill_opacity);
+                painter.fill_path(&device, FillRule::NonZero, color, false);
+            }
+            Paint::Url(id, _) => {
+                if let Some(shade) = gradient(scene, id, &path, transform) {
+                    let brush = Brush::new(&shade, true);
+                    painter.fill_shaded(&device, FillRule::NonZero, fill_opacity, &brush);
+                }
+            }
         }
     }
 }

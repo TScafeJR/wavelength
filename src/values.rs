@@ -393,7 +393,12 @@ impl Units {
                     px: a.px + sign * b.px,
                     pct: a.pct + sign * b.pct,
                 }),
-                // Chrome accepts a bare zero next to lengths in some legacy paths; be strict.
+                // A registered `<length>` property with initial value `0` substitutes as a bare zero.
+                (Some(Numeric::Length(a)), Numeric::Number(0.0)) => Numeric::Length(a),
+                (Some(Numeric::Number(0.0)), Numeric::Length(b)) => Numeric::Length(LengthPct {
+                    px: sign * b.px,
+                    pct: sign * b.pct,
+                }),
                 _ => return None,
             });
         }
@@ -439,7 +444,7 @@ impl Units {
     pub fn length_pct(&self, token: &Token) -> Option<LengthPct> {
         match self.numeric(token)? {
             Numeric::Length(length) => Some(length),
-            Numeric::Number(n) if n == 0.0 => Some(LengthPct::ZERO),
+            Numeric::Number(0.0) => Some(LengthPct::ZERO),
             _ => None,
         }
     }
@@ -463,7 +468,7 @@ impl Units {
     pub fn angle(&self, token: &Token) -> Option<f32> {
         match self.numeric(token)? {
             Numeric::Angle(degrees) => Some(degrees),
-            Numeric::Number(n) if n == 0.0 => Some(0.0),
+            Numeric::Number(0.0) => Some(0.0),
             _ => None,
         }
     }
@@ -632,6 +637,8 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
         Some(token) => none_or(token, &|t| units.fraction(t))?.clamp(0.0, 1.0),
         None => 1.0,
     };
+    // Chrome keeps the alpha of legacy colour syntaxes in eight bits.
+    let legacy_alpha = (alpha * 255.0).round() / 255.0;
     let number_or_percent = |token: &Token, full: f32| match units.numeric(token)? {
         Numeric::Number(n) => Some(n),
         Numeric::Length(l) if l.px == 0.0 => Some(l.pct / 100.0 * full),
@@ -647,7 +654,7 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
                 channel(parts[0])?,
                 channel(parts[1])?,
                 channel(parts[2])?,
-                alpha,
+                legacy_alpha,
             )
         }
         "hsl" | "hsla" => {
@@ -655,7 +662,7 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
             let saturation = none_or(parts[1], &|t| number_or_percent(t, 100.0))? / 100.0;
             let lightness = none_or(parts[2], &|t| number_or_percent(t, 100.0))? / 100.0;
             let (r, g, b) = hsl_to_rgb(hue, saturation.clamp(0.0, 1.0), lightness.clamp(0.0, 1.0));
-            Rgba::new(r, g, b, alpha)
+            Rgba::new(r, g, b, legacy_alpha)
         }
         "oklab" => {
             let l = none_or(parts[0], &|t| number_or_percent(t, 1.0))?;
@@ -800,113 +807,6 @@ fn rgba_to_oklab(color: Rgba) -> [f32; 3] {
         (1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s) as f32,
         (0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s) as f32,
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const UNITS: Units = Units {
-        em: 20.0,
-        rem: 16.0,
-        vw: 1000.0,
-        vh: 500.0,
-        ch: 10.0,
-        lh: 24.0,
-    };
-
-    fn first(text: &str) -> Token {
-        tokenize(text).remove(0)
-    }
-
-    #[test]
-    fn values_tokenize() {
-        assert_eq!(
-            tokenize("1px -2.5em 50% rgb(1, 2,3) / #fff \"a b\" Bold"),
-            vec![
-                Token::Dimension(1.0, "px".into()),
-                Token::Dimension(-2.5, "em".into()),
-                Token::Percentage(50.0),
-                Token::Function(
-                    "rgb".into(),
-                    vec![
-                        Token::Number(1.0),
-                        Token::Comma,
-                        Token::Number(2.0),
-                        Token::Comma,
-                        Token::Number(3.0)
-                    ]
-                ),
-                Token::Slash,
-                Token::Hash("fff".into()),
-                Token::Str("a b".into()),
-                Token::Ident("bold".into()),
-            ]
-        );
-        assert_eq!(
-            first("3.35544e+07px"),
-            Token::Dimension(3.35544e7, "px".into())
-        );
-    }
-
-    #[test]
-    fn math_functions_evaluate() {
-        let length = |text: &str| UNITS.length_pct(&first(text));
-        assert_eq!(length("calc(1em + 4px)"), Some(LengthPct::px(24.0)));
-        assert_eq!(
-            length("calc(100% - 2rem)"),
-            Some(LengthPct {
-                px: -32.0,
-                pct: 100.0
-            })
-        );
-        assert_eq!(length("calc(-64px + 100vh)"), Some(LengthPct::px(436.0)));
-        assert_eq!(length("calc(var(--x) * 2)"), None);
-        assert_eq!(length("calc(4px * 2.5)"), Some(LengthPct::px(10.0)));
-        assert_eq!(
-            length("calc(1 / 4 * 100%)"),
-            Some(LengthPct { px: 0.0, pct: 25.0 })
-        );
-        assert_eq!(length("min(10px, 2em)"), Some(LengthPct::px(10.0)));
-        assert_eq!(length("clamp(1px, 5vw, 30px)"), Some(LengthPct::px(30.0)));
-        assert_eq!(
-            length("calc(infinity * 1px)"),
-            Some(LengthPct::px(f32::INFINITY))
-        );
-        assert_eq!(length("0"), Some(LengthPct::ZERO));
-        assert_eq!(length("5"), None);
-    }
-
-    #[test]
-    fn colours_parse() {
-        let color = |text: &str| match parse_color(&first(text), &UNITS) {
-            Some(CssColor::Rgba(color)) => Some(color.to_u8()),
-            _ => None,
-        };
-        assert_eq!(color("#0b0b0d"), Some([11, 11, 13, 255]));
-        assert_eq!(color("#0008"), Some([0, 0, 0, 136]));
-        assert_eq!(color("rgb(232 168 48 / .5)"), Some([232, 168, 48, 128]));
-        assert_eq!(color("rgba(1, 2, 3, 50%)"), Some([1, 2, 3, 128]));
-        assert_eq!(color("hsl(120, 100%, 25%)"), Some([0, 128, 0, 255]));
-        assert_eq!(color("rebeccapurple"), Some([102, 51, 153, 255]));
-        assert_eq!(color("oklch(1 0 0)"), Some([255, 255, 255, 255]));
-        assert_eq!(
-            color("oklab(0.773384 0.030342 0.143783)"),
-            Some([232, 168, 48, 255])
-        );
-        assert_eq!(
-            color("color-mix(in oklab, #e8a830 35%, transparent)"),
-            Some([232, 168, 48, 89])
-        );
-        assert_eq!(
-            parse_color(
-                &first("color-mix(in oklab, currentcolor 50%, transparent)"),
-                &UNITS
-            ),
-            Some(CssColor::Current(0.5))
-        );
-        assert_eq!(color("nonsense"), None);
-    }
 }
 
 /// The CSS named colours, sorted for binary search.
@@ -1060,3 +960,110 @@ const NAMED_COLORS: &[(&str, u32)] = &[
     ("yellow", 0xFFFF00),
     ("yellowgreen", 0x9ACD32),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UNITS: Units = Units {
+        em: 20.0,
+        rem: 16.0,
+        vw: 1000.0,
+        vh: 500.0,
+        ch: 10.0,
+        lh: 24.0,
+    };
+
+    fn first(text: &str) -> Token {
+        tokenize(text).remove(0)
+    }
+
+    #[test]
+    fn values_tokenize() {
+        assert_eq!(
+            tokenize("1px -2.5em 50% rgb(1, 2,3) / #fff \"a b\" Bold"),
+            vec![
+                Token::Dimension(1.0, "px".into()),
+                Token::Dimension(-2.5, "em".into()),
+                Token::Percentage(50.0),
+                Token::Function(
+                    "rgb".into(),
+                    vec![
+                        Token::Number(1.0),
+                        Token::Comma,
+                        Token::Number(2.0),
+                        Token::Comma,
+                        Token::Number(3.0)
+                    ]
+                ),
+                Token::Slash,
+                Token::Hash("fff".into()),
+                Token::Str("a b".into()),
+                Token::Ident("bold".into()),
+            ]
+        );
+        assert_eq!(
+            first("3.35544e+07px"),
+            Token::Dimension(3.35544e7, "px".into())
+        );
+    }
+
+    #[test]
+    fn math_functions_evaluate() {
+        let length = |text: &str| UNITS.length_pct(&first(text));
+        assert_eq!(length("calc(1em + 4px)"), Some(LengthPct::px(24.0)));
+        assert_eq!(
+            length("calc(100% - 2rem)"),
+            Some(LengthPct {
+                px: -32.0,
+                pct: 100.0
+            })
+        );
+        assert_eq!(length("calc(-64px + 100vh)"), Some(LengthPct::px(436.0)));
+        assert_eq!(length("calc(var(--x) * 2)"), None);
+        assert_eq!(length("calc(4px * 2.5)"), Some(LengthPct::px(10.0)));
+        assert_eq!(
+            length("calc(1 / 4 * 100%)"),
+            Some(LengthPct { px: 0.0, pct: 25.0 })
+        );
+        assert_eq!(length("min(10px, 2em)"), Some(LengthPct::px(10.0)));
+        assert_eq!(length("clamp(1px, 5vw, 30px)"), Some(LengthPct::px(30.0)));
+        assert_eq!(
+            length("calc(infinity * 1px)"),
+            Some(LengthPct::px(f32::INFINITY))
+        );
+        assert_eq!(length("0"), Some(LengthPct::ZERO));
+        assert_eq!(length("5"), None);
+    }
+
+    #[test]
+    fn colours_parse() {
+        let color = |text: &str| match parse_color(&first(text), &UNITS) {
+            Some(CssColor::Rgba(color)) => Some(color.to_u8()),
+            _ => None,
+        };
+        assert_eq!(color("#0b0b0d"), Some([11, 11, 13, 255]));
+        assert_eq!(color("#0008"), Some([0, 0, 0, 136]));
+        assert_eq!(color("rgb(232 168 48 / .5)"), Some([232, 168, 48, 128]));
+        assert_eq!(color("rgba(1, 2, 3, 50%)"), Some([1, 2, 3, 128]));
+        assert_eq!(color("hsl(120, 100%, 25%)"), Some([0, 128, 0, 255]));
+        assert_eq!(color("rebeccapurple"), Some([102, 51, 153, 255]));
+        assert_eq!(color("oklch(1 0 0)"), Some([255, 255, 255, 255]));
+        assert_eq!(
+            color("oklab(0.773384 0.030342 0.143783)"),
+            Some([232, 168, 48, 255])
+        );
+        assert_eq!(
+            color("color-mix(in oklab, #e8a830 35%, transparent)"),
+            Some([232, 168, 48, 89])
+        );
+        assert_eq!(
+            parse_color(
+                &first("color-mix(in oklab, currentcolor 50%, transparent)"),
+                &UNITS
+            ),
+            Some(CssColor::Current(0.5))
+        );
+        assert_eq!(color("nonsense"), None);
+    }
+}

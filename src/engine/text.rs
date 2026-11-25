@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::style::ComputedStyle;
+use crate::gridfit::GridFit;
 use crate::sfnt::{Face, FontFile, PathCommand};
 use crate::shape::{self, Feature};
 use crate::woff2;
@@ -94,9 +95,17 @@ fn tracking_at(table: &[(f32, f32)], size: f32) -> f32 {
     last.1
 }
 
+/// The source, its weight and optical size, and what is made up for.
+type InstanceKey = (usize, i32, i32, bool, bool);
+
 struct Instance {
     source: usize,
     face: Face,
+    fit: std::cell::OnceCell<Option<GridFit>>,
+    /// Whether strokes are made thicker, for want of a bold font.
+    bold: bool,
+    /// Whether glyphs are slanted, for want of an italic one.
+    slanted: bool,
 }
 
 /// A positioned glyph of shaped text.
@@ -144,6 +153,8 @@ pub struct FontMetrics {
     pub x_height: f32,
     /// The typical character advance, used to size form fields.
     pub average_char_width: f32,
+    /// The width of the widest character.
+    pub widest_char: f32,
     /// How far below the baseline the underline's centre sits.
     pub underline_offset: f32,
     /// The underline's thickness.
@@ -154,11 +165,30 @@ pub struct FontMetrics {
 pub struct FontContext {
     sources: RefCell<Vec<Source>>,
     instances: RefCell<Vec<Instance>>,
-    instance_keys: RefCell<HashMap<(usize, i32, i32), usize>>,
+    instance_keys: RefCell<HashMap<InstanceKey, usize>>,
     system_loaded: RefCell<HashMap<String, Vec<usize>>>,
-    selection: RefCell<HashMap<(Rc<Vec<String>>, i32, bool, i32, char), Option<usize>>>,
+    selection: RefCell<HashMap<SelectionKey, Option<usize>>>,
+    shaped: RefCell<HashMap<ShapeKey, HashMap<String, Rc<ShapedText>>>>,
+    shaped_count: std::cell::Cell<usize>,
     web_count: usize,
 }
+
+/// Families, weight, slant, size and character.
+type SelectionKey = (Rc<Vec<String>>, i32, bool, i32, char);
+
+/// Everything about a style that shaping depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    family: Rc<Vec<String>>,
+    features: Rc<Vec<([u8; 4], u32)>>,
+    /// Weight, size, letter spacing and word spacing, as bits.
+    numbers: [u32; 4],
+    italic: bool,
+    tabular: bool,
+}
+
+/// How many shaped texts are kept before starting over.
+const MAX_SHAPED: usize = 20_000;
 
 impl std::fmt::Debug for FontContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -183,7 +213,7 @@ const SYSTEM_FAMILIES: &[(&[&str], &[&str])] = &[
         ],
     ),
     (
-        &["sans-serif", "helvetica", "helvetica neue"],
+        &["sans-serif", "helvetica"],
         &[
             "/System/Library/Fonts/Helvetica.ttc",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
@@ -192,6 +222,10 @@ const SYSTEM_FAMILIES: &[(&[&str], &[&str])] = &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         ],
+    ),
+    (
+        &["helvetica neue"],
+        &["/System/Library/Fonts/HelveticaNeue.ttc"],
     ),
     (
         &["arial"],
@@ -204,28 +238,139 @@ const SYSTEM_FAMILIES: &[(&[&str], &[&str])] = &[
         ],
     ),
     (
-        &["serif", "times", "times new roman"],
+        &["serif", "times"],
         &[
             "/System/Library/Fonts/Times.ttc",
-            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
         ],
     ),
     (
+        &["times new roman"],
         &[
-            "monospace",
-            "menlo",
-            "ui-monospace",
-            "sfmono-regular",
-            "courier",
-            "courier new",
+            "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
         ],
+    ),
+    (
+        &["monospace", "menlo", "ui-monospace"],
         &[
             "/System/Library/Fonts/Menlo.ttc",
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         ],
+    ),
+    (
+        &["courier"],
+        &[
+            "/System/Library/Fonts/Courier.ttc",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ],
+    ),
+    (
+        &["courier new"],
+        &[
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ],
+    ),
+    (&["monaco"], &["/System/Library/Fonts/Monaco.ttf"]),
+    (
+        &["sfmono-regular", "sf mono"],
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        ],
+    ),
+    (
+        &["georgia"],
+        &[
+            "/System/Library/Fonts/Supplemental/Georgia.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Georgia Bold Italic.ttf",
+        ],
+    ),
+    (
+        &["verdana"],
+        &[
+            "/System/Library/Fonts/Supplemental/Verdana.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Verdana Bold Italic.ttf",
+        ],
+    ),
+    (
+        &["trebuchet ms"],
+        &[
+            "/System/Library/Fonts/Supplemental/Trebuchet MS.ttf",
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold.ttf",
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Italic.ttf",
+            "/System/Library/Fonts/Supplemental/Trebuchet MS Bold Italic.ttf",
+        ],
+    ),
+    (
+        &["tahoma"],
+        &[
+            "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+            "/System/Library/Fonts/Supplemental/Tahoma Bold.ttf",
+        ],
+    ),
+    (
+        &["impact"],
+        &["/System/Library/Fonts/Supplemental/Impact.ttf"],
+    ),
+    (
+        &["arial black"],
+        &["/System/Library/Fonts/Supplemental/Arial Black.ttf"],
+    ),
+    (
+        &["comic sans ms", "cursive"],
+        &[
+            "/System/Library/Fonts/Supplemental/Comic Sans MS.ttf",
+            "/System/Library/Fonts/Supplemental/Comic Sans MS Bold.ttf",
+        ],
+    ),
+    (
+        &["lucida grande"],
+        &["/System/Library/Fonts/LucidaGrande.ttc"],
+    ),
+    (&["avenir"], &["/System/Library/Fonts/Avenir.ttc"]),
+    (&["avenir next"], &["/System/Library/Fonts/Avenir Next.ttc"]),
+    (&["optima"], &["/System/Library/Fonts/Optima.ttc"]),
+    (&["palatino"], &["/System/Library/Fonts/Palatino.ttc"]),
+    (
+        &["gill sans"],
+        &["/System/Library/Fonts/Supplemental/GillSans.ttc"],
+    ),
+    (
+        &["rockwell"],
+        &["/System/Library/Fonts/Supplemental/Rockwell.ttc"],
+    ),
+    (
+        &["ui-serif", "new york"],
+        &[
+            "/System/Library/Fonts/NewYork.ttf",
+            "/System/Library/Fonts/NewYorkItalic.ttf",
+        ],
+    ),
+    (
+        &["hiragino sans"],
+        &["/System/Library/Fonts/Hiragino Sans GB.ttc"],
+    ),
+    (
+        &["apple sd gothic neo"],
+        &["/System/Library/Fonts/AppleSDGothicNeo.ttc"],
+    ),
+    (
+        &["arial unicode ms"],
+        &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"],
     ),
     (
         &["apple symbols"],
@@ -235,12 +380,19 @@ const SYSTEM_FAMILIES: &[(&[&str], &[&str])] = &[
 
 /// Families tried, in order, for characters the styled families lack.
 const LAST_RESORT: &[&str] = &[
+    "serif",
     "system-ui",
     "sans-serif",
     "apple symbols",
     "monospace",
     "arial",
+    "hiragino sans",
+    "apple sd gothic neo",
+    "arial unicode ms",
 ];
+
+/// The families whose ascent browsers on this system add to, to match what pages were made with.
+const RAISED: &[&str] = &["sans-serif", "helvetica", "serif", "times", "courier"];
 
 impl FontContext {
     /// A context with the given web fonts. System fonts load when first asked for.
@@ -267,6 +419,8 @@ impl FontContext {
             ));
         }
         Self {
+            shaped: RefCell::default(),
+            shaped_count: std::cell::Cell::new(0),
             web_count: sources.len(),
             sources: RefCell::new(sources),
             instances: RefCell::default(),
@@ -287,6 +441,9 @@ impl FontContext {
             .find(|(names, _)| names.contains(&family))
         {
             for path in *paths {
+                if path.starts_with("/usr") && !indexes.is_empty() {
+                    break;
+                }
                 let Ok(data) = std::fs::read(path) else {
                     continue;
                 };
@@ -302,12 +459,8 @@ impl FontContext {
                         break;
                     }
                 }
-                // One platform's files are enough.
-                if !indexes.is_empty()
-                    && path.starts_with("/System")
-                    && !path.contains("SFNS.ttf")
-                    && !path.contains("Arial")
-                {
+                // One platform's files are enough, and a collection holds the whole family.
+                if !indexes.is_empty() && path.ends_with(".ttc") {
                     break;
                 }
             }
@@ -359,19 +512,13 @@ impl FontContext {
                 return 0.0;
             }
             let (below, above) = (weight - high, low - weight);
-            let prefer_lighter =
-                weight < 400.0 || (weight <= 500.0 && high <= 500.0 && below > 0.0);
             if below > 0.0 {
                 if weight > 500.0 {
                     1000.0 + below
-                } else if prefer_lighter {
-                    below
                 } else {
                     below
                 }
-            } else if weight > 500.0 {
-                above
-            } else if (400.0..=500.0).contains(&weight) && low <= 500.0 {
+            } else if weight > 500.0 || (weight >= 400.0 && low <= 500.0) {
                 above
             } else {
                 1000.0 + above
@@ -417,7 +564,8 @@ impl FontContext {
         for family in families {
             let candidates = self.family_sources(family);
             if let Some(source) = self.best(&candidates, style.font_weight, style.italic, c) {
-                chosen = Some(self.instance(source, style.font_weight, style.font_size));
+                chosen =
+                    Some(self.instance(source, style.font_weight, style.font_size, style.italic));
                 break;
             }
         }
@@ -429,7 +577,7 @@ impl FontContext {
         chosen
     }
 
-    fn instance(&self, source_index: usize, weight: f32, size: f32) -> usize {
+    fn instance(&self, source_index: usize, weight: f32, size: f32, italic: bool) -> usize {
         let sources = self.sources.borrow();
         let source = &sources[source_index];
         let wght = source.wght_axis.map(|(low, high)| {
@@ -440,10 +588,14 @@ impl FontContext {
             )
         });
         let opsz = source.has_opsz.then_some(size);
+        let bold = weight >= 600.0 && wght.unwrap_or(source.weight.1) < 600.0;
+        let slanted = italic && !source.italic;
         let key = (
             source_index,
             wght.map_or(-1, |w| (w * 16.0) as i32),
             opsz.map_or(-1, |o| (o * 16.0) as i32),
+            bold,
+            slanted,
         );
         if let Some(found) = self.instance_keys.borrow().get(&key) {
             return *found;
@@ -460,6 +612,9 @@ impl FontContext {
         instances.push(Instance {
             source: source_index,
             face,
+            fit: std::cell::OnceCell::new(),
+            bold,
+            slanted,
         });
         let index = instances.len() - 1;
         self.instance_keys.borrow_mut().insert(key, index);
@@ -475,15 +630,22 @@ impl FontContext {
         let face = &instances[index].face;
         let raw = face.metrics();
         let scale = style.font_size / f32::from(face.units_per_em().max(1));
-        // Chrome rounds Skia's negative ascent, so an ascent of exactly x.5 rounds down.
-        let ascent = (f64::from(raw.hhea_ascender) * f64::from(style.font_size)
-            / f64::from(face.units_per_em().max(1))
-            - 0.5)
-            .ceil() as f32;
-        let descent = (f64::from(-raw.hhea_descender) * f64::from(style.font_size)
-            / f64::from(face.units_per_em().max(1))
-            + 0.5)
-            .floor() as f32;
+        // CoreText holds the ascent and descent as 16.16 fractions of the em, so
+        // values that look like exact halves round either way.
+        let em_fraction = |units: f32| {
+            (f64::from(units) / f64::from(face.units_per_em().max(1)) * 65536.0).round() / 65536.0
+        };
+        let rounded =
+            |units: f32| (em_fraction(units) * f64::from(style.font_size) + 0.5).floor() as f32;
+        let mut ascent = rounded(raw.hhea_ascender);
+        let descent = rounded(-raw.hhea_descender);
+        let source = &self.sources.borrow()[instances[index].source];
+        if cfg!(target_os = "macos")
+            && instances[index].source >= self.web_count
+            && RAISED.contains(&source.family.as_str())
+        {
+            ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+        }
         let line_gap = raw.hhea_line_gap * scale;
         let advance_of = |c: char| face.glyph_id(c).map(|glyph| face.advance(glyph) * scale);
         let x_height = raw
@@ -496,19 +658,62 @@ impl FontContext {
             line_gap,
             line_spacing: ascent + descent + line_gap.round(),
             x_height,
-            average_char_width: advance_of('0').unwrap_or(style.font_size * 0.5),
+            average_char_width: match raw.average_width > 0.0 {
+                true => raw.average_width * scale,
+                false => advance_of('0').unwrap_or(style.font_size * 0.5),
+            },
+            widest_char: raw.widest * scale,
             underline_offset: -raw.underline_position * scale,
             underline_thickness: raw.underline_thickness * scale,
         }
     }
 
     /// Shapes text in the fonts a style asks for, falling back per character.
-    pub fn shape(&self, style: &ComputedStyle, text: &str) -> ShapedText {
+    ///
+    /// The result is remembered, since laying a page out again mostly shapes the same text.
+    pub fn shape(&self, style: &ComputedStyle, text: &str) -> Rc<ShapedText> {
+        let key = ShapeKey {
+            family: Rc::clone(&style.font_family),
+            features: Rc::clone(&style.font_features),
+            numbers: [
+                style.font_weight,
+                style.font_size,
+                style.letter_spacing,
+                style.word_spacing,
+            ]
+            .map(f32::to_bits),
+            italic: style.italic,
+            tabular: style.tabular_nums,
+        };
+        if let Some(found) = self.shaped.borrow().get(&key).and_then(|map| map.get(text)) {
+            return Rc::clone(found);
+        }
+        let shaped = Rc::new(self.shape_anew(style, text));
+        let mut cache = self.shaped.borrow_mut();
+        if self.shaped_count.get() >= MAX_SHAPED {
+            cache.clear();
+            self.shaped_count.set(0);
+        }
+        self.shaped_count.set(self.shaped_count.get() + 1);
+        cache
+            .entry(key)
+            .or_default()
+            .insert(text.to_owned(), Rc::clone(&shaped));
+        shaped
+    }
+
+    fn shape_anew(&self, style: &ComputedStyle, text: &str) -> ShapedText {
         let mut features: Vec<Feature> = style
             .font_features
             .iter()
             .map(|&(tag, value)| Feature { tag, value })
             .collect();
+        // Letter spacing switches optional ligatures off, as the CSS specification asks.
+        if style.letter_spacing != 0.0 {
+            for tag in [*b"liga", *b"clig"] {
+                features.push(Feature { tag, value: 0 });
+            }
+        }
         if style.tabular_nums {
             features.push(Feature {
                 tag: *b"tnum",
@@ -519,7 +724,7 @@ impl FontContext {
         let mut pen = 0.0f32;
         let mut run_start = 0usize;
         let mut run_font: Option<usize> = None;
-        let mut flush =
+        let flush =
             |font: Option<usize>, range: (usize, usize), glyphs: &mut Vec<Glyph>, pen: &mut f32| {
                 let Some(font) = font else {
                     return;
@@ -591,6 +796,63 @@ impl FontContext {
         }
     }
 
+    /// A glyph's outline at `size` pixels per em, as path commands in pixels, y up, unfitted.
+    pub fn outline_at(&self, font: usize, glyph: u16, size: f32) -> Vec<PathCommand> {
+        let (commands, units) = self.outline(font, glyph);
+        let scale = size / units;
+        commands
+            .into_iter()
+            .map(|command| match command {
+                PathCommand::MoveTo(x, y) => PathCommand::MoveTo(x * scale, y * scale),
+                PathCommand::LineTo(x, y) => PathCommand::LineTo(x * scale, y * scale),
+                PathCommand::QuadTo(a, b, x, y) => {
+                    PathCommand::QuadTo(a * scale, b * scale, x * scale, y * scale)
+                }
+                PathCommand::Close => PathCommand::Close,
+            })
+            .collect()
+    }
+
+    /// A glyph's outline at `size` pixels per em, as path commands in pixels, y up.
+    ///
+    /// Web fonts get the vertical grid fitting Chrome's text shows at small whole sizes.
+    /// Fonts of the system get the strokes its own text has, unless they are to be plain.
+    pub fn glyph_path(&self, font: usize, glyph: u16, size: f32, plain: bool) -> Vec<PathCommand> {
+        let instances = self.instances.borrow();
+        let Some(instance) = instances.get(font) else {
+            return Vec::new();
+        };
+        let face = &instance.face;
+        let fit = (instance.source < self.web_count)
+            .then(|| *instance.fit.get_or_init(|| GridFit::new(face)))
+            .flatten();
+        let made_up = instance.bold || instance.slanted;
+        if let Some(fit) = fit.filter(|_| !made_up) {
+            return fit.fitted_path(face, glyph, size);
+        }
+        let scale = size / f32::from(face.units_per_em().max(1));
+        let mut outline = face.outline(glyph);
+        for point in outline.contours.iter_mut().flatten() {
+            point.x *= scale;
+            point.y *= scale;
+        }
+        if cfg!(target_os = "macos") && !plain && instance.source >= self.web_count {
+            let amount = (0.0105 * size - 0.015).clamp(0.0, 0.575);
+            outline.embolden(amount);
+        }
+        if instance.bold {
+            // Between these sizes the share of the size that strokes grow by shrinks.
+            let along = ((size - 9.0) / (36.0 - 9.0)).clamp(0.0, 1.0);
+            outline.embolden(size * (1.0 / 24.0 + (1.0 / 32.0 - 1.0 / 24.0) * along));
+        }
+        if instance.slanted {
+            for point in outline.contours.iter_mut().flatten() {
+                point.x += point.y * 0.25;
+            }
+        }
+        outline.to_path()
+    }
+
     /// The family name of a font instance, for debugging.
     pub fn family_of(&self, font: usize) -> String {
         let instances = self.instances.borrow();
@@ -630,10 +892,36 @@ fn source(
     }
 }
 
-/// Reads the descriptors of an `@font-face` rule: family, weight range, style, ranges and the first usable URL.
-pub fn parse_font_face(
-    declarations: &[crate::css::Declaration],
-) -> Option<(String, (f32, f32), bool, Vec<(u32, u32)>, String)> {
+/// What an `@font-face` rule says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontFace {
+    /// The family name, lowercased.
+    pub family: String,
+    /// The range of weights the face covers.
+    pub weight: (f32, f32),
+    /// Whether the face is italic.
+    pub italic: bool,
+    /// The code point ranges the face may be used for. Empty means all.
+    pub ranges: Vec<(u32, u32)>,
+    /// The first usable URL.
+    pub url: String,
+}
+
+impl FontFace {
+    /// The face with its font file.
+    pub fn loaded(self, data: Vec<u8>) -> WebFont {
+        WebFont {
+            family: self.family,
+            weight: self.weight,
+            italic: self.italic,
+            ranges: self.ranges,
+            data: Rc::new(data),
+        }
+    }
+}
+
+/// Reads the descriptors of an `@font-face` rule.
+pub fn parse_font_face(declarations: &[crate::css::Declaration]) -> Option<FontFace> {
     let get = |name: &str| {
         declarations
             .iter()
@@ -721,5 +1009,11 @@ pub fn parse_font_face(
             break;
         }
     }
-    Some((family, weight, italic, ranges, url?))
+    Some(FontFace {
+        family,
+        weight,
+        italic,
+        ranges,
+        url: url?,
+    })
 }

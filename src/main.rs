@@ -9,7 +9,7 @@ const USAGE: &str = "\
 A from-scratch browser engine, measured against Chrome.
 
 Usage:
-  wavelength render <page.html or URL> [--out FILE] [--width N] [--height N]
+  wavelength render <page.html or URL> [--out FILE] [--width N] [--height N] [--full] [--scale N] [--no-js]
   wavelength browse [URL]...
   wavelength compare <page.html>... [--out DIR] [--width N] [--height N] [--max-diff PERCENT]
 
@@ -23,6 +23,9 @@ Options:
   --out PATH          Where to write the output
   --width N           Viewport width in pixels (default: 800)
   --height N          Viewport height in pixels (default: 600)
+  --full              Render the whole page, not just the first viewport
+  --scale N           Device pixels to a CSS pixel, for high-density displays (default 1)
+  --no-js             Do not run the page's scripts (builds with the `js` feature)
   --max-diff PERCENT  Exit with an error if any page differs by more than this
   -h, --help          Show this help
   -V, --version       Show the version
@@ -35,6 +38,11 @@ struct Options {
     out: Option<PathBuf>,
     viewport: Viewport,
     max_diff: Option<f64>,
+    full: bool,
+    /// Whether to leave scripts off.
+    no_js: bool,
+    /// Device pixels to a CSS pixel.
+    scale: u32,
 }
 
 fn main() -> ExitCode {
@@ -57,8 +65,8 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "render" => render(parse_options(arguments)?),
         "compare" => compare(parse_options(arguments)?),
         "browse" => browse(arguments.collect()),
-        "styles" => styles(parse_options(arguments)?),
         "boxes" => boxes(parse_options(arguments)?),
+        "texts" => texts(parse_options(arguments)?),
         "" | "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -90,6 +98,9 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Options>
         out: None,
         viewport: Viewport::default(),
         max_diff: None,
+        full: false,
+        no_js: false,
+        scale: 1,
     };
     while let Some(argument) = arguments.next() {
         let mut value = |flag: &str| {
@@ -98,9 +109,15 @@ fn parse_options(mut arguments: impl Iterator<Item = String>) -> Result<Options>
                 .ok_or_else(|| Error::Usage(format!("{flag} needs a value")))
         };
         match argument.as_str() {
+            "--full" => options.full = true,
+            "--no-js" => options.no_js = true,
             "--out" | "-o" => options.out = Some(PathBuf::from(value("--out")?)),
             "--width" => options.viewport.width = dimension("--width", &value("--width")?)?,
             "--height" => options.viewport.height = dimension("--height", &value("--height")?)?,
+            "--scale" => {
+                // Four is already more than any display has.
+                options.scale = dimension("--scale", &value("--scale")?)?.min(4);
+            }
             "--max-diff" => {
                 let text = value("--max-diff")?;
                 let percent = text
@@ -131,17 +148,54 @@ fn render(options: Options) -> Result<()> {
     let [page] = &options.pages[..] else {
         return Err(Error::Usage("render takes exactly one page".to_owned()));
     };
-    let out = options.out.unwrap_or_else(|| PathBuf::from("render.png"));
+    let out = options
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("render.png"));
     let target = url::from_input(&page.to_string_lossy());
-    let page = Page::fetch(&target, options.viewport)?;
-    match std::env::var("WAVELENGTH_ENGINE").as_deref() {
-        Ok("old") => page.render(),
-        Ok("full") => page.render_new(true),
-        _ => page.render_new(false),
-    }
-    .save(&out)?;
+    let picture = |page: &Page| {
+        if options.full {
+            page.render_full(options.scale)
+        } else {
+            page.render_scaled(0.0, options.scale)
+        }
+    };
+    render_target(&target, &options, &picture)?.save(&out)?;
     println!("wrote {}", out.display());
     Ok(())
+}
+
+/// Loads a page, runs its scripts unless told not to, and draws it.
+#[cfg(feature = "js")]
+fn render_target(
+    target: &str,
+    options: &Options,
+    picture: &dyn Fn(&Page) -> wavelength::image::Image,
+) -> Result<wavelength::image::Image> {
+    use wavelength::script::LivePage;
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+    if options.no_js {
+        return Ok(picture(&Page::fetch(target, options.viewport)?));
+    }
+    let mut live = LivePage::fetch(target, options.viewport)?;
+    live.settle(PATIENCE);
+    if std::env::var_os("WAVELENGTH_CONSOLE").is_some() {
+        for line in live.console() {
+            eprintln!("{line}");
+        }
+    }
+    let drawn = picture(&live.page());
+    Ok(drawn)
+}
+
+/// Loads a page and draws it.
+#[cfg(not(feature = "js"))]
+fn render_target(
+    target: &str,
+    options: &Options,
+    picture: &dyn Fn(&Page) -> wavelength::image::Image,
+) -> Result<wavelength::image::Image> {
+    Ok(picture(&Page::fetch(target, options.viewport)?))
 }
 
 fn compare(options: Options) -> Result<()> {
@@ -171,41 +225,6 @@ fn compare(options: Options) -> Result<()> {
             )));
         }
     }
-    Ok(())
-}
-
-fn styles(options: Options) -> Result<()> {
-    let target = url::from_input(&options.pages[0].to_string_lossy());
-    let page = Page::fetch(&target, options.viewport)?;
-    let doc = page.document();
-    let mut out = String::from("[");
-    let mut first = true;
-    let mut order = Vec::new();
-    let mut stack = vec![doc.root()];
-    while let Some(id) = stack.pop() {
-        order.push(id);
-        stack.extend(doc.node(id).children.iter().rev());
-    }
-    for id in order {
-        let Some(element) = doc.element(id) else {
-            continue;
-        };
-        let s = &page.tree.styles[id.index()];
-        let c = s.color.to_u8();
-        let bg = s.background_color.resolve(s.color).to_u8();
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(&format!(
-            "\n[\"{}\",\"{:?}\",\"{:?}\",{},{},[{},{},{},{}],[{},{},{},{}],\"{:?}\",{},{},{},{},{},{}]",
-            element.name, s.display, s.position, s.font_size, s.font_weight, c[0], c[1], c[2], c[3],
-            bg[0], bg[1], bg[2], bg[3], s.line_height, s.letter_spacing, s.opacity,
-            s.margin_top.map_or("null".to_owned(), |m| m.px.to_string()), s.padding_left.px, s.border_widths()[0], s.flex_grow
-        ));
-    }
-    out.push_str("\n]");
-    println!("{out}");
     Ok(())
 }
 
@@ -272,6 +291,50 @@ fn boxes(options: Options) -> Result<()> {
             )),
             None => out.push_str(&format!("\n[\"{}\"]", element.name)),
         }
+    }
+    out.push_str("\n]");
+    println!("{out}");
+    Ok(())
+}
+
+fn texts(options: Options) -> Result<()> {
+    use wavelength::engine::layout::{BoxFragment, Fragment};
+    let target = url::from_input(&options.pages[0].to_string_lossy());
+    let page = Page::fetch(&target, options.viewport)?;
+    let mut out = String::from("[");
+    fn walk(frag: &BoxFragment, out: &mut String) {
+        for child in &frag.children {
+            match child {
+                Fragment::Box(child) => walk(child, out),
+                Fragment::Text(text) => {
+                    let glyphs = &text.shaped.glyphs[text.glyphs.0..text.glyphs.1];
+                    let start = glyphs.first().map_or(0, |g| g.cluster as usize);
+                    let end = text
+                        .shaped
+                        .glyphs
+                        .get(text.glyphs.1)
+                        .map_or(text.shaped.text.len(), |g| g.cluster as usize);
+                    let content: String = text.shaped.text[start..end]
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                        .collect();
+                    if out.len() > 1 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "\n[{},{},{},{},\"{}\"]",
+                        text.x.to_f64(),
+                        (text.baseline - text.ascent).to_f64(),
+                        text.width.to_f64(),
+                        (text.ascent + text.descent).to_f64(),
+                        content.replace('"', "\\\"")
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(root) = page.fragments() {
+        walk(root, &mut out);
     }
     out.push_str("\n]");
     println!("{out}");

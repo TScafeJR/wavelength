@@ -1,15 +1,85 @@
 //! Replaced elements: SVG, images and form fields.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::inline::segments;
 use super::{BoxFragment, Content, Fragment, Layout, TextFragment};
-use crate::dom::NodeId;
+use crate::dom::{Document, Element, NodeId};
 use crate::engine::style::{ComputedStyle, LineHeight};
 use crate::units::Lu;
 
+/// What a menu keeps free on the left and for its arrow.
+const SELECT_LEFT: Lu = Lu(4 * 64);
+const SELECT_ARROW: Lu = Lu(12 * 64);
+
 /// A width that stands for "as wide as the container allows".
 const FILL: Lu = Lu(64_000_000);
+
+/// The size of the bitmap of a `canvas` element.
+pub(crate) fn canvas_size(element: &Element) -> (u32, u32) {
+    let number = |name: &str, default: u32| {
+        let digits = element.attribute(name).unwrap_or_default().trim_start();
+        let digits = digits.trim_start_matches('+');
+        let end = digits
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(digits.len());
+        digits[..end].parse().unwrap_or(default)
+    };
+    (number("width", 300), number("height", 150))
+}
+
+/// The options of a `select` element, with what is shown for them.
+pub(crate) fn menu_options(doc: &Document, node: NodeId) -> Vec<(NodeId, String)> {
+    let mut out = Vec::new();
+    let mut waiting: Vec<NodeId> = doc.node(node).children.iter().rev().copied().collect();
+    while let Some(id) = waiting.pop() {
+        match doc.element(id).map(|element| element.name.as_str()) {
+            Some("option") => {
+                let label = doc.element(id).and_then(|e| e.attribute("label"));
+                let text = match label.filter(|label| !label.is_empty()) {
+                    Some(label) => label.to_owned(),
+                    None => doc.text_content(id),
+                };
+                let words: Vec<&str> = text.split_whitespace().collect();
+                out.push((id, words.join(" ")));
+            }
+            Some(_) => waiting.extend(doc.node(id).children.iter().rev()),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Which option of a `select` element is chosen: the one picked, or else what its markup says.
+pub(crate) fn chosen_option(
+    doc: &Document,
+    values: &HashMap<NodeId, String>,
+    node: NodeId,
+) -> Option<usize> {
+    if let Some(index) = values.get(&node) {
+        return index.parse().ok();
+    }
+    let options = menu_options(doc, node);
+    let has = |id: NodeId, name: &str| {
+        doc.element(id)
+            .is_some_and(|element| element.attribute(name).is_some())
+    };
+    options
+        .iter()
+        .rposition(|(id, _)| has(*id, "selected"))
+        .or_else(|| options.iter().position(|(id, _)| !has(*id, "disabled")))
+}
+
+/// Whether a checkbox or radio button is on.
+pub(crate) fn is_checked(doc: &Document, values: &HashMap<NodeId, String>, node: NodeId) -> bool {
+    match values.get(&node) {
+        Some(state) => state == "1",
+        None => doc
+            .element(node)
+            .is_some_and(|element| element.attribute("checked").is_some()),
+    }
+}
 
 impl Layout<'_> {
     /// The natural width, height and width-to-height ratio of a replaced element.
@@ -39,21 +109,138 @@ impl Layout<'_> {
                 (width, height, ratio)
             }
             "img" => match self.image_sizes.get(&node) {
-                Some(&(width, height)) => {
-                    let (width, height) = (
-                        number("width").unwrap_or(width as f32),
-                        number("height").unwrap_or(height as f32),
-                    );
-                    (
-                        Some(width),
-                        Some(height),
-                        (height > 0.0).then(|| width / height),
-                    )
-                }
-                None => (number("width"), number("height"), None),
+                Some(&natural) => natural,
+                // Until it arrives, its attributes say what shape it has.
+                None => match (number("width"), number("height")) {
+                    (Some(width), Some(height)) if height > 0.0 => {
+                        (Some(width), Some(height), Some(width / height))
+                    }
+                    (width, height) => (width.or(Some(0.0)), height.or(Some(0.0)), None),
+                },
             },
+            "canvas" => {
+                let (width, height) = canvas_size(element);
+                let (width, height) = (width as f32, height as f32);
+                (
+                    Some(width),
+                    Some(height),
+                    (height > 0.0).then(|| width / height),
+                )
+            }
             _ => (None, None, None),
         }
+    }
+
+    fn button_label(&self, node: NodeId) -> String {
+        let element = self.doc.element(node);
+        let attribute = |name: &str| element.and_then(|e| e.attribute(name));
+        let kind = attribute("type").unwrap_or_default().to_ascii_lowercase();
+        let default = match kind.as_str() {
+            "submit" => "Submit",
+            "reset" => "Reset",
+            _ => "",
+        };
+        attribute("value").unwrap_or(default).to_owned()
+    }
+
+    /// The options of a menu, with what is shown for them.
+    fn options(&self, node: NodeId) -> Vec<(NodeId, String)> {
+        menu_options(self.doc, node)
+    }
+
+    /// Whether a menu shows several options at once.
+    fn is_list(&self, node: NodeId) -> bool {
+        self.rows(node).is_some()
+    }
+
+    fn rows(&self, node: NodeId) -> Option<i32> {
+        let element = self.doc.element(node)?;
+        let size = element
+            .attribute("size")
+            .and_then(|size| size.trim().parse::<i32>().ok())
+            .filter(|size| *size > 0);
+        match (size, element.attribute("multiple").is_some()) {
+            (Some(1), false) | (None, false) => None,
+            (size, _) => Some(size.unwrap_or(4).min(100)),
+        }
+    }
+
+    fn layout_select(
+        &self,
+        node: NodeId,
+        frag: &mut BoxFragment,
+        content_w: Lu,
+        content_h: Option<Lu>,
+    ) -> Lu {
+        let style = Rc::clone(&frag.style);
+        let metrics = self.fonts.metrics(&style);
+        let (ascent, descent) = (Lu::from_f32(metrics.ascent), Lu::from_f32(metrics.descent));
+        let options = self.options(node);
+        let line = ascent + descent;
+        let plain = style.appearance_none;
+        let row = line + if plain { Lu::ZERO } else { Lu::px(2) };
+        let (shown, height): (Vec<String>, Lu) = match self.rows(node) {
+            Some(rows) => (
+                options
+                    .into_iter()
+                    .take(rows as usize)
+                    .map(|(_, label)| label)
+                    .collect(),
+                content_h.unwrap_or(row * rows),
+            ),
+            None => {
+                let chosen = chosen_option(self.doc, self.values, node);
+                let label = chosen.and_then(|index| options.get(index));
+                (
+                    label.map(|(_, label)| label.clone()).into_iter().collect(),
+                    content_h.unwrap_or(row),
+                )
+            }
+        };
+        let single = !self.is_list(node);
+        if single && !plain {
+            frag.content = Content::Control;
+        }
+        let left = frag.border.left
+            + frag.padding.left
+            + match (single, plain) {
+                (true, false) => SELECT_LEFT,
+                (false, _) => Lu::px(2),
+                _ => Lu::ZERO,
+            };
+        let top = frag.border.top
+            + frag.padding.top
+            + if single {
+                (height - line) / 2
+            } else {
+                (row - line) / 2
+            };
+        frag.first_baseline = Some(top + ascent);
+        frag.last_baseline = frag.first_baseline;
+        for (index, label) in shown.into_iter().enumerate() {
+            let shaped = self.fonts.shape(&style, &label);
+            let room = content_w
+                - if single && !plain {
+                    SELECT_ARROW
+                } else {
+                    Lu::ZERO
+                };
+            let count = shaped
+                .glyphs
+                .partition_point(|glyph| Lu::from_f32(glyph.x + glyph.advance) <= room + Lu::px(1));
+            frag.children.push(Fragment::Text(TextFragment {
+                node,
+                style: Rc::clone(&style),
+                x: left,
+                baseline: top + ascent + row * index as i32,
+                width: Lu::from_f32_ceil(shaped.width),
+                ascent,
+                descent,
+                glyphs: (0, count),
+                shaped,
+            }));
+        }
+        height
     }
 
     fn control_line_height(&self, style: &ComputedStyle) -> Lu {
@@ -75,15 +262,14 @@ impl Layout<'_> {
                     .unwrap_or("text");
                 match kind.to_ascii_lowercase().as_str() {
                     "checkbox" | "radio" => Lu::px(13),
+                    "range" => Lu::px(129),
                     "hidden" => Lu::ZERO,
+                    "image" => Lu::ZERO,
                     "submit" | "button" | "reset" => {
-                        let label = self
-                            .doc
-                            .element(node)
-                            .and_then(|e| e.attribute("value"))
-                            .unwrap_or("Submit");
-                        Lu::from_f32_ceil(self.fonts.shape(style, label).width)
+                        let label = self.button_label(node);
+                        Lu::from_f32_ceil(self.fonts.shape(style, &label).width)
                     }
+                    "file" => Lu::px(253),
                     _ => {
                         let size = self
                             .doc
@@ -92,10 +278,27 @@ impl Layout<'_> {
                             .and_then(|size| size.parse::<f32>().ok())
                             .unwrap_or(20.0);
                         // Chrome sizes a text field from the font's average character width.
-                        Lu::from_f32(self.fonts.metrics(style).average_char_width * size)
-                            .max(Lu::ZERO)
+                        let metrics = self.fonts.metrics(style);
+                        let one = metrics.average_char_width;
+                        let spare = (metrics.widest_char - one).max(0.0);
+                        Lu::from_f32((one * size + spare).ceil()).max(Lu::ZERO)
                     }
                 }
+            }
+            "progress" => Lu::from_f32(style.font_size * 10.0),
+            "meter" => Lu::from_f32(style.font_size * 5.0),
+            "select" => {
+                let widest = self
+                    .options(node)
+                    .iter()
+                    .map(|(_, label)| self.fonts.shape(style, label).width)
+                    .fold(0.0, f32::max);
+                let extra = match (self.is_list(node), style.appearance_none) {
+                    (false, false) => SELECT_LEFT + SELECT_ARROW,
+                    (true, _) => Lu::px(4),
+                    _ => Lu::ZERO,
+                };
+                Lu::from_f32_ceil(widest) + extra
             }
             "textarea" => {
                 let columns = self
@@ -134,7 +337,7 @@ impl Layout<'_> {
     ) -> Lu {
         let style = Rc::clone(&frag.style);
         match self.tag(node) {
-            "svg" | "img" => {
+            "svg" | "img" | "canvas" => {
                 frag.content = if self.tag(node) == "svg" {
                     Content::Svg
                 } else {
@@ -148,6 +351,11 @@ impl Layout<'_> {
                         (None, Some(height)) => Lu::from_f32(height),
                         _ => Lu::px(150),
                     })
+            }
+            "select" => self.layout_select(node, frag, content_w, content_h),
+            "progress" | "meter" => {
+                frag.content = Content::Control;
+                content_h.unwrap_or_else(|| Lu::from_f32(style.font_size))
             }
             "input" | "textarea" => {
                 let multiline = self.tag(node) == "textarea";
@@ -176,8 +384,42 @@ impl Layout<'_> {
                     .and_then(|e| e.attribute("type"))
                     .unwrap_or("text")
                     .to_ascii_lowercase();
-                if matches!(kind.as_str(), "checkbox" | "radio" | "hidden") && !multiline {
-                    return content_h.unwrap_or(Lu::px(13));
+                if matches!(kind.as_str(), "checkbox" | "radio" | "range") && !multiline {
+                    if !style.appearance_none {
+                        frag.content = Content::Control;
+                    }
+                    let height = if kind == "range" { 16 } else { 13 };
+                    return content_h.unwrap_or(Lu::px(height));
+                }
+                if matches!(kind.as_str(), "hidden" | "image") && !multiline {
+                    return content_h.unwrap_or(Lu::ZERO);
+                }
+                let button = matches!(kind.as_str(), "submit" | "button" | "reset") && !multiline;
+                let typed = match kind.as_str() {
+                    _ if multiline => typed,
+                    "submit" | "button" | "reset" => Some(self.button_label(node)),
+                    // What is secret is never shown.
+                    "password" => typed.map(|text| "\u{2022}".repeat(text.chars().count())),
+                    "file" => Some("Choose File  No file chosen".to_owned()),
+                    _ => typed,
+                };
+                let empty_metrics = self.fonts.metrics(&style);
+                let empty_ascent = Lu::from_f32(empty_metrics.ascent);
+                let empty_leading =
+                    (line_height - empty_ascent - Lu::from_f32(empty_metrics.descent)) / 2;
+                let top = if multiline {
+                    Lu::ZERO
+                } else {
+                    (height - line_height) / 2
+                };
+                let baseline = frag.border.top
+                    + frag.padding.top
+                    + top
+                    + empty_ascent
+                    + Lu::px(empty_leading.floor());
+                if !multiline {
+                    frag.first_baseline = Some(baseline);
+                    frag.last_baseline = Some(baseline);
                 }
                 let (text, text_style) = match typed.filter(|text| !text.is_empty()) {
                     Some(text) => (text, Rc::clone(&style)),
@@ -197,14 +439,18 @@ impl Layout<'_> {
                     (Lu::from_f32(metrics.ascent), Lu::from_f32(metrics.descent));
                 let half_leading = (line_height - ascent - descent) / 2;
                 let above = ascent + Lu::px(half_leading.floor());
-                let origin_x = frag.border.left + frag.padding.left;
+                let shaped = self.fonts.shape(&text_style, &text);
+                let mut origin_x = frag.border.left + frag.padding.left;
+                if button {
+                    origin_x +=
+                        ((content_w - Lu::from_f32_ceil(shaped.width)) / 2).clamp_min_zero();
+                }
                 let origin_y = frag.border.top + frag.padding.top;
-                let shaped = Rc::new(self.fonts.shape(&text_style, &text));
                 let mut lines: Vec<(usize, usize, f32)> = Vec::new();
                 if multiline {
                     let (mut start, mut end, mut width, mut trimmed) =
                         (0usize, 0usize, 0.0f32, (0usize, 0.0f32));
-                    for segment in segments(&shaped, true, false) {
+                    for segment in segments(&shaped, true, false, false) {
                         if !segment.space
                             && end > start
                             && Lu::from_f32_ceil(width + segment.width) > content_w

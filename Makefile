@@ -5,9 +5,10 @@ REPORT   := report
 BIN      := target/release/wavelength
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
-# The browser window needs a display, so it is only built into the binary on macOS.
+# The browser window needs a display, and JavaScript a large prebuilt library, so they
+# are only built in on macOS. Override with `make build FEATURES=--features=window`.
 ifeq ($(shell uname),Darwin)
-FEATURES := --features window
+FEATURES := --features window,js
 endif
 
 # The macOS app bundle. Override APP_DIR to install somewhere else,

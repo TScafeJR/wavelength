@@ -16,6 +16,8 @@ pub enum Error {
     Network(String),
     /// The browser window could not be opened or updated.
     Window(String),
+    /// The scripts of a page could not be started.
+    Script(String),
     /// A selector passed to the page API is not supported.
     Selector(String),
     /// Chrome could not produce a reference screenshot.
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Self::Image(message) => write!(f, "image error: {message}"),
             Self::Network(message) => write!(f, "could not load {message}"),
             Self::Window(message) => write!(f, "window error: {message}"),
+            Self::Script(message) => write!(f, "script error: {message}"),
             Self::Selector(selector) => write!(f, "unsupported selector: {selector}"),
             Self::Chrome(message) => write!(f, "Chrome reference failed: {message}"),
             Self::BrowserNotFound => write!(

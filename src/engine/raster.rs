@@ -57,22 +57,59 @@ impl Transform {
         (a * x + c * y + e, b * x + d * y + f)
     }
 
-    /// Whether the transform only moves things by whole pixels.
-    pub fn is_integer_translation(&self) -> bool {
+    /// The whole-number scale and whole-pixel offset the transform amounts to, if that is all it does.
+    pub fn pixel_steps(&self) -> Option<PixelSteps> {
         let [a, b, c, d, e, f] = self.m;
-        a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 && e.fract() == 0.0 && f.fract() == 0.0
+        let whole = |value: f32| value.fract() == 0.0;
+        (a == d && a >= 1.0 && b == 0.0 && c == 0.0 && whole(a) && whole(e) && whole(f)).then_some(
+            PixelSteps {
+                scale: a as i32,
+                dx: e as i32,
+                dy: f as i32,
+            },
+        )
     }
 
-    /// Whether the transform only moves things, by any amount.
-    pub fn is_translation(&self) -> bool {
+    /// The whole number the transform scales by, if it does nothing else but move things.
+    pub fn whole_scale(&self) -> Option<f32> {
         let [a, b, c, d, ..] = self.m;
-        a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0
+        (a == d && a >= 1.0 && a.fract() == 0.0 && b == 0.0 && c == 0.0).then_some(a)
     }
 
     /// The factor lengths grow by, taken as the mean of both axes.
     pub fn mean_scale(&self) -> f32 {
         let [a, b, c, d, ..] = self.m;
         (a * d - b * c).abs().sqrt()
+    }
+}
+
+/// A whole-number scale followed by a whole-pixel offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelSteps {
+    /// The scale.
+    pub scale: i32,
+    /// The horizontal offset, in device pixels.
+    pub dx: i32,
+    /// The vertical offset.
+    pub dy: i32,
+}
+
+impl PixelSteps {
+    /// Maps a box given as left, top, right and bottom.
+    pub fn rect(&self, rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let map = |value: i32, offset: i32| value.saturating_mul(self.scale).saturating_add(offset);
+        (
+            map(rect.0, self.dx),
+            map(rect.1, self.dy),
+            map(rect.2, self.dx),
+            map(rect.3, self.dy),
+        )
+    }
+
+    /// Maps corner radii.
+    pub fn radii(&self, radii: [(f32, f32); 4]) -> [(f32, f32); 4] {
+        let scale = self.scale as f32;
+        radii.map(|(h, v)| (h * scale, v * scale))
     }
 }
 
@@ -234,13 +271,74 @@ impl Path {
         Self { segments }
     }
 
+    /// The box around the path and its control points, as left, top, right and bottom.
+    pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut bounds = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut include = |x: f32, y: f32| {
+            bounds = (
+                bounds.0.min(x),
+                bounds.1.min(y),
+                bounds.2.max(x),
+                bounds.3.max(y),
+            );
+        };
+        for segment in &self.segments {
+            match *segment {
+                Segment::Move(x, y) | Segment::Line(x, y) => include(x, y),
+                Segment::Quad(cx, cy, x, y) => {
+                    include(cx, cy);
+                    include(x, y);
+                }
+                Segment::Cubic(ax, ay, bx, by, x, y) => {
+                    include(ax, ay);
+                    include(bx, by);
+                    include(x, y);
+                }
+                Segment::Close => {}
+            }
+        }
+        (bounds.0 <= bounds.2).then_some(bounds)
+    }
+
+    /// The whole-pixel corner of the path's bounds, and the area they cover at `scale`
+    /// with a margin around them. Returns `None` for an empty path.
+    pub fn origin_and_area(&self, scale: f32, margin: f32) -> Option<(f32, f32, f32)> {
+        self.bounds().map(|bounds| {
+            let side = |from: f32, to: f32| (to - from) * scale + 2.0 * margin;
+            (
+                bounds.0.floor(),
+                bounds.1.floor(),
+                side(bounds.0, bounds.2) * side(bounds.1, bounds.3),
+            )
+        })
+    }
+
+    /// Appends the exact shape of the path to a key.
+    pub fn key_into(&self, key: &mut Vec<u32>) {
+        for segment in &self.segments {
+            match *segment {
+                Segment::Move(x, y) => key.extend([0, x.to_bits(), y.to_bits()]),
+                Segment::Line(x, y) => key.extend([1, x.to_bits(), y.to_bits()]),
+                Segment::Quad(a, b, x, y) => {
+                    key.push(2);
+                    key.extend([a, b, x, y].map(f32::to_bits));
+                }
+                Segment::Cubic(a, b, c, d, x, y) => {
+                    key.push(3);
+                    key.extend([a, b, c, d, x, y].map(f32::to_bits));
+                }
+                Segment::Close => key.push(4),
+            }
+        }
+    }
+
     /// Flattens the path into polylines, one per contour, with whether each was closed.
     pub fn flatten(&self) -> Vec<(Vec<(f32, f32)>, bool)> {
         let mut contours: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
         let mut current: Vec<(f32, f32)> = Vec::new();
-        let mut finish = |current: &mut Vec<(f32, f32)>,
-                          closed: bool,
-                          contours: &mut Vec<(Vec<(f32, f32)>, bool)>| {
+        let finish = |current: &mut Vec<(f32, f32)>,
+                      closed: bool,
+                      contours: &mut Vec<(Vec<(f32, f32)>, bool)>| {
             if current.len() > 1 || (closed && !current.is_empty()) {
                 contours.push((std::mem::take(current), closed));
             }
@@ -307,6 +405,36 @@ impl Path {
         contours
     }
 
+    /// The rectangle this path is, as (left, top, right, bottom), if it is one axis-aligned rectangle.
+    pub fn as_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let contours = self.flatten();
+        let [(points, _)] = &contours[..] else {
+            return None;
+        };
+        let mut points = points.clone();
+        if points.len() == 5 && points.first() == points.last() {
+            points.pop();
+        }
+        if points.len() != 4 {
+            return None;
+        }
+        let aligned = (0..4).all(|index| {
+            let (a, b) = (points[index], points[(index + 1) % 4]);
+            (a.0 == b.0) != (a.1 == b.1)
+        });
+        if !aligned {
+            return None;
+        }
+        let xs = points.iter().map(|point| point.0);
+        let ys = points.iter().map(|point| point.1);
+        Some((
+            xs.clone().fold(f32::MAX, f32::min),
+            ys.clone().fold(f32::MAX, f32::min),
+            xs.fold(f32::MIN, f32::max),
+            ys.fold(f32::MIN, f32::max),
+        ))
+    }
+
     /// The outline of the path stroked with the given pen, as a path to fill with the non-zero rule.
     ///
     /// `cap` is 0 for butt, 1 for round, 2 for square; `join` is 0 for miter, 1 for round, 2 for bevel.
@@ -316,7 +444,7 @@ impl Path {
         if half <= 0.0 {
             return out;
         }
-        let mut polygon = |points: &[(f32, f32)], out: &mut Path| {
+        let polygon = |points: &[(f32, f32)], out: &mut Path| {
             // Every piece winds the same way so that overlaps add up under the non-zero rule.
             let area: f32 = points
                 .iter()
@@ -490,6 +618,166 @@ impl Mask {
     }
 }
 
+/// The coverage of a rounded rectangle at a pixel centre, the way Chrome's GPU rasteriser computes it:
+/// full inside the straight edges, and in each corner half a pixel around an approximate distance to the ellipse.
+///
+/// `rect` is (left, top, right, bottom) and `radii` are (rx, ry) for the
+/// top-left, top-right, bottom-right and bottom-left corners.
+pub fn rounded_rect_coverage(
+    x: f32,
+    y: f32,
+    rect: (f32, f32, f32, f32),
+    radii: &[(f32, f32); 4],
+) -> f32 {
+    let (left, top, right, bottom) = rect;
+    // Straight edges are half a pixel wide ramps, which is a hard edge on whole-pixel boxes.
+    let edge = (x - left + 0.5)
+        .min(right - x + 0.5)
+        .min(y - top + 0.5)
+        .min(bottom - y + 0.5)
+        .clamp(0.0, 1.0);
+    if edge <= 0.0 {
+        return 0.0;
+    }
+    // Beyond a square corner the distance is to the corner point itself.
+    let (out_x, out_y) = ((left - x).max(x - right), (top - y).max(y - bottom));
+    if out_x > 0.0 && out_y > 0.0 {
+        let sharp = |radius: (f32, f32)| radius.0 <= 0.0 || radius.1 <= 0.0;
+        let which = match (x < left, y < top) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        if sharp(radii[which]) {
+            return (0.5 - (out_x * out_x + out_y * out_y).sqrt()).clamp(0.0, 1.0);
+        }
+    }
+    let corner =
+        |(rx, ry): (f32, f32), cx: f32, cy: f32, inside_x: bool, inside_y: bool| -> Option<f32> {
+            if rx <= 0.0 || ry <= 0.0 || inside_x || inside_y {
+                return None;
+            }
+            let (dx, dy) = (x - cx, y - cy);
+            let (zx, zy) = (dx / (rx * rx), dy / (ry * ry));
+            let implicit = dx * zx + dy * zy - 1.0;
+            let gradient = 4.0 * (zx * zx + zy * zy);
+            let distance = implicit / gradient.max(1e-12).sqrt();
+            Some((0.5 - distance).clamp(0.0, 1.0))
+        };
+    let [tl, tr, br, bl] = *radii;
+    let covered = corner(
+        tl,
+        left + tl.0,
+        top + tl.1,
+        x >= left + tl.0,
+        y >= top + tl.1,
+    )
+    .or_else(|| {
+        corner(
+            tr,
+            right - tr.0,
+            top + tr.1,
+            x <= right - tr.0,
+            y >= top + tr.1,
+        )
+    })
+    .or_else(|| {
+        corner(
+            br,
+            right - br.0,
+            bottom - br.1,
+            x <= right - br.0,
+            y <= bottom - br.1,
+        )
+    })
+    .or_else(|| {
+        corner(
+            bl,
+            left + bl.0,
+            bottom - bl.1,
+            x >= left + bl.0,
+            y <= bottom - bl.1,
+        )
+    });
+    match covered {
+        Some(coverage) => coverage.min(edge),
+        None => edge,
+    }
+}
+
+type Point = (f32, f32);
+
+/// A box as left, top, right and bottom, with its corner radii.
+pub type RoundedRect = ((f32, f32, f32, f32), [(f32, f32); 4]);
+
+/// The pixels of a row that a rounded rectangle covers completely and that are clear of its corners.
+fn solid_span(cy: f32, rect: (f32, f32, f32, f32), radii: &[(f32, f32); 4]) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let [tl, tr, br, bl] = *radii;
+    if cy - top < 0.5 || bottom - cy < 0.5 {
+        return (0, 0);
+    }
+    let straight = cy >= top + tl.1.max(tr.1) && cy <= bottom - br.1.max(bl.1);
+    let (from, to) = if straight {
+        (left + 0.5, right - 0.5)
+    } else {
+        (
+            left + tl.0.max(bl.0).max(0.5),
+            right - tr.0.max(br.0).max(0.5),
+        )
+    };
+    ((from - 0.5).ceil() as i32, (to - 0.5).floor() as i32 + 1)
+}
+
+/// The coverage mask of a rounded rectangle, optionally with a rounded hole cut out of it.
+pub fn rounded_rect_mask(
+    rect: (f32, f32, f32, f32),
+    radii: &[(f32, f32); 4],
+    hole: Option<RoundedRect>,
+    bounds: (i32, i32, i32, i32),
+) -> Mask {
+    let x0 = (rect.0.floor() as i32).max(bounds.0);
+    let y0 = (rect.1.floor() as i32).max(bounds.1);
+    let x1 = (rect.2.ceil() as i32).min(bounds.2);
+    let y1 = (rect.3.ceil() as i32).min(bounds.3);
+    if x1 <= x0 || y1 <= y0 {
+        return Mask::default();
+    }
+    let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut data = Vec::with_capacity(width * height);
+    for y in y0..y1 {
+        let cy = y as f32 + 0.5;
+        let exact = |x: i32| {
+            let cx = x as f32 + 0.5;
+            let coverage = rounded_rect_coverage(cx, cy, rect, radii);
+            match &hole {
+                Some((inner, inner_radii)) if coverage > 0.0 => {
+                    coverage * (1.0 - rounded_rect_coverage(cx, cy, *inner, inner_radii))
+                }
+                _ => coverage,
+            }
+        };
+        // Most of a row is plainly inside, so only its ends are worked out.
+        let (solid, value) = match &hole {
+            Some((inner, inner_radii)) => (solid_span(cy, *inner, inner_radii), 0.0),
+            None => (solid_span(cy, rect, radii), 1.0),
+        };
+        let from = solid.0.clamp(x0, x1);
+        let to = solid.1.clamp(from, x1);
+        data.extend((x0..from).map(exact));
+        data.resize(data.len() + (to - from) as usize, value);
+        data.extend((to..x1).map(exact));
+    }
+    Mask {
+        x: x0,
+        y: y0,
+        width,
+        height,
+        data,
+    }
+}
+
 /// The fill rule for overlapping contours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillRule {
@@ -497,6 +785,51 @@ pub enum FillRule {
     NonZero,
     /// A point is inside when it is crossed an odd number of times.
     EvenOdd,
+}
+
+/// Rasterises a glyph outline the way CoreGraphics does.
+///
+/// Each quadratic curve is halved until it bends by no more than a fifth of a
+/// pixel along either axis, and coverage is the exact area in 256ths, rounded down.
+pub fn fill_glyph(path: &Path) -> Mask {
+    const MAX_BEND: f32 = 0.8;
+    let mut flat = Path::new();
+    let mut current = (0.0f32, 0.0f32);
+    for segment in &path.segments {
+        match *segment {
+            Segment::Quad(cx, cy, x, y) => {
+                let (sx, sy) = current;
+                let mut bend = (sx - 2.0 * cx + x).abs().max((sy - 2.0 * cy + y).abs());
+                let mut steps = 1u32;
+                while bend > MAX_BEND && steps < 1024 {
+                    bend /= 4.0;
+                    steps *= 2;
+                }
+                for step in 1..=steps {
+                    let t = step as f32 / steps as f32;
+                    let u = 1.0 - t;
+                    flat.line_to(
+                        u * u * sx + 2.0 * u * t * cx + t * t * x,
+                        u * u * sy + 2.0 * u * t * cy + t * t * y,
+                    );
+                }
+                current = (x, y);
+            }
+            other => {
+                if let Segment::Move(x, y) | Segment::Line(x, y) | Segment::Cubic(.., x, y) = other
+                {
+                    current = (x, y);
+                }
+                flat.segments.push(other);
+            }
+        }
+    }
+    let everywhere = (i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2);
+    let mut mask = fill(&flat, FillRule::NonZero, everywhere);
+    for value in &mut mask.data {
+        *value = (*value * 256.0).floor().min(255.0) / 255.0;
+    }
+    mask
 }
 
 /// Rasterises a path to exact area coverage, limited to `bounds` as (x0, y0, x1, y1).
@@ -642,19 +975,23 @@ fn accumulate(
     }
 }
 
-/// Rasterises a path whose pieces overlap, such as a stroke outline, under the non-zero rule.
+/// Rasterises a path the way Chrome draws vector paths: every vertex is first
+/// snapped to the nearest quarter pixel vertically, as Skia's analytic rasteriser
+/// does, and coverage is then the area of the snapped shape.
 ///
-/// Rows are sampled sixteen times; coverage along each sample row is exact.
-pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
-    const SAMPLES: usize = 16;
-    let contours = path.flatten();
+/// Unlike [`fill`], this follows the winding of overlapping pieces, so it also
+/// suits stroke outlines. Rows are sampled finely enough to stand in for exact area.
+pub fn fill_sampled(path: &Path, rule: FillRule, bounds: (i32, i32, i32, i32)) -> Mask {
+    const SAMPLES: usize = 32;
+    let mut contours = path.flatten();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for (points, _) in &contours {
-        for &(x, y) in points {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+    for (points, _) in &mut contours {
+        for (x, y) in points.iter_mut() {
+            *y = (*y * 4.0 + 0.5).floor() / 4.0;
+            min_x = min_x.min(*x);
+            min_y = min_y.min(*y);
+            max_x = max_x.max(*x);
+            max_y = max_y.max(*y);
         }
     }
     if min_x > max_x
@@ -670,7 +1007,7 @@ pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
         return Mask::default();
     }
     let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
-    let mut edges: Vec<((f32, f32), (f32, f32), i32)> = Vec::new();
+    let mut edges: Vec<(Point, Point, i32)> = Vec::new();
     for (points, _) in &contours {
         let count = points.len();
         for index in 0..count {
@@ -690,18 +1027,23 @@ pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
             let y = y0 as f32 + row as f32 + (sample as f32 + 0.5) * weight;
             crossings.clear();
             for &(top, bottom, direction) in &edges {
-                if y >= top.1 && y < bottom.1 {
+                // An edge covers the sample rows in (top, bottom].
+                if y > top.1 && y <= bottom.1 {
                     let x = top.0 + (y - top.1) * (bottom.0 - top.0) / (bottom.1 - top.1);
                     crossings.push((x, direction));
                 }
             }
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut winding = 0;
+            let mut winding = 0i32;
+            let inside = |winding: i32| match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            };
             let mut span_start = 0.0f32;
             for &(x, direction) in &crossings {
-                let was_inside = winding != 0;
+                let was_inside = inside(winding);
                 winding += direction;
-                let is_inside = winding != 0;
+                let is_inside = inside(winding);
                 if !was_inside && is_inside {
                     span_start = x;
                 } else if was_inside && !is_inside {
@@ -725,7 +1067,8 @@ pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
         }
     }
     for value in &mut data {
-        *value = value.min(1.0);
+        // Skia turns coverage into alpha in 256ths, saturating at 255.
+        *value = (*value * 256.0).round().min(255.0) / 255.0;
     }
     Mask {
         x: x0,
@@ -781,6 +1124,45 @@ pub struct Canvas {
     pub height: usize,
     /// Premultiplied RGBA bytes, row by row.
     pub data: Vec<u8>,
+    /// The part that may have been drawn on, as left, top, right and bottom.
+    pub touched: (i32, i32, i32, i32),
+}
+
+/// A colour at full coverage, with the result of blending it worked out ahead for every byte.
+pub enum Brush {
+    /// Replaces what is there.
+    Opaque([u8; 4]),
+    /// Mixes with what is there: one table for each channel.
+    Mixed(Box<[[u8; 256]; 4]>),
+}
+
+impl Brush {
+    /// A brush of one colour.
+    pub fn new(color: Premul) -> Self {
+        if color.a >= 1.0 {
+            return Self::Opaque([quantize(color.r), quantize(color.g), quantize(color.b), 255]);
+        }
+        let keep = 1.0 - color.a;
+        let mut tables = Box::new([[0; 256]; 4]);
+        for (table, part) in tables.iter_mut().zip([color.r, color.g, color.b, color.a]) {
+            for (below, result) in table.iter_mut().enumerate() {
+                *result = quantize(part + below as f32 / 255.0 * keep);
+            }
+        }
+        Self::Mixed(tables)
+    }
+
+    #[inline]
+    fn apply(&self, pixel: &mut [u8]) {
+        match self {
+            Self::Opaque(bytes) => pixel.copy_from_slice(bytes),
+            Self::Mixed(tables) => {
+                for (value, table) in pixel.iter_mut().zip(tables.iter()) {
+                    *value = table[usize::from(*value)];
+                }
+            }
+        }
+    }
 }
 
 fn quantize(value: f32) -> u8 {
@@ -794,7 +1176,35 @@ impl Canvas {
             width,
             height,
             data: vec![0; width * height * 4],
+            touched: (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
         }
+    }
+
+    /// Notes that a box is about to be drawn on.
+    pub fn touch(&mut self, rect: (i32, i32, i32, i32)) {
+        if rect.0 < rect.2 && rect.1 < rect.3 {
+            self.touched = (
+                self.touched.0.min(rect.0),
+                self.touched.1.min(rect.1),
+                self.touched.2.max(rect.2),
+                self.touched.3.max(rect.3),
+            );
+        }
+    }
+
+    /// Blends a brush's colour over a run of pixels in a row.
+    pub fn blend_run(&mut self, x0: usize, x1: usize, y: usize, brush: &Brush) {
+        let row = &mut self.data[(y * self.width + x0) * 4..(y * self.width + x1) * 4];
+        for pixel in row.chunks_exact_mut(4) {
+            brush.apply(pixel);
+        }
+    }
+
+    /// Blends a brush's colour over one pixel.
+    #[inline]
+    pub fn blend_brush(&mut self, x: usize, y: usize, brush: &Brush) {
+        let offset = (y * self.width + x) * 4;
+        brush.apply(&mut self.data[offset..offset + 4]);
     }
 
     /// Blends a colour over one pixel.

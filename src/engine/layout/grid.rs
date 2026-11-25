@@ -28,28 +28,87 @@ enum Avail {
     MaxContent,
 }
 
-fn span_of(start: GridLine, end: GridLine) -> usize {
-    match (start, end) {
-        (GridLine::Span(count), _) | (_, GridLine::Span(count)) => count.max(1) as usize,
-        (GridLine::Line(a), GridLine::Line(b)) if b > a && a > 0 => (b - a) as usize,
-        _ => 1,
-    }
+/// The lines of one axis that placements can name.
+struct Axis<'a> {
+    /// How many explicit tracks there are.
+    explicit: usize,
+    list: &'a TrackList,
+    /// The tracks named areas take up, as their first and how many.
+    areas: Vec<(&'a str, usize, usize)>,
 }
 
-/// The zero-based track a placement starts on, if it names a line.
-fn start_of(start: GridLine, end: GridLine, explicit: usize) -> Option<usize> {
-    let line = |line: i32| {
-        if line > 0 {
-            (line - 1) as usize
-        } else {
-            (explicit as i32 + 1 + line).max(0) as usize
+impl<'a> Axis<'a> {
+    fn new(style: &'a ComputedStyle, list: &'a TrackList, explicit: usize, columns: bool) -> Self {
+        let mut areas: Vec<(&str, usize, usize)> = Vec::new();
+        for (row, cells) in style.grid_areas.iter().enumerate() {
+            for (column, name) in cells.iter().enumerate() {
+                let at = if columns { column } else { row };
+                if name.starts_with('.') {
+                    continue;
+                }
+                match areas.iter_mut().find(|(known, ..)| known == name) {
+                    Some((_, start, count)) => {
+                        let end = (*start + *count).max(at + 1);
+                        *start = (*start).min(at);
+                        *count = end - *start;
+                    }
+                    None => areas.push((name, at, 1)),
+                }
+            }
         }
-    };
-    match (start, end) {
-        (GridLine::Line(a), _) => Some(line(a)),
-        (GridLine::Span(count), GridLine::Line(b)) => Some(line(b).saturating_sub(count as usize)),
-        (GridLine::Auto, GridLine::Line(b)) => Some(line(b).saturating_sub(1)),
-        _ => None,
+        Self {
+            explicit,
+            list,
+            areas,
+        }
+    }
+
+    /// The line a placement means, counted from zero.
+    fn line(&self, line: &GridLine, end: bool) -> Option<i32> {
+        match line {
+            GridLine::Auto | GridLine::Span(_) => None,
+            GridLine::Line(number) if *number > 0 => Some(number - 1),
+            GridLine::Line(number) => Some(self.explicit as i32 + 1 + number),
+            GridLine::Named(name) => {
+                let edge = |area: &(&str, usize, usize), end: bool| {
+                    (area.1 + if end { area.2 } else { 0 }) as i32
+                };
+                let area = |name: &str| self.areas.iter().find(|(known, ..)| *known == name);
+                if let Some(area) = area(name) {
+                    return Some(edge(area, end));
+                }
+                let suffixed = format!("{name}-{}", if end { "end" } else { "start" });
+                let named = |name: &str| self.list.names.iter().find(|(known, _)| known == name);
+                if let Some((_, at)) = named(&suffixed).or_else(|| named(name)) {
+                    return Some(*at as i32);
+                }
+                for (suffix, end) in [("-start", false), ("-end", true)] {
+                    if let Some(found) = name.strip_suffix(suffix).and_then(area) {
+                        return Some(edge(found, end));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// The track a placement starts on, if it is fixed, and how many it spans.
+    fn place(&self, start: &GridLine, end: &GridLine) -> (Option<usize>, usize) {
+        let span = match (start, end) {
+            (GridLine::Span(count), _) | (_, GridLine::Span(count)) => {
+                (*count as usize).clamp(1, 1000)
+            }
+            _ => 1,
+        };
+        match (self.line(start, false), self.line(end, true)) {
+            (Some(from), Some(to)) => {
+                let (from, to) = (from.min(to).max(0), from.max(to).max(0));
+                (Some(from as usize), ((to - from) as usize).max(1))
+            }
+            (Some(from), None) => (Some(from.max(0) as usize), span),
+            (None, Some(to)) => (Some((to.max(0) as usize).saturating_sub(span)), span),
+            (None, None) => (None, span),
+        }
     }
 }
 
@@ -95,8 +154,16 @@ impl Layout<'_> {
         rows: &mut Vec<Track>,
     ) -> (Vec<GridItem>, Vec<NodeId>) {
         let (kinds, out_of_flow) = self.container_items(node);
-        let explicit_columns = columns.len();
-        let explicit_rows = rows.len();
+        let explicit = |tracks: &mut Vec<Track>, areas: usize, auto: Track| {
+            while tracks.len() < areas {
+                tracks.push(auto);
+            }
+        };
+        let widest = style.grid_areas.iter().map(Vec::len).max().unwrap_or(0);
+        explicit(columns, widest, style.grid_auto_columns);
+        explicit(rows, style.grid_areas.len(), style.grid_auto_rows);
+        let column_axis = Axis::new(style, &style.grid_template_columns, columns.len(), true);
+        let row_axis = Axis::new(style, &style.grid_template_rows, rows.len(), false);
         if columns.is_empty() {
             columns.push(style.grid_auto_columns);
         }
@@ -113,22 +180,21 @@ impl Layout<'_> {
                     })
                 })
             };
-        let mut items = Vec::new();
         let mut cursor = (0usize, 0usize);
-        for kind in kinds {
+        let mut wanted = Vec::new();
+        for (index, kind) in kinds.into_iter().enumerate() {
             let item_style = self.item_style(node, &kind);
-            let column_span = span_of(item_style.grid_column_start, item_style.grid_column_end);
-            let row_span = span_of(item_style.grid_row_start, item_style.grid_row_end);
-            let column_start = start_of(
-                item_style.grid_column_start,
-                item_style.grid_column_end,
-                explicit_columns,
-            );
-            let row_start = start_of(
-                item_style.grid_row_start,
-                item_style.grid_row_end,
-                explicit_rows,
-            );
+            let column =
+                column_axis.place(&item_style.grid_column_start, &item_style.grid_column_end);
+            let row = row_axis.place(&item_style.grid_row_start, &item_style.grid_row_end);
+            wanted.push((index, kind, item_style, column, row));
+        }
+        // Those with a row of their own go first; the others fill in around them.
+        wanted.sort_by_key(|(index, .., row)| (row.0.is_none(), *index));
+        let mut placed: Vec<(usize, GridItem)> = Vec::new();
+        for (index, kind, item_style, column_place, row_place) in wanted {
+            let (column_start, column_span) = column_place;
+            let (row_start, row_span) = row_place;
             // Implicit columns appear when a placement reaches past the explicit ones.
             let needed = column_start.unwrap_or(0) + column_span;
             while columns.len() < needed {
@@ -183,7 +249,7 @@ impl Layout<'_> {
                 }
             }
             let model = self.model(&item_style, content_w);
-            items.push(GridItem {
+            let item = GridItem {
                 kind,
                 margin: model.margin_or_zero(),
                 style: item_style,
@@ -191,8 +257,11 @@ impl Layout<'_> {
                 column: (column, column_span),
                 row: (row, row_span),
                 laid: None,
-            });
+            };
+            placed.push((index, item));
         }
+        placed.sort_by_key(|(index, _)| *index);
+        let items = placed.into_iter().map(|(_, item)| item).collect();
         while rows.len() < occupied.len() {
             rows.push(style.grid_auto_rows);
         }

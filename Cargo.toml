@@ -11,15 +11,20 @@ categories = ["web-programming", "rendering"]
 
 # Versions are pinned exactly and the dependency list is kept short on purpose.
 # The engine itself uses none; `png` only reads and writes image files, and
-# `minifb` opens the window for the optional `browse` command.
+# `minifb` opens the window for the optional `browse` command. For the optional
+# `js` feature `v8` runs JavaScript and `rustls` encrypts its WebSockets.
 [dependencies]
 png = "=0.18.1"
 minifb = { version = "=0.29.0", default-features = false, features = ["x11"], optional = true }
+v8 = { version = "=152.2.0", optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [features]
 # The `browse` command: a window with an address bar. Off by default so the
 # engine builds on machines without a display or windowing libraries.
 window = ["dep:minifb"]
+# JavaScript, run by V8. Off by default because it downloads a large prebuilt library.
+js = ["dep:v8", "dep:rustls"]
 
 [lints.rust]
 unsafe_code = "forbid"

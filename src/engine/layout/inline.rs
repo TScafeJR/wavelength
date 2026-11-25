@@ -8,7 +8,8 @@ use super::{
 };
 use crate::dom::{NodeData, NodeId};
 use crate::engine::style::{
-    ComputedStyle, Display, LineHeight, TextAlign, TextTransform, TextWrapStyle, VerticalAlign,
+    ComputedStyle, Display, Float, LineHeight, TextAlign, TextTransform, TextWrapStyle,
+    VerticalAlign,
 };
 use crate::engine::text::{FontMetrics, ShapedText};
 use crate::units::Lu;
@@ -22,6 +23,8 @@ pub(crate) struct Segment {
     pub space: bool,
     /// Whether a line may end after this segment.
     pub break_after: bool,
+    /// Whether it may only do so where the word has no room otherwise.
+    pub emergency: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +88,20 @@ struct Line {
     /// Whether the line ends the paragraph or was ended by a forced break.
     last: bool,
     block: Option<NodeId>,
+    /// Where the next line starts.
+    next: Option<(usize, usize)>,
+}
+
+/// A run of inline content being laid out.
+struct Run<'a> {
+    items: &'a InlineItems,
+    atomics: HashMap<usize, Laid>,
+    style: Rc<ComputedStyle>,
+    metrics: FontMetrics,
+    content_w: Lu,
+    /// Where the content box starts, from the border box of the container.
+    origin: (Lu, Lu),
+    pct_h: Option<Lu>,
 }
 
 struct Snapshot {
@@ -148,7 +165,7 @@ impl Layout<'_> {
             self.text_items(node, raw, style, items, after_space);
             return;
         }
-        if style.is_out_of_flow() {
+        if style.is_out_of_flow() || style.float != Float::None {
             items.push(Item::OutOfFlow(node));
             return;
         }
@@ -168,8 +185,7 @@ impl Layout<'_> {
                     node,
                     wrap: self
                         .doc
-                        .node(node)
-                        .parent
+                        .flat_parent(node)
                         .is_none_or(|parent| self.style(parent).text_wrap),
                 });
                 *after_space = false;
@@ -200,7 +216,7 @@ impl Layout<'_> {
     ) {
         let white_space = style.white_space();
         let mut pending = String::new();
-        let mut flush = |text: &mut String, items: &mut Vec<Item>| {
+        let flush = |text: &mut String, items: &mut Vec<Item>| {
             if text.is_empty() {
                 return;
             }
@@ -211,11 +227,12 @@ impl Layout<'_> {
                 TextTransform::None => std::mem::take(text),
             };
             text.clear();
-            let shaped = Rc::new(self.fonts.shape(style, &transformed));
+            let shaped = self.fonts.shape(style, &transformed);
             let segments = segments(
                 &shaped,
                 white_space.wrap,
-                style.overflow_wrap_anywhere || style.word_break_all,
+                style.overflow_wrap_anywhere,
+                style.word_break_all,
             );
             items.push(Item::Text {
                 node,
@@ -235,8 +252,7 @@ impl Layout<'_> {
                     pending.push(' ');
                     *after_space = true;
                 }
-            } else if c == '\r' {
-            } else {
+            } else if c != '\r' {
                 pending.push(if c == '\t' || c == '\n' { ' ' } else { c });
                 *after_space = false;
             }
@@ -250,16 +266,19 @@ impl Layout<'_> {
         items: &InlineItems,
         avail: Lu,
         atomics: &mut HashMap<usize, Laid>,
-        layout_w: Lu,
-        pct_h: Option<Lu>,
+        (layout_w, pct_h): (Lu, Option<Lu>),
+        hang: bool,
+        start: ((usize, usize), &[usize]),
     ) -> Vec<Line> {
         let items = &items.items;
         let mut lines: Vec<Line> = Vec::new();
         let mut pieces: Vec<Piece> = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
-        let mut line_open: Vec<usize> = Vec::new();
+        let mut open: Vec<usize> = start.1.to_vec();
+        let mut line_open: Vec<usize> = start.1.to_vec();
         let mut snapshot: Option<Snapshot> = None;
-        let mut cursor = (0usize, 0usize);
+        // The last place in a word that the line has room up to.
+        let mut emergency: Option<Snapshot> = None;
+        let mut cursor = start.0;
 
         let width_of = |pieces: &[Piece], atomics: &HashMap<usize, Laid>, trailing: bool| -> Lu {
             let last_text = pieces
@@ -320,10 +339,16 @@ impl Layout<'_> {
                 open: std::mem::replace(line_open, next_open),
                 last,
                 block,
+                next: None,
             });
         };
 
         while cursor.0 < items.len() {
+            if let Some(line) = lines.last_mut()
+                && line.next.is_none()
+            {
+                line.next = Some(cursor);
+            }
             let (index, segment_index) = cursor;
             match &items[index] {
                 Item::Text { segments, .. } => {
@@ -364,8 +389,8 @@ impl Layout<'_> {
                             },
                         }),
                     }
-                    if !segment.space && width_of(&pieces, atomics, false) > avail {
-                        if let Some(snap) = snapshot.take() {
+                    if (!segment.space || !hang) && width_of(&pieces, atomics, !hang) > avail {
+                        if let Some(snap) = snapshot.take().or_else(|| emergency.take()) {
                             pieces.truncate(snap.pieces);
                             if let (Some(last), Some(slot)) = (snap.last, pieces.last_mut()) {
                                 *slot = last;
@@ -373,16 +398,27 @@ impl Layout<'_> {
                             cursor = snap.cursor;
                             finish(&mut pieces, &mut line_open, &mut lines, false, None);
                             open.clone_from(&line_open);
+                            emergency = None;
                             continue;
                         }
                         let _ = (previous, saved_last);
                     }
-                    if segment.break_after {
+                    if segment.emergency {
+                        let fits = width_of(&pieces, atomics, false) <= avail;
+                        if fits || emergency.is_none() && avail.0 > 0 {
+                            emergency = Some(Snapshot {
+                                cursor,
+                                pieces: pieces.len(),
+                                last: pieces.last().cloned(),
+                            });
+                        }
+                    } else if segment.break_after {
                         if width_of(&pieces, atomics, false) > avail && has_content(&pieces) {
                             finish(&mut pieces, &mut line_open, &mut lines, false, None);
                             open.clone_from(&line_open);
-                            snapshot = None;
+                            (snapshot, emergency) = (None, None);
                         } else {
+                            emergency = None;
                             snapshot = Some(Snapshot {
                                 cursor,
                                 pieces: pieces.len(),
@@ -431,7 +467,7 @@ impl Layout<'_> {
                         cursor = before.cursor;
                         finish(&mut pieces, &mut line_open, &mut lines, false, None);
                         open.clone_from(&line_open);
-                        snapshot = None;
+                        (snapshot, emergency) = (None, None);
                         continue;
                     }
                     if *wrap {
@@ -446,7 +482,7 @@ impl Layout<'_> {
                     cursor = (index + 1, 0);
                     finish(&mut pieces, &mut line_open, &mut lines, true, None);
                     open.clone_from(&line_open);
-                    snapshot = None;
+                    (snapshot, emergency) = (None, None);
                 }
                 Item::OutOfFlow(_) => {
                     pieces.push(Piece::OutOfFlow(index));
@@ -459,7 +495,7 @@ impl Layout<'_> {
                     }
                     finish(&mut pieces, &mut line_open, &mut lines, true, Some(*node));
                     open.clone_from(&line_open);
-                    snapshot = None;
+                    (snapshot, emergency) = (None, None);
                 }
             }
         }
@@ -480,6 +516,7 @@ impl Layout<'_> {
         line: &Line,
         atomics: &HashMap<usize, Laid>,
         layout_w: Lu,
+        reshaped: Option<&Rc<ShapedText>>,
     ) -> Lu {
         let mut total = Lu::ZERO;
         let last_text = line
@@ -495,7 +532,10 @@ impl Layout<'_> {
             total += match piece {
                 Piece::Text { width, trim, .. } => {
                     let hangs = Some(index) == last_text && !content_after;
-                    Lu::from_f32_ceil(if hangs { trim.1 } else { *width })
+                    match reshaped.filter(|_| hangs) {
+                        Some(reshaped) => Lu::from_f32_ceil(reshaped.width),
+                        None => Lu::from_f32_ceil(if hangs { trim.1 } else { *width }),
+                    }
                 }
                 Piece::Open(item) | Piece::Close(item) => {
                     let Item::Open { style, .. } = &items.items[*item] else {
@@ -517,12 +557,77 @@ impl Layout<'_> {
         total
     }
 
+    /// Shapes the last text of a line again without the space that was trimmed from its end.
+    ///
+    /// Chrome does this wherever the space is removed rather than left hanging:
+    /// everywhere except a wrapped line of start-aligned text.
+    fn reshape_line_end(
+        &self,
+        items: &InlineItems,
+        line: &Line,
+        start_aligned: bool,
+    ) -> Option<Rc<ShapedText>> {
+        if start_aligned && !line.last {
+            return None;
+        }
+        let index = line
+            .pieces
+            .iter()
+            .rposition(|piece| matches!(piece, Piece::Text { .. }))?;
+        if line.pieces[index + 1..]
+            .iter()
+            .any(|piece| matches!(piece, Piece::Atomic(_)))
+        {
+            return None;
+        }
+        let Piece::Text {
+            item, glyphs, trim, ..
+        } = &line.pieces[index]
+        else {
+            return None;
+        };
+        let Item::Text { style, shaped, .. } = &items.items[*item] else {
+            return None;
+        };
+        if trim.0 >= glyphs.1 || trim.0 <= glyphs.0 {
+            return None;
+        }
+        let start = shaped.glyphs.get(glyphs.0)?.cluster as usize;
+        let end = shaped
+            .glyphs
+            .get(trim.0)
+            .map_or(shaped.text.len(), |glyph| glyph.cluster as usize);
+        Some(self.fonts.shape(style, shaped.text.get(start..end)?))
+    }
+
     /// The min-content and max-content widths of a run of inline content.
     pub(crate) fn inline_min_max(&self, key: (NodeId, usize), children: &[NodeId]) -> (Lu, Lu) {
         let items = self.items(key, children);
         let measure = |avail: Lu| {
             let mut atomics = HashMap::new();
-            let lines = self.break_lines(&items, avail, &mut atomics, avail, None);
+            for (index, item) in items.items.iter().enumerate() {
+                // A share of a width that is not known yet counts as the content's own width.
+                if let Item::Atomic { node, .. } = item
+                    && let Some(length) = self.style(*node).width.length()
+                    && length.has_percent()
+                {
+                    let (min, max) = self.min_max(*node);
+                    let space = Space {
+                        force_w: Some(if avail.0 == 0 { min } else { max }),
+                        ..Space::block(max, None)
+                    };
+                    let (laid, _) = self.with_floats(|| self.layout_box(*node, &space));
+                    atomics.insert(index, laid);
+                }
+            }
+            let lines = self.break_lines(
+                &items,
+                avail,
+                &mut atomics,
+                (avail, None),
+                true,
+                ((0, 0), &[]),
+            );
             lines
                 .iter()
                 .map(|line| match line.block {
@@ -530,11 +635,26 @@ impl Layout<'_> {
                         let (min, max) = self.min_max(node);
                         if avail.0 == 0 { min } else { max }
                     }
-                    None => self.line_width(&items, line, &atomics, Lu::ZERO),
+                    None => {
+                        let reshaped = self.reshape_line_end(&items, line, true);
+                        self.line_width(&items, line, &atomics, Lu::ZERO, reshaped.as_ref())
+                    }
                 })
                 .fold(Lu::ZERO, Lu::max)
         };
-        (measure(Lu::ZERO), measure(Lu::MAX))
+        let (mut min, mut max) = (measure(Lu::ZERO), measure(Lu::MAX));
+        // Floats sit next to the text as long as there is room.
+        for item in &items.items {
+            if let Item::OutOfFlow(node) = item
+                && self.floats_away(*node)
+            {
+                let margin = self.model(self.style(*node), Lu::ZERO).margin_or_zero();
+                let (float_min, float_max) = self.min_max(*node);
+                min = min.max(float_min + margin.horizontal());
+                max += float_max + margin.horizontal();
+            }
+        }
+        (min, max)
     }
 
     /// Lays out a run of inline content into `frag`, starting at `origin`.
@@ -551,29 +671,96 @@ impl Layout<'_> {
         let block_style = Rc::clone(&frag.style);
         let strut_metrics = self.fonts.metrics(&block_style);
         let mut atomics: HashMap<usize, Laid> = HashMap::new();
-        let mut lines = self.break_lines(&items, content_w, &mut atomics, content_w, pct_h);
+        let mut lines = self.break_lines(
+            &items,
+            content_w,
+            &mut atomics,
+            (content_w, pct_h),
+            true,
+            ((0, 0), &[]),
+        );
 
-        if block_style.text_wrap_style == TextWrapStyle::Balance
-            && lines.len() > 1
-            && lines.len() <= 10
-        {
-            // Find the narrowest width that still needs no more lines.
-            let count = lines.len();
-            let (mut low, mut high) = (Lu::ZERO, content_w);
-            while high.0 - low.0 > 64 {
-                let middle = Lu((low.0 + high.0) / 2);
-                let attempt = self.break_lines(&items, middle, &mut atomics, content_w, pct_h);
-                let fits = attempt.len() <= count
-                    && attempt
-                        .iter()
-                        .all(|line| self.line_width(&items, line, &atomics, content_w) <= middle);
-                if fits {
-                    high = middle;
+        // Chrome balances a paragraph line by line: for each line it bisects the width at
+        // which the rest of the text still needs no more lines, then breaks one line there.
+        if block_style.text_wrap_style == TextWrapStyle::Balance && lines.len() > 1 {
+            const MAX_LINES: usize = 6;
+            let mut balanced: Vec<Line> = Vec::new();
+            let mut start: ((usize, usize), Vec<usize>) = ((0, 0), Vec::new());
+            let mut rest = lines;
+            loop {
+                let count = rest.len();
+                let plain = !(2..=MAX_LINES).contains(&count)
+                    || rest.iter().any(|line| line.block.is_some());
+                let width = if plain {
+                    content_w
                 } else {
-                    low = middle;
+                    let sum: Lu = rest
+                        .iter()
+                        .map(|line| self.line_width(&items, line, &atomics, content_w, None))
+                        .sum();
+                    let average = sum / count as i32;
+                    let (mut low, mut high) =
+                        (Lu::from_f32_round(average.to_f32() * 0.8), content_w);
+                    while low + Lu::px(1) < high {
+                        let middle = Lu((low.0 + high.0) / 2);
+                        // While bisecting, the space after each line has to fit as well.
+                        let attempt = self.break_lines(
+                            &items,
+                            middle,
+                            &mut atomics,
+                            (content_w, pct_h),
+                            false,
+                            (start.0, &start.1),
+                        );
+                        if attempt.len() <= count {
+                            high = middle;
+                        } else {
+                            low = middle;
+                        }
+                    }
+                    high
+                };
+                let mut broken = self.break_lines(
+                    &items,
+                    width,
+                    &mut atomics,
+                    (content_w, pct_h),
+                    true,
+                    (start.0, &start.1),
+                );
+                if broken.is_empty() {
+                    break;
+                }
+                let line = broken.remove(0);
+                let Some(next) = line.next else {
+                    balanced.push(line);
+                    break;
+                };
+                let mut open = line.open.clone();
+                for piece in &line.pieces {
+                    match piece {
+                        Piece::Open(item) => open.push(*item),
+                        Piece::Close(_) => {
+                            open.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                balanced.push(line);
+                start = (next, open);
+                rest = self.break_lines(
+                    &items,
+                    content_w,
+                    &mut atomics,
+                    (content_w, pct_h),
+                    true,
+                    (start.0, &start.1),
+                );
+                if rest.is_empty() {
+                    break;
                 }
             }
-            lines = self.break_lines(&items, high, &mut atomics, content_w, pct_h);
+            lines = balanced;
         }
 
         let first_child = frag.children.len();
@@ -585,81 +772,29 @@ impl Layout<'_> {
             lines: 0,
         };
         let mut y = Lu::ZERO;
-        for line in &lines {
-            if let Some(node) = line.block {
-                let laid = self.layout_box(node, &Space::block(content_w, pct_h));
-                y += laid.top_strut.sum().clamp_min_zero();
-                let height = laid.frag.rect.h;
-                self.adopt(frag, laid.frag, origin.0 + laid.margin.left, origin.1 + y);
-                y += height + laid.bottom_strut.sum().clamp_min_zero();
-                result.lines += 1;
-                continue;
+        let mut run = Run {
+            items: &items,
+            atomics,
+            style: Rc::clone(&block_style),
+            metrics: strut_metrics,
+            content_w,
+            origin,
+            pct_h,
+        };
+        let floating = self.any_floats
+            && (!self.floats.borrow().is_empty()
+                || items
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::OutOfFlow(node) if self.floats_away(*node))));
+        if floating {
+            self.lines_among_floats(&mut run, frag, &mut y, &mut result);
+        } else {
+            for (index, line) in lines.iter().enumerate() {
+                let end = index + 1 == lines.len();
+                let room = (Lu::ZERO, content_w);
+                self.add_line(&mut run, line, end, room, frag, &mut y, &mut result);
             }
-            let visible = line.pieces.iter().any(|piece| match piece {
-                Piece::Text { trim, glyphs, .. } => trim.0 > glyphs.0,
-                Piece::Atomic(_) => true,
-                Piece::Open(item) | Piece::Close(item) => match &items.items[*item] {
-                    Item::Open { style, .. } => {
-                        let edges = self.edges(style, content_w);
-                        (edges.0 + edges.1).0 != 0
-                    }
-                    _ => false,
-                },
-                Piece::OutOfFlow(_) => false,
-            });
-            // A line ended by `<br>` keeps its height even when it holds nothing.
-            let forced_empty = line.last && !std::ptr::eq(line, &lines[lines.len() - 1]);
-            if !visible && !forced_empty {
-                // Out-of-flow boxes still need a static position.
-                for piece in &line.pieces {
-                    if let Piece::OutOfFlow(item) = piece
-                        && let Item::OutOfFlow(node) = &items.items[*item]
-                    {
-                        frag.pending.push(Pending {
-                            node: *node,
-                            static_x: origin.0,
-                            static_y: origin.1 + y,
-                            center_x: None,
-                            center_y: None,
-                        });
-                    }
-                }
-                continue;
-            }
-            let width = self.line_width(&items, line, &atomics, content_w);
-            let free = content_w - width;
-            let offset = match block_style.text_align {
-                TextAlign::Center | TextAlign::WebkitCenter => (free / 2).clamp_min_zero(),
-                TextAlign::Right => free.clamp_min_zero(),
-                _ => Lu::ZERO,
-            };
-            let placed = self.place_line(
-                &items,
-                line,
-                &mut atomics,
-                &block_style,
-                &strut_metrics,
-                content_w,
-            );
-            let line_origin = (origin.0 + offset, origin.1 + y);
-            for fragment in placed.fragments {
-                frag.children
-                    .push(translate(fragment, line_origin.0, line_origin.1));
-            }
-            for (node, x) in placed.out_of_flow {
-                frag.pending.push(Pending {
-                    node,
-                    static_x: line_origin.0 + x,
-                    static_y: line_origin.1,
-                    center_x: None,
-                    center_y: None,
-                });
-            }
-            result.first_baseline.get_or_insert(y + placed.baseline);
-            result.last_baseline = Some(y + placed.baseline);
-            result.width = result.width.max(width);
-            y += placed.height;
-            result.lines += 1;
         }
         lift_pending(frag, first_child);
         if block_style.text_overflow_ellipsis && block_style.overflow_x.clips() {
@@ -669,15 +804,257 @@ impl Layout<'_> {
         result
     }
 
+    /// Whether a box floats, rather than being taken out of the flow altogether.
+    fn floats_away(&self, node: NodeId) -> bool {
+        let style = self.style(node);
+        style.float != Float::None && !style.is_out_of_flow()
+    }
+
+    /// Breaks and adds lines one at a time, as each has its own room between the floats.
+    fn lines_among_floats(
+        &self,
+        run: &mut Run<'_>,
+        frag: &mut BoxFragment,
+        y: &mut Lu,
+        result: &mut InlineResult,
+    ) {
+        let origin = run.origin;
+        let least = self.line_height(&run.style, &run.metrics);
+        let mut start: ((usize, usize), Vec<usize>) = ((0, 0), Vec::new());
+        let mut done: Vec<usize> = Vec::new();
+        loop {
+            let mut waiting = Vec::new();
+            let (line, room) = loop {
+                let room = {
+                    let floats = self.floats.borrow();
+                    let x0 = floats.origin.0 + origin.0;
+                    let top = floats.origin.1 + origin.1 + *y;
+                    let (left, right) = floats.interval(top, least, x0, x0 + run.content_w);
+                    (left - x0, right - left)
+                };
+                let mut broken = self.break_lines(
+                    run.items,
+                    room.1.max(Lu::ZERO),
+                    &mut run.atomics,
+                    (run.content_w, run.pct_h),
+                    true,
+                    (start.0, &start.1),
+                );
+                if broken.is_empty() {
+                    return;
+                }
+                let line = broken.remove(0);
+                let reshaped = self.reshape_line_end(run.items, &line, false);
+                let width = self.line_width(
+                    run.items,
+                    &line,
+                    &run.atomics,
+                    run.content_w,
+                    reshaped.as_ref(),
+                );
+                // A line that has no room moves down past the floats in its way.
+                if width > room.1 && room.1 < run.content_w {
+                    let floats = self.floats.borrow();
+                    let top = floats.origin.1 + origin.1 + *y;
+                    if let Some(edge) = floats.next_edge(top) {
+                        *y += edge - top;
+                        continue;
+                    }
+                }
+                let next = line.pieces.iter().find_map(|piece| match piece {
+                    Piece::OutOfFlow(item) if !done.contains(item) && !waiting.contains(item) => {
+                        match &run.items.items[*item] {
+                            Item::OutOfFlow(node) if self.floats_away(*node) => {
+                                Some((*item, *node))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
+                let Some((item, node)) = next else {
+                    break (line, room);
+                };
+                // It shares the line it is met on if what comes before it leaves room.
+                let before = self.width_before(run, &line, item);
+                let content = (origin.0, run.content_w);
+                let top = origin.1 + *y;
+                let placed = self.place_float(node, frag, content, top, run.pct_h, Some(before));
+                if placed || before == Lu::ZERO {
+                    if !placed {
+                        self.place_float(node, frag, content, top, run.pct_h, None);
+                    }
+                    done.push(item);
+                } else {
+                    waiting.push(item);
+                }
+            };
+            let end = line.next.is_none();
+            let next = line.next;
+            let mut open = line.open.clone();
+            for piece in &line.pieces {
+                match piece {
+                    Piece::Open(item) => open.push(*item),
+                    Piece::Close(_) => {
+                        open.pop();
+                    }
+                    _ => {}
+                }
+            }
+            self.add_line(run, &line, end, room, frag, y, result);
+            for item in waiting {
+                if let Item::OutOfFlow(node) = run.items.items[item] {
+                    let content = (origin.0, run.content_w);
+                    self.place_float(node, frag, content, origin.1 + *y, run.pct_h, None);
+                    done.push(item);
+                }
+            }
+            match next {
+                Some(next) => start = (next, open),
+                None => return,
+            }
+        }
+    }
+
+    /// How wide the text of a line is that comes before one of its items.
+    fn width_before(&self, run: &Run<'_>, line: &Line, item: usize) -> Lu {
+        let mut width = Lu::ZERO;
+        for piece in &line.pieces {
+            match piece {
+                Piece::OutOfFlow(found) if *found == item => break,
+                Piece::Text {
+                    width: text,
+                    trim,
+                    glyphs,
+                    ..
+                } if trim.0 > glyphs.0 => {
+                    width += Lu::from_f32_ceil(*text);
+                }
+                Piece::Atomic(found) => {
+                    if let Some(laid) = run.atomics.get(found) {
+                        width += laid.frag.rect.w + laid.margin.horizontal();
+                    }
+                }
+                _ => {}
+            }
+        }
+        width
+    }
+
+    /// Adds one line. `room` is how far from the start of the content box it may begin, and how
+    /// wide it may be; `end` says whether it is the last.
+    #[allow(clippy::too_many_arguments)]
+    fn add_line(
+        &self,
+        run: &mut Run<'_>,
+        line: &Line,
+        end: bool,
+        room: (Lu, Lu),
+        frag: &mut BoxFragment,
+        y: &mut Lu,
+        result: &mut InlineResult,
+    ) {
+        let origin = run.origin;
+        if let Some(node) = line.block {
+            let laid = self.layout_box(node, &Space::block(run.content_w, run.pct_h));
+            *y += laid.top_strut.sum().clamp_min_zero();
+            let height = laid.frag.rect.h;
+            self.adopt(frag, laid.frag, origin.0 + laid.margin.left, origin.1 + *y);
+            *y += height + laid.bottom_strut.sum().clamp_min_zero();
+            result.lines += 1;
+            return;
+        }
+        let visible = line.pieces.iter().any(|piece| match piece {
+            Piece::Text { trim, glyphs, .. } => trim.0 > glyphs.0,
+            Piece::Atomic(_) => true,
+            Piece::Open(item) | Piece::Close(item) => match &run.items.items[*item] {
+                Item::Open { style, .. } => {
+                    let edges = self.edges(style, run.content_w);
+                    (edges.0 + edges.1).0 != 0
+                }
+                _ => false,
+            },
+            Piece::OutOfFlow(_) => false,
+        });
+        // A line ended by `<br>` keeps its height even when it holds nothing.
+        let forced_empty = line.last && !end;
+        if !visible && !forced_empty {
+            // Out-of-flow boxes still need a static position.
+            for piece in &line.pieces {
+                if let Piece::OutOfFlow(item) = piece
+                    && let Item::OutOfFlow(node) = &run.items.items[*item]
+                    && !self.floats_away(*node)
+                {
+                    frag.pending.push(Pending {
+                        node: *node,
+                        static_x: origin.0,
+                        static_y: origin.1 + *y,
+                        center_x: None,
+                        center_y: None,
+                    });
+                }
+            }
+            return;
+        }
+        let start_aligned = matches!(
+            run.style.text_align,
+            TextAlign::Start | TextAlign::Left | TextAlign::Justify
+        );
+        let reshaped = self.reshape_line_end(run.items, line, start_aligned);
+        let width = self.line_width(
+            run.items,
+            line,
+            &run.atomics,
+            run.content_w,
+            reshaped.as_ref(),
+        );
+        let free = room.1 - width;
+        let offset = match run.style.text_align {
+            TextAlign::Center | TextAlign::WebkitCenter => (free / 2).clamp_min_zero(),
+            TextAlign::Right => free.clamp_min_zero(),
+            _ => Lu::ZERO,
+        };
+        let placed = self.place_line(
+            run.items,
+            line,
+            &mut run.atomics,
+            (&run.style, &run.metrics),
+            run.content_w,
+            reshaped,
+        );
+        let line_origin = (origin.0 + room.0 + offset, origin.1 + *y);
+        for fragment in placed.fragments {
+            frag.children
+                .push(translate(fragment, line_origin.0, line_origin.1));
+        }
+        for (node, x) in placed.out_of_flow {
+            if self.floats_away(node) {
+                continue;
+            }
+            frag.pending.push(Pending {
+                node,
+                static_x: line_origin.0 + x,
+                static_y: line_origin.1,
+                center_x: None,
+                center_y: None,
+            });
+        }
+        result.first_baseline.get_or_insert(*y + placed.baseline);
+        result.last_baseline = Some(*y + placed.baseline);
+        result.width = result.width.max(width);
+        *y += placed.height;
+        result.lines += 1;
+    }
+
     /// Positions the pieces of one line. Coordinates are relative to the line's top left.
     fn place_line(
         &self,
         items: &InlineItems,
         line: &Line,
         atomics: &mut HashMap<usize, Laid>,
-        block_style: &Rc<ComputedStyle>,
-        strut_metrics: &FontMetrics,
+        (block_style, strut_metrics): (&Rc<ComputedStyle>, &FontMetrics),
         content_w: Lu,
+        reshaped: Option<Rc<ShapedText>>,
     ) -> Placed {
         struct OpenBox {
             item: Option<usize>,
@@ -919,6 +1296,10 @@ impl Layout<'_> {
                     };
                     let hangs = Some(index) == last_text && !content_after;
                     let (end, used) = if hangs { *trim } else { (glyphs.1, *width) };
+                    let (shaped, glyphs, end, used) = match reshaped.as_ref().filter(|_| hangs) {
+                        Some(reshaped) => (reshaped, (0, 0), reshaped.glyphs.len(), reshaped.width),
+                        None => (shaped, *glyphs, end, used),
+                    };
                     let advance = Lu::from_f32_ceil(used);
                     if end > glyphs.0 {
                         let shift = stack[stack.len() - 1].shift;
@@ -1010,7 +1391,7 @@ impl Layout<'_> {
         if !overflowing {
             return;
         }
-        let ellipsis = Rc::new(self.fonts.shape(style, "\u{2026}"));
+        let ellipsis = self.fonts.shape(style, "\u{2026}");
         let ellipsis_w = Lu::from_f32_ceil(ellipsis.width);
         let limit = right - ellipsis_w;
         let metrics = self.fonts.metrics(style);
@@ -1133,11 +1514,16 @@ fn capitalize(text: &str) -> String {
 }
 
 /// Splits shaped text into segments at the places a line may break.
-pub(crate) fn segments(shaped: &ShapedText, wrap: bool, anywhere: bool) -> Vec<Segment> {
+pub(crate) fn segments(
+    shaped: &ShapedText,
+    wrap: bool,
+    emergencies: bool,
+    anywhere: bool,
+) -> Vec<Segment> {
     let text = shaped.text.as_str();
     let glyphs = &shaped.glyphs;
     // Byte offsets where a new segment starts, and whether a break is allowed before it.
-    let mut boundaries: Vec<(usize, bool)> = Vec::new();
+    let mut boundaries: Vec<(usize, bool, bool)> = Vec::new();
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     for (index, &(offset, c)) in chars.iter().enumerate() {
         if index == 0 {
@@ -1146,29 +1532,30 @@ pub(crate) fn segments(shaped: &ShapedText, wrap: bool, anywhere: bool) -> Vec<S
         let previous = chars[index - 1].1;
         let before = index.checked_sub(2).map(|i| chars[i].1);
         let boundary = if c == ' ' || previous == ' ' {
-            Some(previous == ' ' && c != ' ' || previous == ' ')
-        } else if matches!(previous, '-' | '\u{2010}') {
-            (before.is_some_and(char::is_alphanumeric) && c.is_alphabetic()).then_some(true)
-        } else if previous == '/' {
+            Some(previous == ' ')
+        } else if matches!(previous, '-' | '\u{2010}' | '/') {
             (c.is_alphabetic() && before.is_some_and(char::is_alphanumeric)).then_some(true)
-        } else if matches!(previous, '\u{2013}' | '\u{2014}' | '\u{200b}') || c == '\u{2014}' {
-            Some(true)
-        } else if anywhere {
+        } else if matches!(previous, '\u{2013}' | '\u{2014}' | '\u{200b}')
+            || c == '\u{2014}'
+            || anywhere
+        {
             Some(true)
         } else {
             None
         };
-        if let Some(breakable) = boundary {
-            boundaries.push((offset, breakable));
+        match boundary {
+            Some(breakable) => boundaries.push((offset, breakable, false)),
+            None if emergencies && wrap => boundaries.push((offset, true, true)),
+            None => {}
         }
     }
-    boundaries.push((text.len(), true));
+    boundaries.push((text.len(), true, false));
 
     let glyph_at =
         |offset: usize| glyphs.partition_point(|glyph| (glyph.cluster as usize) < offset);
     let mut out = Vec::new();
     let mut start = 0usize;
-    for (end, _) in &boundaries {
+    for (end, ..) in &boundaries {
         let (g0, g1) = (glyph_at(start), glyph_at(*end));
         let width: f32 = glyphs[g0..g1].iter().map(|glyph| glyph.advance).sum();
         let space = text[start..*end].chars().all(|c| c == ' ');
@@ -1177,12 +1564,14 @@ pub(crate) fn segments(shaped: &ShapedText, wrap: bool, anywhere: bool) -> Vec<S
             width,
             space,
             break_after: false,
+            emergency: false,
         });
         start = *end;
     }
     // A break is allowed after a segment when the boundary that ends it says so.
-    for (index, (_, breakable)) in boundaries.iter().enumerate() {
+    for (index, (_, breakable, emergency)) in boundaries.iter().enumerate() {
         let segment = &mut out[index];
+        segment.emergency = *emergency;
         let at_end = index + 1 == boundaries.len();
         segment.break_after = wrap && if at_end { segment.space } else { *breakable };
     }

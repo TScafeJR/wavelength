@@ -96,14 +96,103 @@ pub fn from_input(text: &str) -> String {
     format!("https://{text}")
 }
 
+/// The bytes a `data:` address holds.
+pub fn data(address: &str) -> Option<Vec<u8>> {
+    let start = address.get(..5)?;
+    if !start.eq_ignore_ascii_case("data:") {
+        return None;
+    }
+    let (kind, content) = address[5..].split_once(',')?;
+    let mut bytes = Vec::with_capacity(content.len());
+    let mut rest = content.as_bytes();
+    while let [byte, after @ ..] = rest {
+        let code = match (byte, after) {
+            (b'%', [high, low, ..]) => std::str::from_utf8(&[*high, *low])
+                .ok()
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok()),
+            _ => None,
+        };
+        bytes.push(code.unwrap_or(*byte));
+        rest = &rest[if code.is_some() { 3 } else { 1 }..];
+    }
+    if !kind.trim_end().to_ascii_lowercase().ends_with(";base64") {
+        return Some(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let (mut held, mut count) = (0u32, 0);
+    for byte in bytes {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        held = held << 6 | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((held >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Encodes form fields as `application/x-www-form-urlencoded`.
 pub fn encode_form(fields: &[(String, String)]) -> String {
-    let encode = |text: &str| percent_encode(text, b"-._*").replace("%20", "+");
+    let encode = |text: &str| percent_encode(&lines(text), b"-._*").replace("%20", "+");
     fields
         .iter()
         .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Encodes form fields the way a form asks for. Returns the content type and the bytes.
+pub fn encode_body(encoding: &str, fields: &[(String, String)]) -> (String, Vec<u8>) {
+    match encoding {
+        "multipart/form-data" => {
+            // A boundary must not occur in what it separates.
+            let mut boundary = "----wavelength".to_owned();
+            while fields.iter().any(|(_, value)| value.contains(&boundary)) {
+                boundary.push('-');
+            }
+            let mut body = String::new();
+            for (name, value) in fields {
+                let name = lines(name)
+                    .replace('\r', "%0D")
+                    .replace('\n', "%0A")
+                    .replace('"', "%22");
+                body.push_str(&format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{}\r\n",
+                    lines(value)
+                ));
+            }
+            body.push_str(&format!("--{boundary}--\r\n"));
+            let kind = format!("multipart/form-data; boundary={boundary}");
+            (kind, body.into_bytes())
+        }
+        "text/plain" => {
+            let body: String = fields
+                .iter()
+                .map(|(name, value)| format!("{}={}\r\n", lines(name), lines(value)))
+                .collect();
+            ("text/plain".to_owned(), body.into_bytes())
+        }
+        _ => {
+            let kind = "application/x-www-form-urlencoded".to_owned();
+            (kind, encode_form(fields).into_bytes())
+        }
+    }
+}
+
+/// Line breaks as forms send them.
+fn lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
 }
 
 fn percent_encode(text: &str, keep: &[u8]) -> String {
@@ -224,6 +313,14 @@ mod tests {
             ("hl".to_owned(), "en".to_owned()),
         ];
         assert_eq!(encode_form(&fields), "q=rust+%26+c%2B%2B+%C3%A9&hl=en");
+    }
+
+    #[test]
+    fn data_addresses_hold_their_bytes() {
+        assert_eq!(data("data:text/plain;base64,aGk%3D"), Some(b"hi".to_vec()));
+        assert_eq!(data("DATA:,a%20b%zz"), Some(b"a b%zz".to_vec()));
+        assert_eq!(data("https://a/"), None);
+        assert_eq!(data("data:x"), None);
     }
 
     #[test]

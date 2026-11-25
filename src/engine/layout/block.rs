@@ -1,9 +1,15 @@
 //! Block flow: children stack down the page and adjoining margins collapse.
 
-use super::{BoxFragment, Fragment, Layout, Model, Pending, Space, Strut};
+use std::rc::Rc;
+
+use super::{
+    BoxFragment, Content, Fragment, LRect, Layout, Model, Pending, Sides, Space, Strut,
+    TextFragment,
+};
 use crate::dom::NodeId;
-use crate::engine::style::ComputedStyle;
+use crate::engine::style::{Clear, ComputedStyle, Float, ListStyle, TextAlign};
 use crate::units::Lu;
+use crate::values::{CssColor, LengthPct};
 
 /// What laying out a block container's children produced.
 pub(crate) struct Flow {
@@ -22,6 +28,7 @@ enum Part {
     Block(NodeId),
     Inline(Vec<NodeId>),
     OutOfFlow(NodeId),
+    Float(NodeId),
 }
 
 impl Layout<'_> {
@@ -31,11 +38,24 @@ impl Layout<'_> {
             !self.is_text(child)
                 && !self.is_inline_level(child)
                 && !self.style(child).is_out_of_flow()
+                && self.style(child).float == Float::None
         });
         let mut parts = Vec::new();
         let mut run: Vec<NodeId> = Vec::new();
         for child in children {
             let out_of_flow = !self.is_text(child) && self.style(child).is_out_of_flow();
+            let float =
+                !self.is_text(child) && !out_of_flow && self.style(child).float != Float::None;
+            if float {
+                // Among text a float belongs to the line it is met on.
+                if any_block && run.iter().all(|&node| self.is_space(node)) {
+                    run.clear();
+                    parts.push(Part::Float(child));
+                } else {
+                    run.push(child);
+                }
+                continue;
+            }
             if any_block && out_of_flow {
                 // Between blocks the static position is the current block offset.
                 if !run.is_empty() {
@@ -55,6 +75,12 @@ impl Layout<'_> {
             parts.push(Part::Inline(run));
         }
         parts
+    }
+
+    fn is_space(&self, node: NodeId) -> bool {
+        self.is_text(node)
+            && self.style(node).white_space().collapse
+            && self.doc.text_content(node).trim().is_empty()
     }
 
     /// Lays out the children of a block container into `frag`.
@@ -86,6 +112,14 @@ impl Layout<'_> {
                         center_x: None,
                         center_y: None,
                     });
+                }
+                Part::Float(child) => {
+                    let top = match at_top && top_can_escape {
+                        true => y,
+                        false => y + strut.sum(),
+                    };
+                    let content = (origin_x, content_w);
+                    self.place_float(child, frag, content, origin_y + top, pct_h, None);
                 }
                 Part::Inline(children) => {
                     let line_y = if at_top && top_can_escape {
@@ -124,11 +158,52 @@ impl Layout<'_> {
                     empty = false;
                 }
                 Part::Block(child) => {
-                    let laid = self.layout_box(child, &Space::block(content_w, pct_h));
-                    let x = origin_x + laid.margin.left;
+                    let mut space = Space::block(content_w, pct_h);
+                    let mut beside = Lu::ZERO;
+                    let mut cleared = false;
+                    let laid = if self.any_floats {
+                        let style = self.style(child);
+                        let mut met = strut;
+                        met.merge(self.meeting_margins(child, content_w));
+                        let expected = match at_top && top_can_escape {
+                            true => y,
+                            false => y + met.sum(),
+                        };
+                        let own = self.is_bfc_root(child, style);
+                        let content = (origin_x, content_w);
+                        let top = origin_y + expected;
+                        let (shift, below) =
+                            self.beside_floats(child, &mut space, content, top, own);
+                        beside = shift;
+                        if let Some(below) = below {
+                            // Below what it is kept clear of, the box starts anew.
+                            if at_top {
+                                top_strut = strut;
+                            }
+                            (at_top, empty, cleared) = (false, false, true);
+                            y = below - origin_y;
+                            strut = Strut::default();
+                        }
+                        let left = self.model(style, content_w).margin_or_zero().left;
+                        let offset = (origin_x + beside + left, below.unwrap_or(top));
+                        self.offset_floats(offset, || self.layout_box(child, &space))
+                    } else {
+                        self.layout_box(child, &space)
+                    };
+                    let mut x = origin_x + beside + laid.margin.left;
+                    if frag.style.text_align == TextAlign::WebkitCenter {
+                        let model = self.model(self.style(child), content_w);
+                        let free = content_w - laid.frag.rect.w - laid.margin.horizontal();
+                        if model.margin[1].is_some() && model.margin[3].is_some() {
+                            x += (free / 2).clamp_min_zero();
+                        }
+                    }
+                    if cleared {
+                        strut = Strut::default();
+                    }
                     if laid.collapses_through {
                         strut.merge(laid.top_strut);
-                        let child_y = if at_top && top_can_escape {
+                        let child_y = if cleared || at_top && top_can_escape {
                             y
                         } else {
                             y + strut.sum()
@@ -137,7 +212,9 @@ impl Layout<'_> {
                         continue;
                     }
                     strut.merge(laid.top_strut);
-                    let child_y = if at_top && top_can_escape {
+                    let child_y = if cleared {
+                        y
+                    } else if at_top && top_can_escape {
                         top_strut = strut;
                         y
                     } else {
@@ -178,20 +255,148 @@ impl Layout<'_> {
         }
     }
 
+    /// Adds the marker of a list item, outside its content box, beside the first line.
+    pub(crate) fn add_marker(&self, node: NodeId, frag: &mut BoxFragment) {
+        let style = Rc::clone(&frag.style);
+        if style.list_style == ListStyle::None {
+            return;
+        }
+        let metrics = self.fonts.metrics(&style);
+        let ascent = metrics.ascent as i32;
+        let content_left = frag.border.left + frag.padding.left;
+        let baseline = frag.first_baseline.unwrap_or_else(|| {
+            let line_height = match style.line_height {
+                crate::engine::style::LineHeight::Normal => metrics.line_spacing,
+                crate::engine::style::LineHeight::Number(factor) => factor * style.font_size,
+                crate::engine::style::LineHeight::Px(px) => px,
+            };
+            let half_leading = ((line_height - metrics.ascent - metrics.descent) / 2.0).floor();
+            frag.border.top + frag.padding.top + Lu::from_f32(metrics.ascent + half_leading)
+        });
+        if style.list_style == ListStyle::Decimal {
+            // The item's number among its siblings, honouring `start`.
+            let parent = self.doc.node(node).parent;
+            let start = parent
+                .and_then(|parent| self.doc.element(parent))
+                .and_then(|element| element.attribute("start"))
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .unwrap_or(1);
+            let before = parent.map_or(0, |parent| {
+                self.doc
+                    .node(parent)
+                    .children
+                    .iter()
+                    .take_while(|&&sibling| sibling != node)
+                    .filter(|&&sibling| self.tag(sibling) == "li")
+                    .count()
+            });
+            let shaped = self
+                .fonts
+                .shape(&style, &format!("{}. ", start + before as i64));
+            let width = Lu::from_f32_ceil(shaped.width);
+            frag.children.push(Fragment::Text(TextFragment {
+                node,
+                style: Rc::clone(&style),
+                x: content_left - width,
+                baseline,
+                width,
+                ascent: Lu::from_f32(metrics.ascent),
+                descent: Lu::from_f32(metrics.descent),
+                glyphs: (0, shaped.glyphs.len()),
+                shaped,
+            }));
+            return;
+        }
+        // Chrome sizes bullets from the font's ascent and keeps them seven pixels from the text.
+        let offset = ascent * 2 / 3;
+        let size = (offset + 1) / 2;
+        let mut marker = ComputedStyle::inherit(&style);
+        let half = LengthPct { px: 0.0, pct: 50.0 };
+        if style.list_style != ListStyle::Square {
+            marker.radius_top_left = (half, half);
+            marker.radius_top_right = (half, half);
+            marker.radius_bottom_right = (half, half);
+            marker.radius_bottom_left = (half, half);
+        }
+        let mut border = Sides::default();
+        if style.list_style == ListStyle::Circle {
+            for (width, line) in [
+                (&mut marker.border_top_width, &mut marker.border_top_style),
+                (
+                    &mut marker.border_right_width,
+                    &mut marker.border_right_style,
+                ),
+                (
+                    &mut marker.border_bottom_width,
+                    &mut marker.border_bottom_style,
+                ),
+                (&mut marker.border_left_width, &mut marker.border_left_style),
+            ] {
+                *width = 1.0;
+                *line = crate::engine::style::BorderStyle::Solid;
+            }
+            border = Sides {
+                top: Lu::px(1),
+                right: Lu::px(1),
+                bottom: Lu::px(1),
+                left: Lu::px(1),
+            };
+        } else {
+            marker.background_color = CssColor::Rgba(style.color);
+        }
+        frag.children.push(Fragment::Box(BoxFragment {
+            node,
+            style: Rc::new(marker),
+            rect: LRect {
+                x: content_left - Lu::px(offset + 7),
+                y: baseline - Lu::px(ascent) + Lu::px(3 * (ascent - offset) / 2),
+                w: Lu::px(size),
+                h: Lu::px(size),
+            },
+            border,
+            padding: Sides::default(),
+            content: Content::Anonymous,
+            children: Vec::new(),
+            first_baseline: None,
+            last_baseline: None,
+            pending: Vec::new(),
+            content_size: (Lu::ZERO, Lu::ZERO),
+        }));
+    }
+
     /// The min-content and max-content widths of a block container's content.
     pub(crate) fn flow_min_max(&self, node: NodeId, _style: &ComputedStyle) -> (Lu, Lu) {
         let (mut min, mut max) = (Lu::ZERO, Lu::ZERO);
+        // Floats line up next to each other, and next to the text that follows.
+        let mut floating = Lu::ZERO;
         for (index, part) in self.parts(node).into_iter().enumerate() {
             let (part_min, part_max) = match part {
                 Part::OutOfFlow(_) => continue,
-                Part::Inline(children) => self.inline_min_max((node, index), &children),
+                Part::Float(child) => {
+                    let (child_min, child_max) = self.min_max(child);
+                    let margin = self
+                        .model(self.style(child), Lu::ZERO)
+                        .margin_or_zero()
+                        .horizontal();
+                    if self.style(child).clear != Clear::None {
+                        floating = Lu::ZERO;
+                    }
+                    floating += child_max + margin;
+                    (child_min + margin, floating)
+                }
+                Part::Inline(children) => {
+                    let (text_min, text_max) = self.inline_min_max((node, index), &children);
+                    (text_min, text_max + floating)
+                }
                 Part::Block(child) => {
                     let (child_min, child_max) = self.min_max(child);
                     let margin = self
                         .model(self.style(child), Lu::ZERO)
                         .margin_or_zero()
                         .horizontal();
-                    (child_min + margin, child_max + margin)
+                    let own = self.is_bfc_root(child, self.style(child));
+                    let beside = if own { floating } else { Lu::ZERO };
+                    (child_min + margin, child_max + margin + beside)
                 }
             };
             min = min.max(part_min);

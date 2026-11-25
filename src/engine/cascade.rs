@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::style::{ComputedStyle, Cx, Display, LineHeight, Position, expand_shorthand};
+use super::style::{ComputedStyle, Cx, Display, Float, LineHeight, Position, expand_shorthand};
 use crate::css::{self, Declaration, Media, PseudoElement, Specificity, Stylesheet};
-use crate::dom::{Document, Element, NodeId};
+use crate::dom::{Changes, Document, Element, NodeId};
 use crate::values::{Token, Units, tokenize};
 
 /// The built-in stylesheet, modelled on Chrome's.
@@ -20,7 +20,7 @@ ul, ol, dl, dt, dd, form, center, blockquote, pre, hr, address, figure, figcapti
 details, summary, hgroup, search, menu, legend, optgroup, dir, listing, xmp, plaintext { display: block }
 li { display: list-item }
 head, base, link, meta, script, style, title, template, datalist, option, area, param,
-source, track, dialog:not([open]), iframe, video, audio, canvas, object, embed, noscript, [hidden] { display: none }
+source, track, dialog:not([open]), iframe, video, audio, object, embed, noscript, [hidden] { display: none }
 body { margin: 8px }
 p, dl, ul, ol, menu, pre, figure, dir, listing, xmp { margin: 1em 0 }
 blockquote, figure { margin: 1em 40px }
@@ -56,17 +56,26 @@ tr { display: table-row }
 td, th { display: table-cell; padding: 1px; vertical-align: middle }
 th { text-align: center }
 caption { display: table-caption; text-align: center }
-img { display: inline-block }
+img, canvas { display: inline-block }
 svg { display: inline-block; overflow: hidden }
+slot { display: contents }
 input, textarea, select, button { display: inline-block; font-size: 13.333px; font-weight: normal;
   font-style: normal; color: #000; line-height: normal; text-align: start; text-indent: 0;
-  text-transform: none; letter-spacing: normal; word-spacing: normal; font-family: system-ui }
+  text-transform: none; letter-spacing: normal; word-spacing: normal; font-family: Arial, system-ui }
 input, select { white-space: nowrap }
-input, textarea, select { background-color: #fff; border: 1px solid #767676; padding: 1px 2px }
+input, textarea, select { background-color: #fff; border: 2px -wavelength-control #767676; padding: 1px 2px }
+select { border-width: 1px; padding: 0 }
+textarea { border-width: 1px }
+input[type=checkbox i], input[type=radio i], input[type=range i], input[type=file i], input[type=image i] {
+  background-color: transparent; border: 0; padding: 0 }
+input[type=checkbox i] { margin: 3px 3px 3px 4px; box-sizing: border-box }
+input[type=radio i] { margin: 3px 3px 0 5px; box-sizing: border-box }
+input[type=range i] { margin: 2px }
+progress, meter { display: inline-block; box-sizing: border-box; vertical-align: -0.2em }
 textarea { white-space: pre-wrap; overflow-wrap: break-word; font-family: monospace; padding: 2px;
   overflow: auto }
 button, input[type=submit i], input[type=button i], input[type=reset i] {
-  background-color: #efefef; border: 1px solid #767676; padding: 1px 6px; text-align: center;
+  background-color: #efefef; border: 2px -wavelength-control #767676; padding: 1px 6px; text-align: center;
   box-sizing: border-box }
 input[type=hidden i] { display: none }
 summary { display: list-item; list-style-type: none }
@@ -78,6 +87,8 @@ struct Matched<'a> {
     important: bool,
     /// 0 for the user agent, 1 for the author.
     origin: u8,
+    /// How far out the tree is that it comes from.
+    tree: i8,
     /// Layer rank among declarations of the same importance; higher wins.
     layer: usize,
     specificity: Specificity,
@@ -93,6 +104,9 @@ struct RuleIndex {
     by_class: HashMap<String, Vec<(usize, usize)>>,
     by_tag: HashMap<String, Vec<(usize, usize)>>,
     universal: Vec<(usize, usize)>,
+    host: Vec<(usize, usize)>,
+    slotted: Vec<(usize, usize)>,
+    parts: Vec<(usize, usize)>,
 }
 
 impl RuleIndex {
@@ -101,6 +115,17 @@ impl RuleIndex {
         for (rule_index, rule) in sheet.rules.iter().enumerate() {
             for (selector_index, selector) in rule.selectors.iter().enumerate() {
                 let entry = (rule_index, selector_index);
+                // These reach from one tree into another, and are looked for there.
+                let across = match selector.pseudo_element() {
+                    Some(PseudoElement::Slotted) => Some(&mut index.slotted),
+                    Some(PseudoElement::Part) => Some(&mut index.parts),
+                    _ if selector.is_about_host() => Some(&mut index.host),
+                    _ => None,
+                };
+                if let Some(list) = across {
+                    list.push(entry);
+                    continue;
+                }
                 match selector.subject_keys() {
                     (Some(id), _, _) => index.by_id.entry(id.to_owned()).or_default().push(entry),
                     (None, Some(class), _) => {
@@ -146,6 +171,33 @@ pub struct StyleTree {
     pub styles: Vec<Rc<ComputedStyle>>,
     /// The `::placeholder` style of form fields that have a placeholder.
     pub placeholders: HashMap<NodeId, Rc<ComputedStyle>>,
+    /// The custom properties each node passes on to its children.
+    variables: Vec<Rc<Variables>>,
+}
+
+/// What a style update changed.
+#[derive(Debug, Clone, Default)]
+pub struct Restyled {
+    /// Whether any change can move or resize boxes.
+    pub layout: bool,
+    /// Styles that were replaced, when all of them only affect how boxes are painted.
+    pub repainted: Vec<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+}
+
+impl Restyled {
+    /// Puts a new style in a slot unless it is the same, noting what that means for layout.
+    fn replace(&mut self, slot: &mut Rc<ComputedStyle>, style: ComputedStyle, patchable: bool) {
+        if patchable && **slot == style {
+            return;
+        }
+        let style = Rc::new(style);
+        if patchable && slot.same_layout(&style) {
+            self.repainted.push((Rc::clone(slot), Rc::clone(&style)));
+        } else {
+            self.layout = true;
+        }
+        *slot = style;
+    }
 }
 
 /// Parsed stylesheets for one document and viewport, ready to compute styles.
@@ -154,9 +206,78 @@ pub struct StyleEngine {
     indexes: [RuleIndex; 2],
     registered: HashMap<String, (bool, Option<String>)>,
     viewport: (f32, f32),
+    /// What to look at when siblings change, or `None` to look at everything around them.
+    unstable: Option<Vec<css::Unstable>>,
+    /// The styles of each shadow root.
+    scopes: HashMap<NodeId, Rc<Scope>>,
+}
+
+/// The stylesheets of one shadow tree.
+struct Scope {
+    /// What they were read from, so that trees with the same styles can share them.
+    text: String,
+    sheet: Stylesheet,
+    index: RuleIndex,
+}
+
+/// Adds what has to be looked at when siblings change because of a stylesheet's selectors.
+fn add_unstable(unstable: &mut Option<Vec<css::Unstable>>, sheet: &Stylesheet) {
+    for rule in &sheet.rules {
+        for selector in &rule.selectors {
+            let parts = selector.unstable_parts();
+            *unstable = unstable.take().zip(parts).map(|(mut all, parts)| {
+                for part in parts {
+                    if !all.contains(&part) {
+                        all.push(part);
+                    }
+                }
+                all
+            });
+        }
+    }
+}
+
+/// The text of the `style` and `link` elements in a tree, and of the sheets it adopted, in order.
+fn sheet_texts<'a>(
+    doc: &'a Document,
+    root: NodeId,
+    linked: &'a HashMap<NodeId, String>,
+    media: Media,
+) -> Vec<Cow<'a, str>> {
+    let mut texts = Vec::new();
+    for id in doc.subtree(root) {
+        if let Some(text) = linked.get(&id) {
+            let applies = doc.element(id).is_none_or(|link| {
+                let media = link.attribute("media").is_none_or(|m| media.matches(m));
+                let alternate = link.attribute("rel").is_some_and(|rel| {
+                    rel.split_ascii_whitespace()
+                        .any(|word| word.eq_ignore_ascii_case("alternate"))
+                });
+                media && !alternate && link.attribute("disabled").is_none()
+            });
+            if applies {
+                texts.push(Cow::Borrowed(text.as_str()));
+            }
+        } else if let Some(element) = doc.element(id).filter(|e| e.name == "style")
+            && element
+                .attribute("media")
+                .is_none_or(|query| media.matches(query))
+        {
+            texts.push(Cow::Owned(doc.text_content(id)));
+        }
+    }
+    let adopted = doc.adopted_stylesheets(root);
+    texts.extend(adopted.iter().map(|text| Cow::Borrowed(text.as_str())));
+    texts
 }
 
 type Variables = HashMap<String, Rc<str>>;
+
+impl std::fmt::Debug for StyleEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StyleEngine({} rules)", self.sheets[1].rules.len())
+    }
+}
 
 impl StyleEngine {
     /// Parses the user-agent sheet, the document's `style` elements and `linked`,
@@ -168,16 +289,8 @@ impl StyleEngine {
         };
         let user_agent = css::parse(USER_AGENT_CSS, media);
         let mut author = Stylesheet::default();
-        for id in doc.ids() {
-            if let Some(text) = linked.get(&id) {
-                css::parse_into(&mut author, text, media);
-            } else if let Some(element) = doc.element(id).filter(|e| e.name == "style")
-                && element
-                    .attribute("media")
-                    .is_none_or(|query| media.matches(query))
-            {
-                css::parse_into(&mut author, &doc.text_content(id), media);
-            }
+        for text in sheet_texts(doc, doc.root(), linked, media) {
+            css::parse_into(&mut author, &text, media);
         }
         let registered = author
             .properties
@@ -190,12 +303,119 @@ impl StyleEngine {
             })
             .collect();
         let indexes = [RuleIndex::build(&user_agent), RuleIndex::build(&author)];
-        Self {
+        let mut unstable = Some(Vec::new());
+        add_unstable(&mut unstable, &user_agent);
+        add_unstable(&mut unstable, &author);
+        let mut engine = Self {
             sheets: [user_agent, author],
             indexes,
             registered,
             viewport,
+            unstable,
+            scopes: HashMap::new(),
+        };
+        engine.read_scopes(doc, linked, &doc.shadow_roots());
+        engine
+    }
+
+    /// Reads the stylesheets of shadow roots again.
+    pub fn read_scopes(
+        &mut self,
+        doc: &Document,
+        linked: &HashMap<NodeId, String>,
+        roots: &[NodeId],
+    ) {
+        let media = Media {
+            width: self.viewport.0,
+            height: self.viewport.1,
+        };
+        for &root in roots {
+            let text = sheet_texts(doc, root, linked, media).join("\n");
+            let known = self.scopes.values().find(|scope| scope.text == text);
+            let scope = known.map(Rc::clone).unwrap_or_else(|| {
+                let sheet = css::parse(&text, media);
+                Rc::new(Scope {
+                    index: RuleIndex::build(&sheet),
+                    sheet,
+                    text,
+                })
+            });
+            if !self.scopes.values().any(|known| Rc::ptr_eq(known, &scope)) {
+                add_unstable(&mut self.unstable, &scope.sheet);
+            }
+            self.scopes.insert(root, scope);
         }
+        self.scopes.retain(|&root, _| doc.is_connected(root));
+    }
+
+    /// The nodes whose styles, and whose descendants' styles, may no longer hold.
+    pub fn affected(&self, doc: &Document, changes: &Changes) -> Vec<NodeId> {
+        let mut affected = changes.restyle.clone();
+        let later = |id: NodeId| {
+            doc.node(id)
+                .parent
+                .into_iter()
+                .flat_map(|parent| doc.node(parent).children.iter().copied())
+                .skip_while(move |&sibling| sibling != id)
+                .skip(1)
+        };
+        let Some(unstable) = &self.unstable else {
+            affected.extend(&changes.regrouped);
+            let before = changes.followed.iter().chain(&changes.regrouped);
+            affected.extend(before.copied().flat_map(later));
+            return affected;
+        };
+        let sways = |id: NodeId| {
+            unstable
+                .iter()
+                .any(|part| part.on_siblings && part.selector.may_match(doc, id))
+        };
+        for &id in &changes.followed {
+            affected.extend(later(id).filter(|&sibling| sways(sibling)));
+        }
+        for &parent in &changes.regrouped {
+            affected.extend(doc.node(parent).children.iter().filter(|&&id| sways(id)));
+            let counts =
+                |part: &&css::Unstable| part.on_children && part.selector.may_match(doc, parent);
+            if unstable.iter().any(|part| counts(&part)) {
+                affected.push(parent);
+                affected.extend(later(parent));
+            }
+        }
+        affected.sort_by_key(|id| id.0);
+        affected.dedup();
+        affected
+    }
+
+    /// The style a list of declarations makes of the initial one, as for text on a canvas.
+    pub fn style_for(&self, declarations: &str) -> ComputedStyle {
+        let initial = ComputedStyle::initial();
+        let declarations = css::parse_declarations(declarations);
+        let matched: Vec<Matched<'_>> = declarations
+            .iter()
+            .map(|declaration| Matched {
+                important: false,
+                origin: 1,
+                tree: 1,
+                layer: 0,
+                specificity: (0, 0, 0),
+                order: 0,
+                name: Cow::Borrowed(&declaration.name),
+                value: Cow::Borrowed(&declaration.value),
+            })
+            .collect();
+        let none = HashMap::new();
+        let lookup = Lookup {
+            engine: self,
+            inherited: &none,
+            local: &none,
+        };
+        self.apply(&matched, &initial, &initial, &lookup, 16.0, false)
+    }
+
+    /// The viewport the stylesheets were read for.
+    pub fn viewport(&self) -> (f32, f32) {
+        self.viewport
     }
 
     /// The `@font-face` rules of the author stylesheets.
@@ -208,16 +428,59 @@ impl StyleEngine {
     /// `containers` gives the content-box size of each query container from
     /// the previous layout, which decides `@container` rules.
     pub fn compute(&self, doc: &Document, containers: &HashMap<NodeId, (f32, f32)>) -> StyleTree {
+        let mut tree = StyleTree::default();
+        self.update(doc, &mut tree, &[doc.root()], containers);
+        tree
+    }
+
+    /// Computes the styles of the given nodes and their descendants again.
+    ///
+    /// Nodes that have since left the tree are skipped.
+    pub fn update(
+        &self,
+        doc: &Document,
+        tree: &mut StyleTree,
+        roots: &[NodeId],
+        containers: &HashMap<NodeId, (f32, f32)>,
+    ) -> Restyled {
         let initial = ComputedStyle::initial();
         let root_parent = Rc::new(initial.clone());
         let empty: Rc<Variables> = Rc::new(HashMap::new());
-        let mut styles: Vec<Rc<ComputedStyle>> = Vec::with_capacity(doc.len());
-        let mut inherited_variables: Vec<Rc<Variables>> = Vec::with_capacity(doc.len());
-        let mut placeholders = HashMap::new();
-        let mut root_font_size = 16.0;
+        let StyleTree {
+            styles,
+            placeholders,
+            variables: inherited_variables,
+        } = tree;
+        let known = styles.len();
+        styles.resize_with(doc.len(), || Rc::clone(&root_parent));
+        inherited_variables.resize_with(doc.len(), || Rc::clone(&empty));
+        let mut root_font_size = doc
+            .node(doc.root())
+            .children
+            .iter()
+            .find(|&&child| child.0 < known && doc.element(child).is_some())
+            .map_or(16.0, |&child| styles[child.0].font_size);
 
-        for id in doc.ids() {
-            let parent_id = doc.node(id).parent;
+        let wanted: HashSet<NodeId> = roots.iter().copied().collect();
+        let mut restyled = Restyled::default();
+        let mut pending: Vec<NodeId> = Vec::new();
+        for &root in roots {
+            // A node inside another one on the list is reached from there.
+            let mut above = doc.flat_parent(root);
+            let mut covered = false;
+            let mut top = root;
+            while let Some(id) = above {
+                covered |= wanted.contains(&id);
+                top = id;
+                above = doc.flat_parent(id);
+            }
+            if !covered && top == doc.root() {
+                pending.extend(doc.flat_subtree(root));
+            }
+        }
+
+        for id in pending {
+            let parent_id = doc.flat_parent(id);
             let parent =
                 parent_id.map_or_else(|| Rc::clone(&root_parent), |p| Rc::clone(&styles[p.0]));
             let mut variables = parent_id.map_or_else(
@@ -226,12 +489,13 @@ impl StyleEngine {
             );
             let Some(element) = doc.element(id) else {
                 // Text nodes and the document share one inherited style with their siblings.
-                styles.push(Rc::new(ComputedStyle::inherit(&parent)));
-                inherited_variables.push(variables);
+                let style = ComputedStyle::inherit(&parent);
+                restyled.replace(&mut styles[id.0], style, id.0 < known);
+                inherited_variables[id.0] = variables;
                 continue;
             };
 
-            let matched = self.matched(doc, id, element, None, &styles, containers);
+            let matched = self.matched(doc, id, element, None, styles, containers);
             let mut local: Variables = HashMap::new();
             self.collect_variables(
                 &matched,
@@ -259,21 +523,35 @@ impl StyleEngine {
             }
 
             // Flex and grid items, floats and positioned boxes are blockified.
-            let parent_display = parent_id
+            let mut box_parent = parent_id;
+            while let Some(p) = box_parent
+                && doc.element(p).is_some()
+                && styles[p.0].display == Display::Contents
+            {
+                box_parent = doc.flat_parent(p);
+            }
+            let parent_display = box_parent
                 .and_then(|p| doc.element(p).map(|_| styles[p.0].display))
                 .unwrap_or(Display::Block);
             let item_of_flex_or_grid = matches!(
                 parent_display,
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
             );
-            if is_root || item_of_flex_or_grid || style.is_out_of_flow() || style.float {
+            if is_root
+                || item_of_flex_or_grid
+                || style.is_out_of_flow()
+                || style.float != Float::None
+            {
                 style.display = style.display.blockified();
             }
             if style.position == Position::Static {
                 style.z_index = style.z_index.filter(|_| item_of_flex_or_grid);
             }
 
-            let style = Rc::new(style);
+            // A marker's box is made from its list item's style, so it has to be laid out again.
+            let patchable = id.0 < known && style.display != Display::ListItem;
+            restyled.replace(&mut styles[id.0], style, patchable);
+            let style = Rc::clone(&styles[id.0]);
             if element.attribute("placeholder").is_some()
                 && matches!(element.name.as_str(), "input" | "textarea")
             {
@@ -282,7 +560,7 @@ impl StyleEngine {
                     id,
                     element,
                     Some(PseudoElement::Placeholder),
-                    &styles,
+                    styles,
                     containers,
                 );
                 let mut pseudo_variables = Rc::clone(&variables);
@@ -299,15 +577,14 @@ impl StyleEngine {
                     local: &pseudo_local,
                 };
                 let pseudo = self.apply(&matched, &style, &initial, &lookup, root_font_size, false);
-                placeholders.insert(id, Rc::new(pseudo));
+                let slot = placeholders.entry(id).or_insert_with(|| Rc::clone(&style));
+                restyled.replace(slot, pseudo, id.0 < known);
+            } else if placeholders.remove(&id).is_some() {
+                restyled.layout = true;
             }
-            styles.push(style);
-            inherited_variables.push(variables);
+            inherited_variables[id.0] = variables;
         }
-        StyleTree {
-            styles,
-            placeholders,
-        }
+        restyled
     }
 
     /// Every declaration that applies to the element, sorted from lowest to highest priority.
@@ -321,11 +598,13 @@ impl StyleEngine {
         containers: &HashMap<NodeId, (f32, f32)>,
     ) -> Vec<Matched<'a>> {
         let mut matched: Vec<Matched<'a>> = Vec::new();
-        for (origin, (sheet, index)) in self.sheets.iter().zip(&self.indexes).enumerate() {
+        let mut collect = |sheet: &'a Stylesheet,
+                           (origin, tree): (u8, i8),
+                           candidates: &[(usize, usize)],
+                           fits: &dyn Fn(&css::Selector) -> bool| {
             let layer_count = sheet.layers.len();
             let mut current: Option<(usize, Specificity)> = None;
-            let mut flush = |entry: Option<(usize, Specificity)>,
-                             matched: &mut Vec<Matched<'a>>| {
+            let flush = |entry: Option<(usize, Specificity)>, matched: &mut Vec<Matched<'a>>| {
                 let Some((rule_index, specificity)) = entry else {
                     return;
                 };
@@ -347,7 +626,9 @@ impl StyleEngine {
                     };
                     matched.push(Matched {
                         important: declaration.important,
-                        origin: origin as u8,
+                        origin,
+                        // It turns around which tree wins as well.
+                        tree: if declaration.important { -tree } else { tree },
                         layer,
                         specificity,
                         order: rule_index,
@@ -356,9 +637,9 @@ impl StyleEngine {
                     });
                 }
             };
-            for (rule_index, selector_index) in index.candidates(element) {
+            for &(rule_index, selector_index) in candidates {
                 let selector = &sheet.rules[rule_index].selectors[selector_index];
-                if selector.pseudo_element() != pseudo || !selector.matches_origin(doc, id) {
+                if !fits(selector) {
                     continue;
                 }
                 let specificity = selector.specificity();
@@ -371,12 +652,74 @@ impl StyleEngine {
                 }
             }
             flush(current.take(), &mut matched);
+        };
+        let ordinary = |host: Option<NodeId>| {
+            move |selector: &css::Selector| {
+                selector.pseudo_element() == pseudo && selector.matches_origin(doc, id, host)
+            }
+        };
+        let [user_agent, author] = &self.sheets;
+        let [agent_index, author_index] = &self.indexes;
+        collect(
+            user_agent,
+            (0, 0),
+            &agent_index.candidates(element),
+            &ordinary(None),
+        );
+        // A rule counts for less the further inside the tree it comes from is.
+        let top = doc.has_shadows().then(|| doc.top(id));
+        let own_host = top.and_then(|top| doc.host(top));
+        match (own_host, top.and_then(|top| self.scopes.get(&top))) {
+            (Some(host), Some(scope)) => collect(
+                &scope.sheet,
+                (1, 1),
+                &scope.index.candidates(element),
+                &ordinary(Some(host)),
+            ),
+            (Some(_), None) => {}
+            (None, _) => collect(
+                author,
+                (1, 1),
+                &author_index.candidates(element),
+                &ordinary(None),
+            ),
+        }
+        if top.is_some() && pseudo.is_none() {
+            if let Some(scope) = doc.shadow(id).and_then(|root| self.scopes.get(&root)) {
+                collect(&scope.sheet, (1, 0), &scope.index.host, &|selector| {
+                    selector.pseudo_element().is_none()
+                        && selector.matches_origin(doc, id, Some(id))
+                });
+            }
+            let mut shown = id;
+            while let Some(slot) = doc.assigned_slot(shown) {
+                let root = doc.top(slot);
+                if let Some(scope) = self.scopes.get(&root) {
+                    let host = doc.host(root);
+                    collect(&scope.sheet, (1, 0), &scope.index.slotted, &|selector| {
+                        selector.allows_slotted(doc, id) && selector.matches_origin(doc, slot, host)
+                    });
+                }
+                shown = slot;
+            }
+            if let (Some(host), Some(part)) = (own_host, element.attribute("part")) {
+                let outer = doc.top(host);
+                let (sheet, index) = match self.scopes.get(&outer) {
+                    Some(scope) => (&scope.sheet, &scope.index),
+                    None => (author, author_index),
+                };
+                collect(sheet, (1, 2), &index.parts, &|selector| {
+                    selector.allows_parts(part)
+                        && selector.matches_origin(doc, host, doc.host(outer))
+                });
+            }
         }
         if pseudo.is_none() {
             for (name, value) in presentational_hints(doc, id, element) {
                 matched.push(Matched {
                     important: false,
                     origin: 1,
+                    tree: -1,
                     layer: 0,
                     specificity: (0, 0, 0),
                     order: 0,
@@ -393,6 +736,7 @@ impl StyleEngine {
                 matched.push(Matched {
                     important: declaration.important,
                     origin: 1,
+                    tree: if declaration.important { -1 } else { 1 },
                     layer: if declaration.important {
                         usize::MAX
                     } else {
@@ -405,7 +749,16 @@ impl StyleEngine {
                 });
             }
         }
-        matched.sort_by_key(|m| (m.important, m.origin, m.layer, m.specificity, m.order));
+        matched.sort_by_key(|m| {
+            (
+                m.important,
+                m.origin,
+                m.tree,
+                m.layer,
+                m.specificity,
+                m.order,
+            )
+        });
         matched
     }
 
@@ -417,7 +770,7 @@ impl StyleEngine {
         styles: &[Rc<ComputedStyle>],
         containers: &HashMap<NodeId, (f32, f32)>,
     ) -> bool {
-        let mut ancestor = doc.node(id).parent;
+        let mut ancestor = doc.flat_parent(id);
         while let Some(candidate) = ancestor {
             let style = &styles[candidate.0];
             let named = query
@@ -430,7 +783,7 @@ impl StyleEngine {
                 };
                 return Media { width, height }.matches(&query.condition);
             }
-            ancestor = doc.node(candidate).parent;
+            ancestor = doc.flat_parent(candidate);
         }
         false
     }
@@ -615,6 +968,7 @@ impl StyleEngine {
                 apply_one(&mut style, name, tokens, units);
             }
         }
+        style.decorate();
         style
     }
 
@@ -638,10 +992,15 @@ impl StyleEngine {
         } else {
             return;
         };
+        let scoped = self
+            .scopes
+            .values()
+            .flat_map(|scope| &scope.sheet.keyframes);
         let Some((_, frames)) = self.sheets[1]
             .keyframes
             .iter()
             .rev()
+            .chain(scoped)
             .find(|(keyframes, _)| **keyframes == *name)
         else {
             return;
@@ -754,10 +1113,20 @@ pub fn presentational_hints(
     {
         hints.push(("color", legacy_color(color)));
     }
-    if matches!(
-        name,
-        "img" | "table" | "td" | "th" | "hr" | "svg" | "canvas" | "video"
-    ) {
+    // Old pages expect tables to start over.
+    if name == "table" && doc.is_quirky() {
+        for (property, value) in [
+            ("font-size", "medium"),
+            ("font-weight", "normal"),
+            ("font-style", "normal"),
+            ("line-height", "normal"),
+            ("white-space", "normal"),
+            ("text-align", "start"),
+        ] {
+            hints.push((property, value.to_owned()));
+        }
+    }
+    if matches!(name, "img" | "table" | "td" | "th" | "hr" | "svg" | "video") {
         for property in ["width", "height"] {
             if let Some(value) = element.attribute(property).and_then(dimension) {
                 hints.push((property, value));
@@ -779,7 +1148,31 @@ pub fn presentational_hints(
             }
         }
     }
+    let length = |element: &Element, attribute: &str| {
+        let value = element.attribute(attribute)?.trim().parse::<f32>().ok()?;
+        (value >= 0.0).then(|| format!("{value}px"))
+    };
+    if name == "table" {
+        hints.extend(length(element, "cellspacing").map(|gap| ("border-spacing", gap)));
+        if let Some(width) = length(element, "border").filter(|width| width != "0px") {
+            hints.push(("border", format!("{width} solid #808080")));
+        }
+    }
     if matches!(name, "td" | "th") {
+        let mut above = doc.node(id).parent;
+        while let Some(node) = above
+            && let Some(outer) = doc.element(node)
+        {
+            if outer.name == "table" {
+                hints.extend(length(outer, "cellpadding").map(|gap| ("padding", gap)));
+                let lined = length(outer, "border").is_some_and(|width| width != "0px");
+                if lined {
+                    hints.push(("border", "1px solid #808080".to_owned()));
+                }
+                break;
+            }
+            above = doc.node(node).parent;
+        }
         if element.attribute("nowrap").is_some() {
             hints.push(("white-space", "nowrap".to_owned()));
         }
@@ -812,11 +1205,19 @@ pub fn presentational_hints(
         "font-size",
         "font-family",
         "font-weight",
+        "font-style",
+        "letter-spacing",
+        "text-anchor",
+        "stop-color",
+        "stop-opacity",
     ];
     if is_svg_element(name) {
         for &attribute in SVG_ATTRIBUTES {
             if let Some(value) = element.attribute(attribute) {
-                hints.push((attribute, value.to_owned()));
+                let length = matches!(attribute, "font-size" | "letter-spacing");
+                let bare = length && value.trim().parse::<f32>().is_ok();
+                let unit = if bare { "px" } else { "" };
+                hints.push((attribute, format!("{}{unit}", value.trim())));
             }
         }
     }

@@ -7,23 +7,28 @@
 
 mod block;
 mod flex;
+mod float;
 mod grid;
 mod inline;
 mod positioned;
-mod replaced;
+pub(crate) mod replaced;
+mod table;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::cascade::StyleTree;
-use super::style::{ComputedStyle, Display, Position, Size};
+use super::style::{ComputedStyle, Display, Float, Position, Size};
 use super::text::{FontContext, ShapedText};
 use crate::dom::{Document, NodeData, NodeId};
 use crate::units::Lu;
 use crate::values::LengthPct;
 
 pub use inline::InlineItems;
+
+/// A picture's own width, height and ratio between them, as far as it has any.
+pub type NaturalSize = (Option<f32>, Option<f32>, Option<f32>);
 
 /// A rectangle in layout units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +89,8 @@ pub enum Content {
     Svg,
     /// An `img` element.
     Image,
+    /// A form control that is drawn rather than made of text.
+    Control,
     /// An inline box: a `span` or similar on one line.
     InlineBox,
     /// An anonymous box wrapping inline content or a line.
@@ -275,6 +282,139 @@ pub(crate) fn resolve(length: LengthPct, reference: Lu) -> Lu {
     }
 }
 
+/// A rectangle in CSS pixels, relative to the top left of the page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// The left edge.
+    pub x: f32,
+    /// The top edge.
+    pub y: f32,
+    /// The width.
+    pub width: f32,
+    /// The height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// Whether the point lies inside the rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// The tree as it rests when the page is scrolled down by `scroll_y`: relative
+/// boxes shifted, sticky boxes stuck and fixed boxes kept in the viewport.
+pub fn place(root: &BoxFragment, viewport_height: u32, scroll_y: f32) -> BoxFragment {
+    let mut placed = root.clone();
+    positioned::apply_offsets(
+        &mut placed,
+        None,
+        Lu::px(viewport_height as i32),
+        Lu::from_f32(scroll_y),
+    );
+    placed
+}
+
+impl BoxFragment {
+    /// Swaps styles throughout the tree, for changes that only affect paint.
+    pub fn repaint(&mut self, replaced: &HashMap<*const ComputedStyle, Rc<ComputedStyle>>) {
+        if let Some(style) = replaced.get(&Rc::as_ptr(&self.style)) {
+            self.style = Rc::clone(style);
+            // Boxes made up to wrap bare text inherit from the box they are in.
+            for child in &mut self.children {
+                if let Fragment::Box(child) = child
+                    && child.content == Content::Anonymous
+                {
+                    let mut inherited = ComputedStyle::inherit(style);
+                    inherited.display = Display::Block;
+                    child.style = Rc::new(inherited);
+                }
+            }
+        }
+        for child in &mut self.children {
+            match child {
+                Fragment::Box(child) => child.repaint(replaced),
+                Fragment::Text(text) => {
+                    if let Some(style) = replaced.get(&Rc::as_ptr(&text.style)) {
+                        text.style = Rc::clone(style);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The border box of the fragments a node generated, joined into one rectangle.
+    pub fn bounds(&self, node: NodeId) -> Option<Rect> {
+        fn visit(frag: &BoxFragment, node: NodeId, found: &mut Option<[Lu; 4]>) {
+            if frag.node == node && frag.content != Content::Anonymous {
+                let r = [
+                    frag.rect.x,
+                    frag.rect.y,
+                    frag.rect.right(),
+                    frag.rect.bottom(),
+                ];
+                *found = Some(match *found {
+                    Some(u) => [
+                        u[0].min(r[0]),
+                        u[1].min(r[1]),
+                        u[2].max(r[2]),
+                        u[3].max(r[3]),
+                    ],
+                    None => r,
+                });
+            }
+            for child in &frag.children {
+                if let Fragment::Box(child) = child {
+                    visit(child, node, found);
+                }
+            }
+        }
+        let mut found = None;
+        visit(self, node, &mut found);
+        found.map(|r| Rect {
+            x: r[0].to_f32(),
+            y: r[1].to_f32(),
+            width: (r[2] - r[0]).to_f32(),
+            height: (r[3] - r[1]).to_f32(),
+        })
+    }
+
+    /// The node drawn at a point: the last-painted box or text run that contains it.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
+        if !self.style.visible {
+            return None;
+        }
+        let (px, py) = (Lu::from_f32(x), Lu::from_f32(y));
+        let inside =
+            |rect: &LRect| px >= rect.x && px < rect.right() && py >= rect.y && py < rect.bottom();
+        // Clipped content cannot be hit outside the box that clips it.
+        if (self.style.overflow_x.clips() || self.style.overflow_y.clips()) && !inside(&self.rect) {
+            return None;
+        }
+        for child in self.children.iter().rev() {
+            match child {
+                Fragment::Box(child) => {
+                    if let Some(node) = child.hit_test(x, y) {
+                        return Some(node);
+                    }
+                }
+                Fragment::Text(text) => {
+                    let rect = LRect {
+                        x: text.x,
+                        y: text.baseline - text.ascent,
+                        w: text.width,
+                        h: text.ascent + text.descent,
+                    };
+                    if inside(&rect) {
+                        return Some(text.node);
+                    }
+                }
+            }
+        }
+        inside(&self.rect).then_some(self.node)
+    }
+}
+
 /// Everything layout needs to know about a page.
 pub struct Layout<'a> {
     /// The document.
@@ -286,15 +426,16 @@ pub struct Layout<'a> {
     /// The viewport size.
     pub viewport: (Lu, Lu),
     /// The natural pixel size of each loaded image.
-    pub image_sizes: &'a HashMap<NodeId, (u32, u32)>,
+    pub image_sizes: &'a HashMap<NodeId, NaturalSize>,
     /// Text typed into form fields.
     pub values: &'a HashMap<NodeId, String>,
-    /// The vertical scroll offset, which decides where sticky boxes rest.
-    pub scroll_y: Lu,
     pub(crate) intrinsic: RefCell<HashMap<NodeId, (Lu, Lu)>>,
     pub(crate) inline_items: RefCell<HashMap<(NodeId, usize), Rc<InlineItems>>>,
     /// The content-box size of each query container, recorded for the next style pass.
     pub containers: RefCell<HashMap<NodeId, (f32, f32)>>,
+    floats: RefCell<float::Floats>,
+    /// Whether any box floats, without which there is nothing to look out for.
+    any_floats: bool,
 }
 
 impl<'a> Layout<'a> {
@@ -304,7 +445,7 @@ impl<'a> Layout<'a> {
         tree: &'a StyleTree,
         fonts: &'a FontContext,
         viewport: (u32, u32),
-        image_sizes: &'a HashMap<NodeId, (u32, u32)>,
+        image_sizes: &'a HashMap<NodeId, NaturalSize>,
         values: &'a HashMap<NodeId, String>,
     ) -> Self {
         Self {
@@ -314,14 +455,17 @@ impl<'a> Layout<'a> {
             viewport: (Lu::px(viewport.0 as i32), Lu::px(viewport.1 as i32)),
             image_sizes,
             values,
-            scroll_y: Lu::ZERO,
             intrinsic: RefCell::default(),
             inline_items: RefCell::default(),
             containers: RefCell::default(),
+            floats: RefCell::default(),
+            any_floats: tree.styles.iter().any(|style| style.float != Float::None),
         }
     }
 
     /// Lays out the document. Returns `None` when the root generates no box.
+    ///
+    /// Relative, sticky and fixed offsets are not applied yet; see [`place`].
     pub fn run(&self) -> Option<BoxFragment> {
         let root = self.doc.find_element("html")?;
         if self.style(root).display == Display::None {
@@ -351,7 +495,6 @@ impl<'a> Layout<'a> {
             frag.children.push(Fragment::Box(child));
         }
         self.absolutize(&mut frag, Lu::ZERO, Lu::ZERO);
-        self.apply_offsets(&mut frag, None);
         Some(frag)
     }
 
@@ -405,7 +548,7 @@ impl<'a> Layout<'a> {
                 .doc
                 .element(node)
                 .is_some_and(|element| element.attribute("open").is_none());
-        for &child in &self.doc.node(node).children {
+        for child in self.doc.flat_children(node) {
             match &self.doc.node(child).data {
                 NodeData::Text(_) => {
                     if !details_closed {
@@ -422,7 +565,7 @@ impl<'a> Layout<'a> {
                         _ => out.push(child),
                     }
                 }
-                NodeData::Document => {}
+                NodeData::Document | NodeData::Fragment | NodeData::Comment(_) => {}
             }
         }
     }
@@ -434,7 +577,15 @@ impl<'a> Layout<'a> {
     pub(crate) fn is_replaced(&self, node: NodeId) -> bool {
         matches!(
             self.tag(node),
-            "svg" | "img" | "input" | "textarea" | "select" | "br"
+            "svg"
+                | "img"
+                | "canvas"
+                | "input"
+                | "textarea"
+                | "select"
+                | "progress"
+                | "meter"
+                | "br"
         )
     }
 
@@ -444,7 +595,7 @@ impl<'a> Layout<'a> {
             return true;
         }
         let style = self.style(node);
-        !style.is_out_of_flow() && !style.float && style.display.is_inline_level()
+        !style.is_out_of_flow() && style.float == Float::None && style.display.is_inline_level()
     }
 
     pub(crate) fn model(&self, style: &ComputedStyle, avail_w: Lu) -> Model {
@@ -546,10 +697,20 @@ impl<'a> Layout<'a> {
         height.max(min).max(extra)
     }
 
+    /// The element whose box a node's box is in.
+    fn box_parent(&self, node: NodeId) -> Option<NodeId> {
+        let mut parent = self.doc.flat_parent(node)?;
+        while self.doc.element(parent).is_some() && self.style(parent).display == Display::Contents
+        {
+            parent = self.doc.flat_parent(parent)?;
+        }
+        Some(parent)
+    }
+
     /// Whether the box starts a new block formatting context.
     pub(crate) fn is_bfc_root(&self, node: NodeId, style: &ComputedStyle) -> bool {
         style.is_out_of_flow()
-            || style.float
+            || style.float != Float::None
             || style.overflow_x.scrolls()
             || style.overflow_y.scrolls()
             || style.container
@@ -557,7 +718,7 @@ impl<'a> Layout<'a> {
             || self.doc.node(node).parent == Some(self.doc.root())
             || self.is_replaced(node)
             || matches!(self.tag(node), "button" | "summary" | "fieldset")
-            || self.doc.node(node).parent.is_some_and(|parent| {
+            || self.box_parent(node).is_some_and(|parent| {
                 self.doc.element(parent).is_some()
                     && matches!(
                         self.style(parent).display,
@@ -589,6 +750,13 @@ impl<'a> Layout<'a> {
         let extra = model.pb_w();
         let fixed = self.border_box_size(style.width, style, None, extra);
         let mut result = match fixed {
+            Some(width)
+                if matches!(style.display, Display::Table | Display::InlineTable)
+                    && !style.table_fixed =>
+            {
+                let width = width.max(self.content_min_max(node, style).0 + extra);
+                (width, width)
+            }
             Some(width) => (width, width),
             None => {
                 let (min, max) = self.content_min_max(node, style);
@@ -625,12 +793,17 @@ impl<'a> Layout<'a> {
 
     /// The min-content and max-content widths of a box's content.
     fn content_min_max(&self, node: NodeId, style: &ComputedStyle) -> (Lu, Lu) {
+        // Size containment: what is in a query container must not decide how wide it is.
+        if style.container {
+            return (Lu::ZERO, Lu::ZERO);
+        }
         if self.is_replaced(node) {
             return self.replaced_min_max(node, style);
         }
         match style.display {
             Display::Flex | Display::InlineFlex => self.flex_min_max(node, style),
             Display::Grid | Display::InlineGrid => self.grid_min_max(node, style),
+            Display::Table | Display::InlineTable => self.table_min_max(node, style),
             _ => self.flow_min_max(node, style),
         }
     }
@@ -657,7 +830,16 @@ impl<'a> Layout<'a> {
         };
         let width = match (space.force_w, specified) {
             (Some(forced), _) => forced,
-            (None, Some(width)) => self.clamp_w(node, style, &model, width, space.avail_w),
+            (None, Some(width)) => {
+                let width = self.clamp_w(node, style, &model, width, space.avail_w);
+                // However narrow it is meant to be, a table has room for its content.
+                match style.display {
+                    Display::Table | Display::InlineTable if !style.table_fixed => {
+                        width.max(self.min_max(node).0)
+                    }
+                    _ => width,
+                }
+            }
             (None, None) => {
                 let auto = match style.width {
                     Size::MinContent => self.min_max(node).0,
@@ -670,7 +852,12 @@ impl<'a> Layout<'a> {
                     {
                         ratio_width().unwrap_or_default()
                     }
-                    _ if space.shrink || self.is_replaced(node) => fit(),
+                    _ if space.shrink
+                        || self.is_replaced(node)
+                        || matches!(style.display, Display::Table | Display::InlineTable) =>
+                    {
+                        fit()
+                    }
                     _ => space.avail_w - margin.horizontal(),
                 };
                 self.clamp_w(node, style, &model, auto, space.avail_w)
@@ -759,17 +946,26 @@ impl<'a> Layout<'a> {
                 Display::Grid | Display::InlineGrid => {
                     self.layout_grid(node, &mut frag, content_w, content_h, min_content_h, &model)
                 }
+                Display::Table | Display::InlineTable => {
+                    self.layout_table(node, &mut frag, content_w, &model)
+                }
                 _ => {
                     let has_top_edge = (model.border.top + model.padding.top).0 > 0;
                     let has_bottom_edge = (model.border.bottom + model.padding.bottom).0 > 0;
-                    let flow = self.layout_flow(
-                        node,
-                        &mut frag,
-                        content_w,
-                        child_pct_h,
-                        !bfc_root && !has_top_edge,
-                        &model,
-                    );
+                    let mut lay = || {
+                        self.layout_flow(
+                            node,
+                            &mut frag,
+                            content_w,
+                            child_pct_h,
+                            !bfc_root && !has_top_edge,
+                            &model,
+                        )
+                    };
+                    let (flow, floats_end) = match bfc_root && self.any_floats {
+                        true => self.with_floats(lay),
+                        false => (lay(), None),
+                    };
                     let auto_height = definite_h.is_none();
                     let min_is_zero = min_content_h.is_none_or(|min| min.0 == 0);
                     if !bfc_root && !has_top_edge {
@@ -795,6 +991,10 @@ impl<'a> Layout<'a> {
                             // Margins of empty children stay inside a box that cannot pass them on.
                         }
                     }
+                    // Floats count towards the height of the box they are kept in.
+                    if let Some(end) = floats_end {
+                        height = height.max(end - model.border.top - model.padding.top);
+                    }
                     height
                 }
             }
@@ -805,6 +1005,23 @@ impl<'a> Layout<'a> {
             None => self.clamp_h(style, &model, inner_h + extra_h, space.pct_h),
         };
         frag.rect.h = height;
+        if style.display == Display::ListItem {
+            self.add_marker(node, &mut frag);
+        }
+        // A button centres its content vertically when it is taller than the content.
+        if self.tag(node) == "button"
+            && matches!(
+                style.display,
+                Display::Block | Display::InlineBlock | Display::FlowRoot
+            )
+        {
+            let spare = height - extra_h - inner_h;
+            if spare.0 > 0 {
+                block::shift_children(&mut frag, 0, Lu::ZERO, spare / 2);
+                frag.first_baseline = frag.first_baseline.map(|baseline| baseline + spare / 2);
+                frag.last_baseline = frag.last_baseline.map(|baseline| baseline + spare / 2);
+            }
+        }
         if frag.rect.h.0 > 0 || extra_h.0 > 0 {
             collapses_through = false;
         }

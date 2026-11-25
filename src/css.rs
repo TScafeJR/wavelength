@@ -5,7 +5,7 @@
 //! depend on interaction, such as `:hover`, and all pseudo-elements parse but
 //! never match, so the rest of a rule that mentions them still applies.
 
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, NodeData, NodeId};
 
 /// Selector specificity as (ids, classes, type names). Tuples compare in that order.
 pub type Specificity = (u32, u32, u32);
@@ -31,8 +31,11 @@ pub struct Stylesheet {
     /// The declaration block of each `@font-face` rule.
     pub font_faces: Vec<Vec<Declaration>>,
     /// `@keyframes` rules by name: each keyframe's offset from 0 to 1 and its declarations.
-    pub keyframes: Vec<(String, Vec<(f32, Vec<Declaration>)>)>,
+    pub keyframes: Vec<(String, Vec<Keyframe>)>,
 }
+
+/// A keyframe: its offset from 0 to 1 and its declarations.
+pub type Keyframe = (f32, Vec<Declaration>);
 
 /// A custom property registered with `@property`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +90,21 @@ pub struct Selector {
     combinators: Vec<Combinator>,
     /// The pseudo-element the selector styles, if it ends in one.
     pseudo_element: Option<PseudoElement>,
+    /// What `::slotted()` was given.
+    slotted: Vec<Selector>,
+    /// What `::part()` was given.
+    parts: Vec<String>,
+}
+
+/// Part of a selector that depends on more than an element and its ancestors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unstable {
+    /// The part, ending in the compound that depends on it.
+    pub selector: Selector,
+    /// Whether it depends on the siblings of its subject.
+    pub on_siblings: bool,
+    /// Whether it depends on the children of its subject.
+    pub on_children: bool,
 }
 
 /// A pseudo-element a selector can target.
@@ -100,6 +118,10 @@ pub enum PseudoElement {
     Placeholder,
     /// `::marker`.
     Marker,
+    /// `::slotted()`: what is shown in a slot.
+    Slotted,
+    /// `::part()`: an element of a shadow tree that is open to styling from outside.
+    Part,
     /// Any pseudo-element the engine does not render.
     Other,
 }
@@ -143,6 +165,12 @@ enum AttributeOperator {
 #[derive(Debug, Clone, PartialEq)]
 enum Pseudo {
     Root,
+    /// `:host` and `:host()`: the element whose shadow tree the stylesheet is in.
+    Host(Option<Vec<Selector>>),
+    /// `:host-context()`.
+    HostContext(Vec<Selector>),
+    /// `:defined`.
+    Defined,
     Empty,
     Link,
     Checked,
@@ -172,6 +200,41 @@ enum Pseudo {
     Never,
     /// A pseudo-element, which is recorded on the selector and does not restrict the element.
     Always,
+}
+
+/// Makes the addresses in a stylesheet absolute.
+pub fn absolute_urls(css: &str, base: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest
+        .as_bytes()
+        .windows(4)
+        .position(|window| window.eq_ignore_ascii_case(b"url("))
+    {
+        let (before, after) = rest.split_at(at + 4);
+        out.push_str(before);
+        let inner = after.trim_start();
+        let quote = inner.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let body = &inner[quote.map_or(0, char::len_utf8)..];
+        let Some(end) = body.find(quote.unwrap_or(')')) else {
+            rest = after;
+            break;
+        };
+        let address = body[..end].trim();
+        let absolute = match address.is_empty() || address.starts_with('#') {
+            true => None,
+            false => crate::url::resolve(base, address),
+        };
+        let next = &body[end + quote.map_or(0, char::len_utf8)..];
+        // In quotes, nothing in an address can end it early.
+        match absolute.filter(|text| !text.contains(['"', '\\', '\n'])) {
+            Some(absolute) => out.push_str(&format!("\"{absolute}\"")),
+            None => out.push_str(&after[..after.len() - next.len()]),
+        }
+        rest = next;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parses a stylesheet. Rules that cannot be understood are skipped.
@@ -622,6 +685,8 @@ struct SelectorParser<'a> {
     text: &'a str,
     position: usize,
     pseudo_element: Option<PseudoElement>,
+    slotted: Vec<Selector>,
+    parts: Vec<String>,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -693,6 +758,8 @@ impl<'a> SelectorParser<'a> {
             compounds,
             combinators,
             pseudo_element: self.pseudo_element,
+            slotted: std::mem::take(&mut self.slotted),
+            parts: std::mem::take(&mut self.parts),
         })
     }
 
@@ -755,6 +822,14 @@ impl<'a> SelectorParser<'a> {
                 "after" => PseudoElement::After,
                 "placeholder" => PseudoElement::Placeholder,
                 "marker" => PseudoElement::Marker,
+                "slotted" => {
+                    self.slotted = parse_selector_list(argument?)?;
+                    PseudoElement::Slotted
+                }
+                "part" => {
+                    self.parts = argument?.split_whitespace().map(str::to_owned).collect();
+                    PseudoElement::Part
+                }
                 _ => PseudoElement::Other,
             });
             return Some(Pseudo::Always);
@@ -776,6 +851,12 @@ impl<'a> SelectorParser<'a> {
         };
         Some(match name.as_str() {
             "root" => Pseudo::Root,
+            "host" => Pseudo::Host(match argument {
+                Some(argument) => Some(parse_selector_list(argument)?),
+                None => None,
+            }),
+            "host-context" => Pseudo::HostContext(parse_selector_list(argument?)?),
+            "defined" => Pseudo::Defined,
             "empty" => Pseudo::Empty,
             "link" | "any-link" => Pseudo::Link,
             "checked" => Pseudo::Checked,
@@ -892,6 +973,8 @@ impl Selector {
             text,
             position: 0,
             pseudo_element: None,
+            slotted: Vec::new(),
+            parts: Vec::new(),
         };
         let selector = parser.complex()?;
         (parser.position == text.len()).then_some(selector)
@@ -908,12 +991,37 @@ impl Selector {
 
     /// Whether the selector matches the given node itself, not one of its pseudo-elements.
     pub fn matches(&self, doc: &Document, node: NodeId) -> bool {
-        self.pseudo_element.is_none() && self.matches_from(doc, node, self.compounds.len() - 1)
+        self.matches_in(doc, node, None)
     }
 
-    /// Whether the selector matches the node, ignoring any pseudo-element it targets.
-    pub fn matches_origin(&self, doc: &Document, node: NodeId) -> bool {
-        self.matches_from(doc, node, self.compounds.len() - 1)
+    /// Like [`Selector::matches`], for a selector in the shadow tree of `host`.
+    fn matches_in(&self, doc: &Document, node: NodeId, host: Option<NodeId>) -> bool {
+        self.pseudo_element.is_none() && self.matches_origin(doc, node, host)
+    }
+
+    /// Whether the selector matches the node, ignoring any pseudo-element it targets. `host` is
+    /// the element in whose shadow tree the stylesheet is, if it is in one.
+    pub fn matches_origin(&self, doc: &Document, node: NodeId, host: Option<NodeId>) -> bool {
+        self.matches_from(doc, node, self.compounds.len() - 1, host)
+    }
+
+    /// Whether the selector ends in `:host`, so that it is about the host of its tree.
+    pub fn is_about_host(&self) -> bool {
+        self.compounds[self.compounds.len() - 1].is_about_host()
+    }
+
+    /// Whether a node shown in a slot this selector matches is one it styles.
+    pub fn allows_slotted(&self, doc: &Document, node: NodeId) -> bool {
+        self.slotted
+            .iter()
+            .any(|selector| selector.matches(doc, node))
+    }
+
+    /// Whether an element with these parts is one a `::part()` selector styles.
+    pub fn allows_parts(&self, part: &str) -> bool {
+        self.parts
+            .iter()
+            .all(|wanted| part.split_ascii_whitespace().any(|part| part == wanted))
     }
 
     /// The pseudo-element the selector targets, if any.
@@ -931,38 +1039,104 @@ impl Selector {
         )
     }
 
-    /// Whether compound `index` matches `node` and everything to its left matches around it.
-    fn matches_from(&self, doc: &Document, node: NodeId, index: usize) -> bool {
-        if !self.compounds[index].matches(doc, node) {
+    /// The parts of the selector whose subject can match differently when its siblings change,
+    /// or when its own children do. Returns `None` if that cannot be narrowed down.
+    pub fn unstable_parts(&self) -> Option<Vec<Unstable>> {
+        let mut parts = Vec::new();
+        for (index, compound) in self.compounds.iter().enumerate() {
+            let on_siblings = compound.stability()?;
+            let joined = index > 0
+                && matches!(
+                    self.combinators[index - 1],
+                    Combinator::NextSibling | Combinator::LaterSibling
+                );
+            let on_children = compound.counts_children();
+            if on_siblings || joined || on_children {
+                parts.push(Unstable {
+                    selector: Self {
+                        compounds: self.compounds[..=index].to_vec(),
+                        combinators: self.combinators[..index].to_vec(),
+                        pseudo_element: None,
+                        slotted: Vec::new(),
+                        parts: Vec::new(),
+                    },
+                    on_siblings: on_siblings || joined,
+                    on_children,
+                });
+            }
+        }
+        Some(parts)
+    }
+
+    fn is_unstable(&self) -> bool {
+        self.unstable_parts().is_none_or(|parts| !parts.is_empty())
+    }
+
+    /// Whether the selector could match the node if it had other siblings or children.
+    pub fn may_match(&self, doc: &Document, node: NodeId) -> bool {
+        self.may_match_from(doc, node, self.compounds.len() - 1)
+    }
+
+    fn may_match_from(&self, doc: &Document, node: NodeId, index: usize) -> bool {
+        if !self.compounds[index].may_match(doc, node) {
             return false;
         }
         if index == 0 {
             return true;
         }
-        let parent = doc.node(node).parent;
+        let parent = doc.parent_or_host(node);
+        match self.combinators[index - 1] {
+            // Whether a shadow root is above is not looked into.
+            _ if parent.is_some_and(|parent| doc.host(parent).is_some()) => true,
+            Combinator::Child => {
+                parent.is_some_and(|parent| self.may_match_from(doc, parent, index - 1))
+            }
+            Combinator::Descendant => std::iter::successors(parent, |&id| doc.parent_or_host(id))
+                .any(|id| self.may_match_from(doc, id, index - 1)),
+            Combinator::NextSibling | Combinator::LaterSibling => true,
+        }
+    }
+
+    /// Whether compound `index` matches `node` and everything to its left matches around it.
+    fn matches_from(
+        &self,
+        doc: &Document,
+        node: NodeId,
+        index: usize,
+        host: Option<NodeId>,
+    ) -> bool {
+        if !self.compounds[index].matches(doc, node, host) {
+            return false;
+        }
+        if index == 0 {
+            return true;
+        }
+        // Above a shadow tree there is only its host, and nothing above that.
+        let up = |node: NodeId| {
+            if Some(node) == host {
+                return None;
+            }
+            let parent = doc.node(node).parent?;
+            match doc.host(parent) {
+                Some(above) => (Some(above) == host).then_some(above),
+                None => Some(parent),
+            }
+        };
         match self.combinators[index - 1] {
             Combinator::Child => {
-                parent.is_some_and(|parent| self.matches_from(doc, parent, index - 1))
+                up(node).is_some_and(|parent| self.matches_from(doc, parent, index - 1, host))
             }
-            Combinator::Descendant => {
-                let mut ancestor = parent;
-                while let Some(id) = ancestor {
-                    if self.matches_from(doc, id, index - 1) {
-                        return true;
-                    }
-                    ancestor = doc.node(id).parent;
-                }
-                false
-            }
+            Combinator::Descendant => std::iter::successors(up(node), |&id| up(id))
+                .any(|id| self.matches_from(doc, id, index - 1, host)),
             Combinator::NextSibling => {
                 let previous = element_siblings(doc, node)
                     .take_while(|&sibling| sibling != node)
                     .last();
-                previous.is_some_and(|previous| self.matches_from(doc, previous, index - 1))
+                previous.is_some_and(|previous| self.matches_from(doc, previous, index - 1, host))
             }
             Combinator::LaterSibling => element_siblings(doc, node)
                 .take_while(|&sibling| sibling != node)
-                .any(|sibling| self.matches_from(doc, sibling, index - 1)),
+                .any(|sibling| self.matches_from(doc, sibling, index - 1, host)),
         }
     }
 }
@@ -984,6 +1158,11 @@ impl Compound {
                         .unwrap_or_default();
                     specificity = (specificity.0 + a, specificity.1 + b, specificity.2 + c);
                 }
+                Pseudo::Host(list) => {
+                    let inner = list.iter().flatten().map(Selector::specificity).max();
+                    let (a, b, c) = inner.unwrap_or_default();
+                    specificity = (specificity.0 + a, specificity.1 + b + 1, specificity.2 + c);
+                }
                 Pseudo::Is(_, false) => {}
                 Pseudo::Always => specificity.2 += 1,
                 _ => specificity.1 += 1,
@@ -992,7 +1171,77 @@ impl Compound {
         specificity
     }
 
-    fn matches(&self, doc: &Document, node: NodeId) -> bool {
+    /// Whether the compound is about the host of its shadow tree.
+    fn is_about_host(&self) -> bool {
+        self.pseudos
+            .iter()
+            .any(|pseudo| matches!(pseudo, Pseudo::Host(_) | Pseudo::HostContext(_)))
+    }
+
+    fn matches(&self, doc: &Document, node: NodeId, host: Option<NodeId>) -> bool {
+        // From inside its shadow tree, a host is only seen through `:host`.
+        if Some(node) == host && !self.is_about_host() {
+            return false;
+        }
+        self.matches_itself(doc, node)
+            && self
+                .pseudos
+                .iter()
+                .all(|pseudo| pseudo.matches(doc, node, host))
+    }
+
+    fn may_match(&self, doc: &Document, node: NodeId) -> bool {
+        self.matches_itself(doc, node)
+            && self.pseudos.iter().all(|pseudo| match pseudo {
+                Pseudo::Nth { .. }
+                | Pseudo::Only { .. }
+                | Pseudo::Empty
+                | Pseudo::PlaceholderShown => true,
+                Pseudo::Is(list, _) => list.iter().any(|selector| selector.may_match(doc, node)),
+                Pseudo::Not(list) => {
+                    list.iter().any(Selector::is_unstable) || pseudo.matches(doc, node, None)
+                }
+                Pseudo::Host(_) | Pseudo::HostContext(_) => true,
+                _ => pseudo.matches(doc, node, None),
+            })
+    }
+
+    /// Whether the compound depends on its subject's siblings, or `None` if it looks at
+    /// the siblings of some other element.
+    fn stability(&self) -> Option<bool> {
+        let mut unstable = false;
+        for pseudo in &self.pseudos {
+            match pseudo {
+                Pseudo::Nth { .. } | Pseudo::Only { .. } => unstable = true,
+                Pseudo::Is(list, _) | Pseudo::Not(list) => {
+                    for selector in list {
+                        let last = selector.compounds.len() - 1;
+                        for part in selector.unstable_parts()? {
+                            if part.selector.compounds.len() - 1 != last {
+                                return None;
+                            }
+                            unstable |= part.on_siblings;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(unstable)
+    }
+
+    fn counts_children(&self) -> bool {
+        self.pseudos.iter().any(|pseudo| match pseudo {
+            Pseudo::Empty | Pseudo::PlaceholderShown => true,
+            Pseudo::Is(list, _) | Pseudo::Not(list) => list
+                .iter()
+                .any(|selector| selector.compounds.iter().any(Self::counts_children)),
+            _ => false,
+        })
+    }
+
+    /// Whether everything but the pseudo-classes matches.
+    fn matches_itself(&self, doc: &Document, node: NodeId) -> bool {
         let Some(element) = doc.element(node) else {
             return false;
         };
@@ -1009,7 +1258,6 @@ impl Compound {
                 .attributes
                 .iter()
                 .all(|test| test.matches(element.attribute(&test.name)))
-            && self.pseudos.iter().all(|pseudo| pseudo.matches(doc, node))
     }
 }
 
@@ -1044,7 +1292,7 @@ impl AttributeTest {
 }
 
 impl Pseudo {
-    fn matches(&self, doc: &Document, node: NodeId) -> bool {
+    fn matches(&self, doc: &Document, node: NodeId, host: Option<NodeId>) -> bool {
         let Some(element) = doc.element(node) else {
             return false;
         };
@@ -1054,16 +1302,32 @@ impl Pseudo {
         };
         match self {
             Self::Never => false,
+            Self::Host(list) => {
+                Some(node) == host
+                    && list
+                        .as_ref()
+                        .is_none_or(|list| list.iter().any(|selector| selector.matches(doc, node)))
+            }
+            Self::HostContext(list) => {
+                Some(node) == host
+                    && std::iter::successors(Some(node), |&id| doc.parent_or_host(id))
+                        .any(|id| list.iter().any(|selector| selector.matches(doc, id)))
+            }
+            Self::Defined => doc.is_defined(node),
             Self::Always => true,
             Self::PlaceholderShown => {
                 matches!(element.name.as_str(), "input" | "textarea")
                     && element.attribute("placeholder").is_some()
                     && element.attribute("value").is_none_or(str::is_empty)
-                    && doc.node(node).children.is_empty()
+                    && doc.text_content(node).is_empty()
             }
             Self::Open => element.attribute("open").is_some(),
             Self::Root => doc.node(node).parent == Some(doc.root()),
-            Self::Empty => doc.node(node).children.is_empty(),
+            Self::Empty => doc
+                .node(node)
+                .children
+                .iter()
+                .all(|&child| matches!(doc.node(child).data, NodeData::Comment(_))),
             Self::Link => {
                 matches!(element.name.as_str(), "a" | "area") && element.attribute("href").is_some()
             }
@@ -1107,8 +1371,12 @@ impl Pseudo {
                     distance % step == 0 && distance / step >= 0
                 }
             }
-            Self::Not(list) => !list.iter().any(|selector| selector.matches(doc, node)),
-            Self::Is(list, _) => list.iter().any(|selector| selector.matches(doc, node)),
+            Self::Not(list) => !list
+                .iter()
+                .any(|selector| selector.matches_in(doc, node, host)),
+            Self::Is(list, _) => list
+                .iter()
+                .any(|selector| selector.matches_in(doc, node, host)),
         }
     }
 }
@@ -1174,6 +1442,15 @@ mod tests {
             DESKTOP,
         );
         assert_eq!(sheet.rules.len(), 2);
+    }
+
+    #[test]
+    fn addresses_in_stylesheets_become_absolute() {
+        let css = "a { background: url(x.png) } b { background: URL( '../y z.png' ) no-repeat; c: url(#d) } @font-face { src: url(data:a) } e { f: url(";
+        assert_eq!(
+            absolute_urls(css, "https://h.test/css/s.css"),
+            "a { background: url(\"https://h.test/css/x.png\") } b { background: URL(\"https://h.test/y z.png\" ) no-repeat; c: url(#d) } @font-face { src: url(\"data:a\") } e { f: url("
+        );
     }
 
     #[test]

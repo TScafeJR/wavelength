@@ -58,6 +58,36 @@ const CLOSES_PARAGRAPH: &[&str] = &[
 
 /// Parses a document. Parsing never fails; unrecognised input is skipped.
 pub fn parse(input: &str) -> Document {
+    let mut doc = parse_with(input, true);
+    doc.set_quirky(is_quirky(input));
+    doc
+}
+
+/// Whether a page does not say that it was made for standards, or says it was not.
+fn is_quirky(input: &str) -> bool {
+    let mut rest = input.trim_start_matches('\u{FEFF}').trim_start();
+    while let Some(after) = rest.strip_prefix("<!--") {
+        let end = after.find("-->").map_or(after.len(), |end| end + 3);
+        rest = after[end..].trim_start();
+    }
+    let start = rest.get(..9).unwrap_or_default();
+    if !start.eq_ignore_ascii_case("<!doctype") {
+        return true;
+    }
+    let end = rest.find('>').unwrap_or(rest.len());
+    let text = rest[..end].to_ascii_lowercase();
+    let old = ["html 2.0", "html 3.", "html 4.0 ", "html 4.0//"];
+    old.iter().any(|name| text.contains(name))
+        || (text.contains("html 4.01 transitional") || text.contains("html 4.01 frameset"))
+            && !text.contains("http:")
+}
+
+/// Parses markup a script supplies, in which `template` elements do not become shadow roots.
+pub fn parse_fragment(input: &str) -> Document {
+    parse_with(input, false)
+}
+
+fn parse_with(input: &str, shadow_roots: bool) -> Document {
     let mut doc = Document::new();
     let html = doc.append(doc.root(), element("html", Vec::new()));
     let head = doc.append(html, element("head", Vec::new()));
@@ -70,9 +100,15 @@ pub fn parse(input: &str) -> Document {
         head,
         body,
         open: Vec::new(),
-        in_body: false,
+        // A fragment has no head of its own.
+        in_body: !shadow_roots,
+        self_closing: false,
     };
     parser.run();
+    let root = parser.doc.root();
+    parser.doc.settle_templates(root, shadow_roots);
+    // A freshly parsed document has nothing to catch up with.
+    parser.doc.take_changes();
     parser.doc
 }
 
@@ -98,6 +134,8 @@ struct Parser<'a> {
     open: Vec<NodeId>,
     /// Set once body content has started, after which nothing goes to `head`.
     in_body: bool,
+    /// Whether the start tag just read ended in `/>`.
+    self_closing: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -110,7 +148,7 @@ impl<'a> Parser<'a> {
                     .is_some_and(u8::is_ascii_alphabetic)
             };
             if rest.starts_with("<!--") {
-                self.skip_past("-->");
+                self.comment();
             } else if rest.starts_with("</") && letter_at(2) {
                 self.pos += 2;
                 self.end_tag();
@@ -118,7 +156,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.start_tag();
             } else if ["<!", "<?", "</"].iter().any(|p| rest.starts_with(p)) {
-                self.skip_past(">");
+                self.bogus_comment();
             } else {
                 // Text runs to the next `<`. A leading `<` that opened no tag is text too.
                 let end = rest
@@ -129,6 +167,34 @@ impl<'a> Parser<'a> {
                 self.pos += end;
                 self.text(&rest[..end]);
             }
+        }
+    }
+
+    /// Keeps comments inside the body, where scripts may look for them as markers.
+    fn comment(&mut self) {
+        let start = self.pos + "<!--".len();
+        let end = self.input[start..]
+            .find("-->")
+            .map_or(self.input.len(), |index| start + index);
+        self.skip_past("-->");
+        if self.in_body {
+            let text = self.input[start..end].to_owned();
+            self.doc.append(self.current(), NodeData::Comment(text));
+        }
+    }
+
+    /// Keeps `<?…>` and the like, which become comments too.
+    fn bogus_comment(&mut self) {
+        let rest = self.rest();
+        let end = rest.find('>').unwrap_or(rest.len());
+        let inside = rest[1..end].trim_start_matches(['!', '/']);
+        let is_doctype = inside
+            .get(..7)
+            .is_some_and(|name| name.eq_ignore_ascii_case("doctype"));
+        self.skip_past(">");
+        if self.in_body && !is_doctype && !rest.starts_with("</>") {
+            self.doc
+                .append(self.current(), NodeData::Comment(inside.to_owned()));
         }
     }
 
@@ -165,10 +231,10 @@ impl<'a> Parser<'a> {
             .to_ascii_lowercase();
         let attributes = self.attributes();
         match name.as_str() {
-            "html" => self.merge_attributes(self.html, attributes),
-            "head" => self.merge_attributes(self.head, attributes),
+            "html" => self.doc.merge_attributes(self.html, attributes),
+            "head" => self.doc.merge_attributes(self.head, attributes),
             "body" => {
-                self.merge_attributes(self.body, attributes);
+                self.doc.merge_attributes(self.body, attributes);
                 self.in_body = true;
             }
             _ => self.insert_element(&name, attributes),
@@ -195,9 +261,21 @@ impl<'a> Parser<'a> {
             if !text.is_empty() {
                 self.doc.append(id, NodeData::Text(text));
             }
-        } else if !VOID.contains(&name) {
+        } else if !VOID.contains(&name) && !(self.self_closing && self.is_foreign(name)) {
             self.open.push(id);
         }
+    }
+
+    /// Whether an element being inserted is part of a drawing, where `/>` closes a tag.
+    fn is_foreign(&self, name: &str) -> bool {
+        if matches!(name, "svg" | "math") {
+            return true;
+        }
+        let nearest = self.open.iter().rev().find_map(|&id| {
+            let name = self.doc.element(id)?.name.as_str();
+            matches!(name, "svg" | "math" | "foreignobject").then_some(name)
+        });
+        nearest.is_some_and(|name| name != "foreignobject")
     }
 
     /// Ends the elements a new start tag closes implicitly: the previous list
@@ -227,19 +305,8 @@ impl<'a> Parser<'a> {
                 self.open.truncate(index);
                 return;
             }
-            if boundaries.contains(&element.name.as_str()) {
+            if element.name == "template" || boundaries.contains(&element.name.as_str()) {
                 return;
-            }
-        }
-    }
-
-    /// Adds attributes from a repeated `html`, `head` or `body` tag without overriding existing ones.
-    fn merge_attributes(&mut self, id: NodeId, attributes: Vec<(String, String)>) {
-        if let NodeData::Element(element) = &mut self.doc.node_mut(id).data {
-            for (name, value) in attributes {
-                if element.attribute(&name).is_none() {
-                    element.attributes.push((name, value));
-                }
             }
         }
     }
@@ -248,10 +315,11 @@ impl<'a> Parser<'a> {
     fn attributes(&mut self) -> Vec<(String, String)> {
         let mut attributes: Vec<(String, String)> = Vec::new();
         loop {
-            self.take_while(|c| c.is_ascii_whitespace() || c == '/');
+            let skipped = self.take_while(|c| c.is_ascii_whitespace() || c == '/');
             match self.peek() {
                 None => break,
                 Some('>') => {
+                    self.self_closing = skipped.ends_with('/');
                     self.pos += 1;
                     break;
                 }
@@ -322,11 +390,14 @@ impl<'a> Parser<'a> {
             .to_ascii_lowercase();
         self.skip_past(">");
         let doc = &self.doc;
-        let matching = self
-            .open
-            .iter()
-            .rposition(|&id| doc.element(id).is_some_and(|element| element.name == name));
-        if let Some(index) = matching {
+        let named = |id: NodeId, wanted: &str| {
+            doc.element(id)
+                .is_some_and(|element| element.name == wanted)
+        };
+        let matching = self.open.iter().rposition(|&id| named(id, &name));
+        // What is open outside a template is not closed from inside it.
+        let template = self.open.iter().rposition(|&id| named(id, "template"));
+        if let Some(index) = matching.filter(|&index| template <= Some(index)) {
             self.open.truncate(index);
         }
     }
@@ -342,9 +413,8 @@ impl<'a> Parser<'a> {
         let parent = self.current();
         let last = self.doc.node(parent).children.last().copied();
         if let Some(last) = last
-            && let NodeData::Text(existing) = &mut self.doc.node_mut(last).data
+            && self.doc.extend_text(last, &text)
         {
-            existing.push_str(&text);
             return;
         }
         self.doc.append(parent, NodeData::Text(text));
@@ -422,7 +492,8 @@ mod tests {
         let node = doc.node(id);
         let children: String = node.children.iter().map(|&c| outline(doc, c)).collect();
         match &node.data {
-            NodeData::Document => children,
+            NodeData::Document | NodeData::Fragment => children,
+            NodeData::Comment(text) => format!("<!{text}>"),
             NodeData::Text(text) => format!("'{text}'"),
             NodeData::Element(element) => format!("<{}>{children}</>", element.name),
         }
@@ -475,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn templates_keep_what_is_inside_them_apart() {
+        let doc = parse(
+            "<ul><li id=a><x-a><template shadowrootmode=open><li id=b></li></ul><p></template></x-a>t</li></ul>",
+        );
+        let li = doc.find_element("li").map(|id| doc.text_content(id));
+        assert_eq!(li.as_deref(), Some("t"));
+        let inside: Vec<String> = doc
+            .shadow_roots()
+            .into_iter()
+            .map(|root| doc.inner_html(root))
+            .collect();
+        assert_eq!(inside, ["<li id=\"b\"></li><p></p>"]);
+    }
+
+    #[test]
+    fn tags_close_themselves_only_inside_drawings() {
+        assert_eq!(
+            parsed("<div/><svg><g/><path d='a'/><circle r=1 /></svg><svg/>x"),
+            "<html><head></><body><div><svg><g></><path></><circle></></><svg></>'x'</></></>"
+        );
+    }
+
+    #[test]
     fn attributes_accept_every_quoting_style() {
         let doc = parse(r#"<div id=a CLASS="b c" data-x='1 &amp; 2' hidden id=z></div>"#);
         let div = doc.find_element("div").and_then(|id| doc.element(id));
@@ -498,10 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn comments_are_dropped_and_entities_decoded() {
+    fn comments_are_kept_and_entities_decoded() {
         assert_eq!(
             parsed("<p>a<!-- <b> -->&lt;b&#33;&#x21;&unknown; é</p>"),
-            "<html><head></><body><p>'a<b!!&unknown; é'</></></>"
+            "<html><head></><body><p>'a'<! <b> >'<b!!&unknown; é'</></></>"
+        );
+        assert_eq!(
+            parsed("<p>a<!--open"),
+            "<html><head></><body><p>'a'<!open></></></>"
         );
     }
 

@@ -4,7 +4,7 @@
 
 A browser engine written from scratch in Rust, with one measure of progress: render a page, overlay the result on Chrome's screenshot of the same page, and count the pixels that differ. The long-term goal is an engine small and fast enough to embed in AI agents, which is why everything it knows about a page is already exposed through a small library API.
 
-The engine parses HTML and CSS, runs a cascade with media queries and custom properties, lays out blocks, text, flex containers, form controls and simple tables, and paints them with its own TrueType rasteriser. It can load pages over HTTP and HTTPS, and on macOS it comes with a window that has an address bar, so you can type `google.com` and see the page drawn by the engine. It does not run JavaScript, and it has no grid, floats or positioning yet, so many modern sites still look incomplete. [ROADMAP.md](ROADMAP.md) lists what is missing and the order it will be built in.
+The engine parses HTML and CSS, runs a cascade with media queries and custom properties, lays out blocks, text, floats, flex and grid containers, positioned boxes, form controls and simple tables, and paints them with its own TrueType rasteriser. It decodes PNG, JPEG, WebP, GIF and SVG pictures itself. It can load pages over HTTP and HTTPS, and on macOS it comes with a window that has an address bar, so you can type `google.com` and see the page drawn by the engine. The optional `js` feature runs a page's scripts with V8 and adds the web platform they expect, including canvas, WebGL drawn in software, shadow DOM, WebSockets and storage. Plenty of CSS is still missing, so many modern sites look incomplete. [ROADMAP.md](ROADMAP.md) lists what is missing and the order it will be built in.
 
 ![A spectrum of coloured bars rendered by the engine](assets/spectrum.png)
 
@@ -36,7 +36,7 @@ Each tab keeps its own back and forward list, which the `<` and `>` buttons or C
 
 Cmd+T opens a tab, Cmd+W closes the current one, Cmd+1 to Cmd+9 and Ctrl+Tab switch between them, and holding Cmd while clicking a link opens it in a new tab. Cmd+L focuses the address bar and Cmd+R reloads.
 
-Loading is synchronous, so the window does not respond while a page is being fetched, though a page's images and stylesheets are fetched in parallel. Requests send a generic user agent and no cookies, and nothing is kept between pages. Many sites, Google among them, answer an unknown browser with a simpler page, which is the version the engine can draw. Google's search results need JavaScript, so searching from its home page leads to a page that says so.
+Loading is synchronous, so the window does not respond while a page is being fetched, though a page's images and stylesheets are fetched in parallel. Requests send a generic user agent. Cookies and storage are kept in memory until the window closes, and only a page's own site gets its cookies. Forms can be sent with GET and POST. Many sites, Google among them, answer an unknown browser with a simpler page, which is the version the engine can draw. Pages that need JavaScript work only in a build with the `js` feature.
 
 ### The parity report
 
@@ -56,7 +56,7 @@ let fields = page.select("input")?;                 // elements matching a selec
 let bounds = page.bounds(fields[0]);                // where an element is drawn
 let link = page.link_at(60.0, 20.0);                // where a click would lead
 page.set_value(fields[0], "rust".to_owned());       // type into a form field
-let next = page.submit_url(fields[0]);              // the URL the form would load
+let next = page.submission(fields[0]);              // the request the form would make
 ```
 
 `Page::load` does the same for an HTML string without touching the network. An MCP server and other agent-facing layers are planned on top of this API and are tracked in the roadmap.
@@ -98,8 +98,8 @@ Add `--features window` to include the browser window in any of these. The crate
 
 ### Dependencies
 
-The engine has no dependencies. The crate has two: `png` reads and writes image files, and `minifb` opens the window when the optional `window` feature is on. Versions are pinned exactly in `Cargo.toml` and `Cargo.lock` is committed. Please keep it that way and prefer writing a small amount of code over adding a crate.
+The engine has no dependencies. The crate has four: `png` reads and writes PNG files, `minifb` opens the window when the optional `window` feature is on, and with the optional `js` feature `v8` runs JavaScript and `rustls` encrypts WebSockets. Versions are pinned exactly in `Cargo.toml` and `Cargo.lock` is committed. Please keep it that way and prefer writing a small amount of code over adding a crate.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `assets/public_suffix_list.dat` is the [public suffix list](https://publicsuffix.org/list/) and is under the Mozilla Public License 2.0.

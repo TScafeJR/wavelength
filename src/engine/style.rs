@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::values::{CssColor, LengthPct, Rgba, Token, Units, parse_color, split_commas};
+use crate::values::{CssColor, LengthPct, Rgba, Token, Units, parse_color, split_commas, tokenize};
 
 /// How an element takes part in layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +124,8 @@ pub enum BorderStyle {
     Solid,
     Dashed,
     Dotted,
+    /// The thin rounded line form controls have by themselves.
+    Control,
 }
 
 /// The `text-align` property.
@@ -253,10 +255,13 @@ pub struct TrackList {
     pub auto_repeat: Option<(Vec<Track>, bool)>,
     /// Tracks after the auto-repeat.
     pub trailing: Vec<Track>,
+    /// The names of lines, by how many tracks come before them. Lines after an auto-repeat
+    /// have no names.
+    pub names: Vec<(String, usize)>,
 }
 
 /// One edge of a grid placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GridLine {
     /// `auto`.
     Auto,
@@ -264,6 +269,8 @@ pub enum GridLine {
     Line(i32),
     /// `span N`.
     Span(u32),
+    /// A named line, or the edge of a named area.
+    Named(Rc<str>),
 }
 
 /// A CSS gradient stop.
@@ -275,9 +282,65 @@ pub struct GradientStop {
     pub position: Option<LengthPct>,
 }
 
+/// Which part of a box a background covers or is placed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxArea {
+    /// All of it.
+    Border,
+    /// Inside the border.
+    Padding,
+    /// Inside the padding.
+    Content,
+    /// Only the text.
+    Text,
+}
+
+/// How large a background image is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageSize {
+    /// As large as it fits.
+    Contain,
+    /// As large as it takes to cover everything.
+    Cover,
+    /// The given width and height, where they are given.
+    Exact(Option<LengthPct>, Option<LengthPct>),
+}
+
+/// How a background image fills up one axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    /// Over and over.
+    Repeat,
+    /// Once.
+    Once,
+    /// Over and over, spaced out to fit.
+    Space,
+    /// Over and over, resized to fit.
+    Round,
+}
+
+/// How a picture fits its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectFit {
+    /// Stretched.
+    Fill,
+    /// As large as it fits.
+    Contain,
+    /// As large as it takes to cover everything.
+    Cover,
+    /// At its own size.
+    None,
+    /// At its own size, or smaller if it has to be.
+    ScaleDown,
+}
+
 /// A background image.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Image {
+    /// Nothing, which still counts as a layer.
+    None,
+    /// A picture, by its address.
+    Url(Rc<str>),
     /// `linear-gradient()`, with its angle in degrees clockwise from "to top".
     Linear {
         /// The direction, in degrees.
@@ -340,12 +403,14 @@ pub enum TransformOp {
 }
 
 /// An SVG `fill` or `stroke`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Paint {
     /// Nothing is drawn.
     None,
     /// A solid colour.
     Color(CssColor),
+    /// A gradient, by its id, and the colour to use if there is none.
+    Url(Rc<str>, Option<CssColor>),
 }
 
 /// The marker a list item draws.
@@ -368,6 +433,59 @@ pub struct DecorationLines {
     pub line_through: bool,
     /// A line above.
     pub overline: bool,
+}
+
+/// The side a box floats to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Float {
+    /// It does not.
+    None,
+    /// The left.
+    Left,
+    /// The right.
+    Right,
+}
+
+/// Which floats a box stays below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clear {
+    /// None.
+    None,
+    /// Those on the left.
+    Left,
+    /// Those on the right.
+    Right,
+    /// All of them.
+    Both,
+}
+
+/// How a decoration is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecorationStyle {
+    /// One line.
+    #[default]
+    Solid,
+    /// Two lines.
+    Double,
+    /// Dots.
+    Dotted,
+    /// Dashes.
+    Dashed,
+}
+
+/// Lines that decorate a box's text and that of the inline boxes inside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decoration {
+    /// Which lines.
+    pub lines: DecorationLines,
+    /// Their colour.
+    pub color: Rgba,
+    /// How they are drawn.
+    pub style: DecorationStyle,
+    /// How thick they are.
+    pub thickness: f32,
+    /// How far an underline is below the baseline, if that was chosen.
+    pub offset: Option<f32>,
 }
 
 /// What a parser needs besides the tokens.
@@ -449,7 +567,12 @@ properties! {
         token if token.is_ident("auto") => Some(None),
         token => cx.units.number(token).map(|n| Some(n as i32)),
     };
-    "float" => float: bool = false, false, |t, _| keyword(t, &[("none", false), ("left", true), ("right", true)]);
+    "float" => float: Float = Float::None, false, |t, _| keyword(t, &[
+        ("none", Float::None), ("left", Float::Left), ("right", Float::Right),
+        ("inline-start", Float::Left), ("inline-end", Float::Right)]);
+    "clear" => clear: Clear = Clear::None, false, |t, _| keyword(t, &[
+        ("none", Clear::None), ("left", Clear::Left), ("right", Clear::Right), ("both", Clear::Both),
+        ("inline-start", Clear::Left), ("inline-end", Clear::Right)]);
     "box-sizing" => border_box: bool = false, false, |t, _| keyword(t, &[("border-box", true), ("content-box", false)]);
     "width" => width: Size = Size::Auto, false, size;
     "height" => height: Size = Size::Auto, false, size;
@@ -505,6 +628,20 @@ properties! {
     "transform-origin" => transform_origin: (Lp, Lp) = (Lp { px: 0.0, pct: 50.0 }, Lp { px: 0.0, pct: 50.0 }), false, |t, cx| position(t, cx);
     "background-color" => background_color: CssColor = CssColor::Rgba(Rgba::TRANSPARENT), false, color;
     "background-image" => background_image: Rc<Vec<Image>> = Rc::new(Vec::new()), false, background_image;
+    "background-position-x" => background_x: Rc<Vec<Lp>> = Rc::new(vec![Lp::ZERO]), false, |t, cx| layers(t, |t| Some(position(t, cx)?.0));
+    "background-position-y" => background_y: Rc<Vec<Lp>> = Rc::new(vec![Lp::ZERO]), false, |t, cx| layers(t, |t| Some(match one(t)?.ident() {
+        Some("top" | "bottom" | "center") => position(t, cx)?.1,
+        Some(_) => return None,
+        None => position(t, cx)?.0,
+    }));
+    "background-size" => background_size: Rc<Vec<ImageSize>> = Rc::new(vec![ImageSize::Exact(None, None)]), false, |t, cx| layers(t, |t| image_size(t, cx));
+    "background-repeat" => background_repeat: Rc<Vec<(Repeat, Repeat)>> = Rc::new(vec![(Repeat::Repeat, Repeat::Repeat)]), false, |t, _| layers(t, repeat);
+    "background-origin" => background_origin: Rc<Vec<BoxArea>> = Rc::new(vec![BoxArea::Padding]), false, |t, _| layers(t, |t| box_area(one(t)?));
+    "background-clip" => background_clip: Rc<Vec<BoxArea>> = Rc::new(vec![BoxArea::Border]), false, |t, _| layers(t, |t| box_area(one(t)?));
+    "mask-image" => mask_image: Rc<Vec<Image>> = Rc::new(Vec::new()), false, background_image;
+    "mask-position" => mask_position: Rc<Vec<(Lp, Lp)>> = Rc::new(vec![(Lp::ZERO, Lp::ZERO)]), false, |t, cx| layers(t, |t| position(t, cx));
+    "mask-size" => mask_size: Rc<Vec<ImageSize>> = Rc::new(vec![ImageSize::Exact(None, None)]), false, |t, cx| layers(t, |t| image_size(t, cx));
+    "mask-repeat" => mask_repeat: Rc<Vec<(Repeat, Repeat)>> = Rc::new(vec![(Repeat::Repeat, Repeat::Repeat)]), false, |t, _| layers(t, repeat);
     "box-shadow" => box_shadow: Rc<Vec<Shadow>> = Rc::new(Vec::new()), false, box_shadow;
     "outline-width" => outline_width: f32 = 3.0, false, border_width;
     "outline-style" => outline_style: BorderStyle = BorderStyle::None, false, border_style;
@@ -536,6 +673,14 @@ properties! {
     "column-gap" => column_gap: Lp = Lp::ZERO, false, gap;
     "grid-template-columns" => grid_template_columns: Rc<TrackList> = Rc::new(TrackList::default()), false, track_list;
     "grid-template-rows" => grid_template_rows: Rc<TrackList> = Rc::new(TrackList::default()), false, track_list;
+    "grid-template-areas" => grid_areas: Rc<Vec<Vec<String>>> = Rc::new(Vec::new()), false, |t, _| {
+        if t.len() == 1 && t[0].is_ident("none") { return Some(Rc::new(Vec::new())); }
+        let rows: Option<Vec<Vec<String>>> = t.iter().map(|token| match token {
+            Token::Str(row) => Some(row.split_whitespace().map(str::to_ascii_lowercase).collect()),
+            _ => None,
+        }).collect();
+        rows.map(Rc::new)
+    };
     "grid-auto-columns" => grid_auto_columns: Track = Track::AUTO, false, |t, cx| track(one(t)?, cx);
     "grid-auto-rows" => grid_auto_rows: Track = Track::AUTO, false, |t, cx| track(one(t)?, cx);
     "grid-auto-flow" => grid_flow_column: bool = false, false, |t, _| Some(t.iter().any(|token| token.is_ident("column")));
@@ -567,6 +712,11 @@ properties! {
         token if token.is_ident("auto") || token.is_ident("from-font") => Some(None),
         token => cx.units.length(token).map(Some),
     };
+    "text-decoration-style" => decoration_style: DecorationStyle = DecorationStyle::Solid, false, |t, _| keyword(t, &[
+        ("solid", DecorationStyle::Solid), ("double", DecorationStyle::Double), ("dotted", DecorationStyle::Dotted),
+        ("dashed", DecorationStyle::Dashed), ("wavy", DecorationStyle::Solid)]);
+    "text-decoration-skip-ink" => skip_ink: bool = true, true, |t, _| keyword(t, &[("auto", true), ("all", true), ("none", false)]);
+    "-wavelength-decorations" => decorations: Rc<Vec<Decoration>> = Rc::new(Vec::new()), true, |_, _| None;
     "text-underline-offset" => underline_offset: Option<f32> = None, true, |t, cx| match one(t)? {
         token if token.is_ident("auto") => Some(None),
         token => cx.units.length(token).map(Some),
@@ -581,7 +731,14 @@ properties! {
                 Some(VerticalAlign::Length(length.px + length.pct / 100.0 * cx.units.lh))
             })
     };
-    "object-fit" => object_fit_contain: bool = false, false, |t, _| Some(one(t)?.is_ident("contain"));
+    "object-fit" => object_fit: ObjectFit = ObjectFit::Fill, false, |t, _| keyword(t, &[
+        ("fill", ObjectFit::Fill), ("contain", ObjectFit::Contain), ("cover", ObjectFit::Cover),
+        ("none", ObjectFit::None), ("scale-down", ObjectFit::ScaleDown)]);
+    "object-position" => object_position: (Lp, Lp) = (Lp { px: 0.0, pct: 50.0 }, Lp { px: 0.0, pct: 50.0 }), false, |t, cx| position(t, cx);
+    "accent-color" => accent_color: Option<CssColor> = None, true, |t, cx| match one(t)? {
+        token if token.is_ident("auto") => Some(None),
+        token => parse_color(token, &cx.units).map(Some),
+    };
     "appearance" => appearance_none: bool = false, false, |t, _| Some(one(t)?.is_ident("none"));
     "table-layout" => table_fixed: bool = false, false, |t, _| keyword(t, &[("auto", false), ("fixed", true)]);
     "content" => content: Option<Rc<str>> = None, false, |t, _| match t {
@@ -664,6 +821,9 @@ properties! {
     };
     "fill" => fill: Paint = Paint::Color(CssColor::Rgba(Rgba::BLACK)), true, paint;
     "stroke" => stroke: Paint = Paint::None, true, paint;
+    "text-anchor" => text_anchor: u8 = 0, true, |t, _| keyword(t, &[("start", 0), ("middle", 1), ("end", 2)]);
+    "stop-color" => stop_color: CssColor = CssColor::Rgba(Rgba::BLACK), false, color;
+    "stop-opacity" => stop_opacity: f32 = 1.0, false, |t, cx| cx.units.fraction(one(t)?).map(|o| o.clamp(0.0, 1.0));
     "stroke-width" => stroke_width: f32 = 1.0, true, |t, cx| cx.units.length(one(t)?).or_else(|| cx.units.number(one(t)?));
     "stroke-linecap" => stroke_linecap: u8 = 0, true, |t, _| keyword(t, &[("butt", 0), ("round", 1), ("square", 2)]);
     "stroke-linejoin" => stroke_linejoin: u8 = 0, true, |t, _| keyword(t, &[("miter", 0), ("round", 1), ("bevel", 2)]);
@@ -708,6 +868,88 @@ impl ComputedStyle {
         ]
     }
 
+    /// Whether a box with this style is laid out exactly as with the other, differing at most in paint.
+    pub fn same_layout(&self, other: &Self) -> bool {
+        if self.has_transform() != other.has_transform() {
+            return false;
+        }
+        // Everything that only paint reads is made equal, and the rest has to match.
+        let repainted = Self {
+            color: self.color,
+            background_color: self.background_color,
+            background_image: Rc::clone(&self.background_image),
+            background_x: Rc::clone(&self.background_x),
+            background_y: Rc::clone(&self.background_y),
+            background_size: Rc::clone(&self.background_size),
+            background_repeat: Rc::clone(&self.background_repeat),
+            background_origin: Rc::clone(&self.background_origin),
+            background_clip: Rc::clone(&self.background_clip),
+            mask_image: Rc::clone(&self.mask_image),
+            mask_position: Rc::clone(&self.mask_position),
+            mask_size: Rc::clone(&self.mask_size),
+            mask_repeat: Rc::clone(&self.mask_repeat),
+            object_fit: self.object_fit,
+            object_position: self.object_position,
+            border_top_color: self.border_top_color,
+            border_right_color: self.border_right_color,
+            border_bottom_color: self.border_bottom_color,
+            border_left_color: self.border_left_color,
+            radius_top_left: self.radius_top_left,
+            radius_top_right: self.radius_top_right,
+            radius_bottom_right: self.radius_bottom_right,
+            radius_bottom_left: self.radius_bottom_left,
+            box_shadow: Rc::clone(&self.box_shadow),
+            outline_color: self.outline_color,
+            opacity: self.opacity,
+            visible: self.visible,
+            transform: Rc::clone(&self.transform),
+            translate: self.translate,
+            rotate: self.rotate,
+            scale: self.scale,
+            transform_origin: self.transform_origin,
+            decoration_line: self.decoration_line,
+            decoration_color: self.decoration_color,
+            decoration_thickness: self.decoration_thickness,
+            underline_offset: self.underline_offset,
+            decoration_style: self.decoration_style,
+            decorations: Rc::clone(&self.decorations),
+            skip_ink: self.skip_ink,
+            fill: self.fill.clone(),
+            stroke: self.stroke.clone(),
+            fill_opacity: self.fill_opacity,
+            stroke_opacity: self.stroke_opacity,
+            ..other.clone()
+        };
+        *self == repainted
+    }
+
+    /// Works out which lines decorate the box's text, its own and those of the boxes it is in.
+    pub fn decorate(&mut self) {
+        let atomic = self.is_out_of_flow()
+            || self.float != Float::None
+            || matches!(
+                self.display,
+                Display::InlineBlock | Display::InlineFlex | Display::InlineGrid
+            );
+        if atomic && !self.decorations.is_empty() {
+            self.decorations = Rc::new(Vec::new());
+        }
+        if self.decoration_line != DecorationLines::default() {
+            let mut all = self.decorations.to_vec();
+            all.push(Decoration {
+                lines: self.decoration_line,
+                color: self.decoration_color.resolve(self.color),
+                style: self.decoration_style,
+                thickness: self
+                    .decoration_thickness
+                    .unwrap_or(self.font_size / 10.0)
+                    .max(1.0),
+                offset: self.underline_offset,
+            });
+            self.decorations = Rc::new(all);
+        }
+    }
+
     /// Whether the box is taken out of flow by its position.
     pub fn is_out_of_flow(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed)
@@ -723,13 +965,15 @@ impl ComputedStyle {
 
     /// Whether the box starts a stacking context.
     pub fn is_stacking_context(&self) -> bool {
-        (self.z_index.is_some() && self.position != Position::Static)
+        // Only positioned boxes and flex and grid items have one.
+        self.z_index.is_some()
             || matches!(self.position, Position::Fixed | Position::Sticky)
             || self.opacity < 1.0
             || self.has_transform()
             || self.will_change_stacking
             || self.isolate
             || self.clip_inset.is_some()
+            || !self.mask_image.is_empty()
             || self.container
     }
 }
@@ -848,6 +1092,7 @@ fn border_style(tokens: &[Token], _: &Cx<'_>) -> Option<BorderStyle> {
             ("double", BorderStyle::Solid),
             ("groove", BorderStyle::Solid),
             ("ridge", BorderStyle::Solid),
+            ("-wavelength-control", BorderStyle::Control),
             ("inset", BorderStyle::Solid),
             ("outset", BorderStyle::Solid),
             ("auto", BorderStyle::Solid),
@@ -860,8 +1105,16 @@ fn color(tokens: &[Token], cx: &Cx<'_>) -> Option<CssColor> {
 }
 
 fn paint(tokens: &[Token], cx: &Cx<'_>) -> Option<Paint> {
+    if let Some(Token::Function(name, arguments)) = tokens.first()
+        && name == "url"
+        && let Some(Token::Str(address)) = arguments.first()
+    {
+        let (_, id) = address.split_once('#')?;
+        let fallback = tokens.get(1).and_then(|t| parse_color(t, &cx.units));
+        return Some(Paint::Url(Rc::from(id), fallback));
+    }
     let token = one(tokens)?;
-    if token.is_ident("none") {
+    if token.is_ident("none") || token.is_ident("transparent") {
         return Some(Paint::None);
     }
     parse_color(token, &cx.units).map(Paint::Color)
@@ -978,20 +1231,30 @@ fn track_list(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<TrackList>> {
     if tokens.len() == 1 && tokens[0].is_ident("none") {
         return Some(Rc::new(list));
     }
+    let mut naming = false;
     for token in tokens {
         match token {
             // Line names.
-            Token::Delim('[' | ']') => {}
+            Token::Delim('[') => naming = true,
+            Token::Delim(']') => naming = false,
+            Token::Ident(name) if naming => {
+                if list.auto_repeat.is_none() {
+                    list.names.push((name.clone(), list.tracks.len()));
+                }
+            }
             Token::Function(name, arguments) if name == "repeat" => {
                 let comma = arguments.iter().position(|t| *t == Token::Comma)?;
-                let tracks: Vec<Track> = arguments[comma + 1..]
-                    .iter()
-                    .filter(|t| !matches!(t, Token::Delim('[' | ']')))
-                    .map(|t| track(t, cx))
-                    .collect::<Option<_>>()?;
+                let inner = track_list(&arguments[comma + 1..], cx)?;
+                let tracks = inner.tracks.clone();
                 match &arguments[..comma] {
                     [Token::Number(count)] => {
                         for _ in 0..(*count as usize).min(1000) {
+                            if list.auto_repeat.is_none() {
+                                let before = list.tracks.len();
+                                let names = inner.names.iter();
+                                list.names
+                                    .extend(names.map(|(name, at)| (name.clone(), before + at)));
+                            }
                             list_target(&mut list).extend(tracks.iter().copied());
                         }
                     }
@@ -1029,9 +1292,69 @@ fn grid_line(tokens: &[Token], cx: &Cx<'_>) -> Option<GridLine> {
         [Token::Ident(span), count] if span == "span" => {
             Some(GridLine::Span(cx.units.number(count)?.max(1.0) as u32))
         }
-        [token] => Some(GridLine::Line(cx.units.number(token)? as i32)),
+        [Token::Ident(name)] if name != "span" => Some(GridLine::Named(Rc::from(name.as_str()))),
+        [token] => {
+            let line = cx.units.number(token)? as i32;
+            (line != 0).then(|| GridLine::Line(line.clamp(-MAX_LINE, MAX_LINE)))
+        }
+        // The first line of that name will do.
+        [Token::Ident(name), Token::Number(_)] | [Token::Number(_), Token::Ident(name)]
+            if name != "span" =>
+        {
+            Some(GridLine::Named(Rc::from(name.as_str())))
+        }
         _ => None,
     }
+}
+
+/// Lines further out than this are brought in.
+const MAX_LINE: i32 = 1000;
+
+/// The other edge of a placement that only gives one: the same name, or `auto`.
+fn opposite(tokens: &[Token]) -> Vec<Token> {
+    match tokens {
+        [Token::Ident(name)] if name != "span" => tokens.to_vec(),
+        _ => ident("auto"),
+    }
+}
+
+/// The rows, columns and areas a `grid-template` shorthand sets.
+fn grid_template(tokens: &[Token]) -> (Vec<Token>, Vec<Token>, Vec<Token>) {
+    let slash = tokens.iter().position(|t| *t == Token::Slash);
+    let (before, columns) = match slash {
+        Some(slash) => (&tokens[..slash], tokens[slash + 1..].to_vec()),
+        None => (tokens, ident("none")),
+    };
+    if !before.iter().any(|token| matches!(token, Token::Str(_))) {
+        return (before.to_vec(), columns, ident("none"));
+    }
+    let (mut rows, mut areas) = (Vec::new(), Vec::new());
+    let mut sized = true;
+    for token in before {
+        match token {
+            Token::Str(_) => {
+                if !sized {
+                    rows.extend(ident("auto"));
+                }
+                areas.push(token.clone());
+                sized = false;
+            }
+            Token::Delim('[') if !sized => {
+                rows.extend(ident("auto"));
+                rows.push(token.clone());
+                sized = true;
+            }
+            _ => {
+                let named = matches!(token, Token::Delim(_));
+                rows.push(token.clone());
+                sized |= !named;
+            }
+        }
+    }
+    if !sized {
+        rows.extend(ident("auto"));
+    }
+    (rows, columns, areas)
 }
 
 fn transform(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<Vec<TransformOp>>> {
@@ -1091,6 +1414,32 @@ fn transform(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<Vec<TransformOp>>> {
 /// Parses a `<position>` such as `center top` or `50% 0px`.
 fn position(tokens: &[Token], cx: &Cx<'_>) -> Option<(Lp, Lp)> {
     let pct = |pct: f32| Lp { px: 0.0, pct };
+    // Offsets from the far edges, such as `right 10px bottom 5px`.
+    if tokens.len() > 2 {
+        let (mut x, mut y) = (pct(50.0), pct(50.0));
+        let mut index = 0;
+        while index < tokens.len() {
+            let edge = tokens[index].ident()?;
+            let offset = tokens
+                .get(index + 1)
+                .and_then(|token| cx.units.length_pct(token));
+            index += if offset.is_some() { 2 } else { 1 };
+            let offset = offset.unwrap_or(Lp::ZERO);
+            let far = Lp {
+                px: -offset.px,
+                pct: 100.0 - offset.pct,
+            };
+            match edge {
+                "left" => x = offset,
+                "right" => x = far,
+                "top" => y = offset,
+                "bottom" => y = far,
+                "center" => {}
+                _ => return None,
+            }
+        }
+        return Some((x, y));
+    }
     let mut x = None;
     let mut y = None;
     let mut plain = Vec::new();
@@ -1113,6 +1462,131 @@ fn position(tokens: &[Token], cx: &Cx<'_>) -> Option<(Lp, Lp)> {
         y = plain.next();
     }
     Some((x.unwrap_or(pct(50.0)), y.unwrap_or(pct(50.0))))
+}
+
+/// Parses each layer of a list.
+fn layers<T>(tokens: &[Token], parse: impl Fn(&[Token]) -> Option<T>) -> Option<Rc<Vec<T>>> {
+    let parsed: Option<Vec<T>> = split_commas(tokens).into_iter().map(parse).collect();
+    parsed.filter(|list| !list.is_empty()).map(Rc::new)
+}
+
+fn image_size(tokens: &[Token], cx: &Cx<'_>) -> Option<ImageSize> {
+    if let [token] = tokens {
+        if token.is_ident("cover") {
+            return Some(ImageSize::Cover);
+        }
+        if token.is_ident("contain") {
+            return Some(ImageSize::Contain);
+        }
+    }
+    let side = |token: &Token| match token.is_ident("auto") {
+        true => Some(None),
+        false => cx.units.length_pct(token).map(Some),
+    };
+    match tokens {
+        [width] => Some(ImageSize::Exact(side(width)?, None)),
+        [width, height] => Some(ImageSize::Exact(side(width)?, side(height)?)),
+        _ => None,
+    }
+}
+
+fn repeat(tokens: &[Token]) -> Option<(Repeat, Repeat)> {
+    let axis = |token: &Token| {
+        Some(match token.ident()? {
+            "repeat" => Repeat::Repeat,
+            "no-repeat" => Repeat::Once,
+            "space" => Repeat::Space,
+            "round" => Repeat::Round,
+            _ => return None,
+        })
+    };
+    match tokens {
+        [token] if token.is_ident("repeat-x") => Some((Repeat::Repeat, Repeat::Once)),
+        [token] if token.is_ident("repeat-y") => Some((Repeat::Once, Repeat::Repeat)),
+        [token] => axis(token).map(|both| (both, both)),
+        [x, y] => Some((axis(x)?, axis(y)?)),
+        _ => None,
+    }
+}
+
+fn box_area(token: &Token) -> Option<BoxArea> {
+    Some(match token.ident()? {
+        "border-box" => BoxArea::Border,
+        "padding-box" => BoxArea::Padding,
+        "content-box" => BoxArea::Content,
+        "text" => BoxArea::Text,
+        _ => return None,
+    })
+}
+
+/// What one layer of a `background` or `mask` shorthand says, by longhand.
+#[derive(Default)]
+struct LayerParts {
+    image: Vec<Token>,
+    color: Vec<Token>,
+    position: Vec<Token>,
+    size: Vec<Token>,
+    repeat: Vec<Token>,
+    areas: Vec<Token>,
+}
+
+fn layer_parts(tokens: &[Token], cx: &Cx<'_>) -> Option<LayerParts> {
+    let mut parts = LayerParts::default();
+    let mut sizing = false;
+    for token in tokens {
+        match token {
+            Token::Slash => sizing = true,
+            Token::Function(name, _)
+                if name.ends_with("-gradient") || name == "url" || name == "image-set" =>
+            {
+                parts.image = vec![token.clone()];
+            }
+            _ if token.is_ident("none") => parts.image = vec![token.clone()],
+            Token::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
+                ) =>
+            {
+                sizing = false;
+                parts.repeat.push(token.clone());
+            }
+            Token::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "scroll" | "fixed" | "local" | "alpha" | "luminance" | "match-source" | "add"
+                ) =>
+            {
+                sizing = false;
+            }
+            _ if box_area(token).is_some() => {
+                sizing = false;
+                parts.areas.push(token.clone());
+            }
+            _ if sizing
+                && parts.size.len() < 2
+                && (cx.units.length_pct(token).is_some()
+                    || ["auto", "cover", "contain"]
+                        .iter()
+                        .any(|k| token.is_ident(k))) =>
+            {
+                parts.size.push(token.clone());
+            }
+            _ if cx.units.length_pct(token).is_some()
+                || ["left", "right", "top", "bottom", "center"]
+                    .iter()
+                    .any(|k| token.is_ident(k)) =>
+            {
+                parts.position.push(token.clone());
+            }
+            _ if parse_color(token, &cx.units).is_some() => {
+                sizing = false;
+                parts.color = vec![token.clone()];
+            }
+            _ => return None,
+        }
+    }
+    Some(parts)
 }
 
 fn gradient_stops(parts: &[&[Token]], cx: &Cx<'_>) -> Option<Vec<GradientStop>> {
@@ -1150,7 +1624,27 @@ fn background_image(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<Vec<Image>>> {
             return None;
         };
         match token {
-            Token::Ident(name) if name == "none" => {}
+            Token::Ident(name) if name == "none" => images.push(Image::None),
+            Token::Function(name, arguments) if name == "url" => match arguments.first() {
+                Some(Token::Str(address)) if !address.is_empty() => {
+                    images.push(Image::Url(Rc::from(address.as_str())));
+                }
+                _ => images.push(Image::None),
+            },
+            // Of several resolutions the first will do.
+            Token::Function(name, arguments)
+                if name == "image-set" || name == "-webkit-image-set" =>
+            {
+                let first = arguments.first().map(|token| match token {
+                    Token::Str(address) => Image::Url(Rc::from(address.as_str())),
+                    Token::Function(_, inner) => match inner.first() {
+                        Some(Token::Str(address)) => Image::Url(Rc::from(address.as_str())),
+                        _ => Image::None,
+                    },
+                    _ => Image::None,
+                });
+                images.push(first?);
+            }
             Token::Function(name, arguments) if name == "linear-gradient" => {
                 let mut parts = split_commas(arguments);
                 let mut angle = LinearDirection::Angle(180.0);
@@ -1362,7 +1856,10 @@ fn tag_of(text: &str) -> Option<[u8; 4]> {
     text.as_bytes().try_into().ok()
 }
 
-fn font_features(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<Vec<([u8; 4], u32)>>> {
+/// OpenType feature tags with their values.
+pub type FontFeatures = Vec<([u8; 4], u32)>;
+
+fn font_features(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<FontFeatures>> {
     if tokens.len() == 1 && tokens[0].is_ident("normal") {
         return Some(Rc::new(Vec::new()));
     }
@@ -1382,7 +1879,7 @@ fn font_features(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<Vec<([u8; 4], u32)>
 /// The four sides in CSS order.
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
-fn four<'a>(tokens: &'a [Token]) -> Option<[&'a [Token]; 4]> {
+fn four(tokens: &[Token]) -> Option<[&[Token]; 4]> {
     let part = |index: usize| std::slice::from_ref(&tokens[index]);
     Some(match tokens.len() {
         1 => [part(0); 4],
@@ -1393,7 +1890,7 @@ fn four<'a>(tokens: &'a [Token]) -> Option<[&'a [Token]; 4]> {
     })
 }
 
-fn pair<'a>(tokens: &'a [Token]) -> Option<[&'a [Token]; 2]> {
+fn pair(tokens: &[Token]) -> Option<[&[Token]; 2]> {
     let part = |index: usize| std::slice::from_ref(&tokens[index]);
     Some(match tokens.len() {
         1 => [part(0); 2],
@@ -1419,7 +1916,11 @@ fn physical(name: &str) -> Option<String> {
     ]
     .iter()
     .find(|(logical, _)| name.contains(logical))
-    .map(|(logical, side)| name.replace(logical, side));
+    .map(|(logical, side)| name.replace(logical, side))
+    .map(|name| {
+        name.strip_prefix("inset-")
+            .map_or(name.clone(), str::to_owned)
+    });
     replaced.or_else(|| match name {
         "inline-size" => Some("width".to_owned()),
         "block-size" => Some("height".to_owned()),
@@ -1427,6 +1928,12 @@ fn physical(name: &str) -> Option<String> {
         "min-block-size" => Some("min-height".to_owned()),
         "max-inline-size" => Some("max-width".to_owned()),
         "max-block-size" => Some("max-height".to_owned()),
+        "border-start-start-radius" => Some("border-top-left-radius".to_owned()),
+        "border-start-end-radius" => Some("border-top-right-radius".to_owned()),
+        "border-end-start-radius" => Some("border-bottom-left-radius".to_owned()),
+        "border-end-end-radius" => Some("border-bottom-right-radius".to_owned()),
+        "overflow-inline" => Some("overflow-x".to_owned()),
+        "overflow-block" => Some("overflow-y".to_owned()),
         _ => None,
     })
 }
@@ -1643,63 +2150,203 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
             let slash = tokens.iter().position(|t| *t == Token::Slash);
             let (start, end) = match slash {
                 Some(slash) => (&tokens[..slash], tokens[slash + 1..].to_vec()),
-                None => (tokens, if wide { tokens.to_vec() } else { ident("auto") }),
+                None => (
+                    tokens,
+                    if wide {
+                        tokens.to_vec()
+                    } else {
+                        opposite(tokens)
+                    },
+                ),
             };
             push(&format!("{name}-start"), start);
             push(&format!("{name}-end"), &end);
         }
         "grid-area" => {
             let parts: Vec<&[Token]> = tokens.split(|t| *t == Token::Slash).collect();
-            let auto = ident("auto");
-            let get = |index: usize| parts.get(index).copied().unwrap_or(&auto);
-            push("grid-row-start", get(0));
-            push("grid-column-start", get(1));
-            push("grid-row-end", get(2));
-            push("grid-column-end", get(3));
+            let own = |index: usize| parts.get(index).map(|part| part.to_vec());
+            let first = own(0).unwrap_or_default();
+            let second = own(1).unwrap_or_else(|| opposite(&first));
+            let third = own(2).unwrap_or_else(|| opposite(&first));
+            let fourth = own(3).unwrap_or_else(|| opposite(&second));
+            push("grid-row-start", &first);
+            push("grid-column-start", &second);
+            push("grid-row-end", &third);
+            push("grid-column-end", &fourth);
         }
-        "grid-template" => {
-            let slash = tokens.iter().position(|t| *t == Token::Slash);
-            if let Some(slash) = slash {
-                push("grid-template-rows", &tokens[..slash]);
-                push("grid-template-columns", &tokens[slash + 1..]);
-            } else if wide || matches!(tokens, [Token::Ident(k)] if k == "none") {
-                push("grid-template-rows", tokens);
-                push("grid-template-columns", tokens);
+        "grid-template" | "grid" => {
+            let flows = tokens.iter().any(|token| token.is_ident("auto-flow"));
+            if wide || matches!(tokens, [Token::Ident(k)] if k == "none") {
+                for name in [
+                    "grid-template-rows",
+                    "grid-template-columns",
+                    "grid-template-areas",
+                ] {
+                    push(name, tokens);
+                }
+            } else if flows {
+                let slash = tokens.iter().position(|t| *t == Token::Slash)?;
+                let (rows, columns) = (&tokens[..slash], &tokens[slash + 1..]);
+                let rest = |part: &[Token]| -> Vec<Token> {
+                    let skipped = |t: &&Token| !t.is_ident("auto-flow") && !t.is_ident("dense");
+                    let rest: Vec<Token> = part.iter().filter(skipped).cloned().collect();
+                    if rest.is_empty() { ident("auto") } else { rest }
+                };
+                let by_column = columns.iter().any(|token| token.is_ident("auto-flow"));
+                push("grid-template-areas", &ident("none"));
+                push(
+                    "grid-auto-flow",
+                    &ident(if by_column { "column" } else { "row" }),
+                );
+                if by_column {
+                    push("grid-template-rows", rows);
+                    push("grid-template-columns", &ident("none"));
+                    push("grid-auto-columns", &rest(columns));
+                } else {
+                    push("grid-template-rows", &ident("none"));
+                    push("grid-auto-rows", &rest(rows));
+                    push("grid-template-columns", columns);
+                }
+            } else {
+                let (rows, columns, areas) = grid_template(tokens);
+                push("grid-template-rows", &rows);
+                push("grid-template-columns", &columns);
+                push("grid-template-areas", &areas);
             }
         }
         "background" => {
-            let mut background = ident("transparent");
-            let mut image = ident("none");
+            const NAMES: [&str; 8] = [
+                "background-color",
+                "background-image",
+                "background-position-x",
+                "background-position-y",
+                "background-size",
+                "background-repeat",
+                "background-origin",
+                "background-clip",
+            ];
             if wide {
-                (background, image) = (tokens.to_vec(), tokens.to_vec());
-            } else {
-                let layers = split_commas(tokens);
-                let mut images = Vec::new();
-                for (index, layer) in layers.iter().enumerate() {
-                    let mut layer_image = ident("none");
-                    for token in *layer {
-                        if matches!(token, Token::Function(f, _) if f.ends_with("-gradient") || f == "url")
-                        {
-                            layer_image = vec![token.clone()];
-                        } else if index + 1 == layers.len()
-                            && parse_color(token, &cx.units).is_some()
-                        {
-                            background = vec![token.clone()];
-                        }
-                    }
-                    if index > 0 {
-                        images.push(Token::Comma);
-                    }
-                    images.extend(layer_image);
+                for name in NAMES {
+                    push(name, tokens);
                 }
-                image = images;
+                return Some(out);
             }
-            push("background-color", &background);
-            push("background-image", &image);
+            let mut color = ident("transparent");
+            let mut lists: [Vec<Token>; 7] = Default::default();
+            let all = split_commas(tokens);
+            for (index, layer) in all.iter().enumerate() {
+                let Some(parts) = layer_parts(layer, cx) else {
+                    return Some(Vec::new());
+                };
+                if !parts.color.is_empty() {
+                    if index + 1 < all.len() {
+                        return Some(Vec::new());
+                    }
+                    color = parts.color;
+                }
+                let at = match parts.position[..] {
+                    [] => (Lp::ZERO, Lp::ZERO),
+                    _ => position(&parts.position, cx)?,
+                };
+                let or = |list: Vec<Token>, default: &str| match list.is_empty() {
+                    true => tokenize(default),
+                    false => list,
+                };
+                let origin: Vec<Token> = parts.areas.iter().take(1).cloned().collect();
+                let clip: Vec<Token> = parts.areas.iter().skip(1).take(1).cloned().collect();
+                let clip = if clip.is_empty() {
+                    origin.clone()
+                } else {
+                    clip
+                };
+                let origin = origin.into_iter().filter(|t| !t.is_ident("text")).collect();
+                let along = |value: Lp| tokenize(&format!("calc({}px + {}%)", value.px, value.pct));
+                let values = [
+                    or(parts.image, "none"),
+                    along(at.0),
+                    along(at.1),
+                    or(parts.size, "auto"),
+                    or(parts.repeat, "repeat"),
+                    or(origin, "padding-box"),
+                    or(clip, "border-box"),
+                ];
+                for (list, value) in lists.iter_mut().zip(values) {
+                    if index > 0 {
+                        list.push(Token::Comma);
+                    }
+                    list.extend(value);
+                }
+            }
+            push("background-color", &color);
+            for (name, list) in NAMES[1..].iter().zip(&lists) {
+                push(name, list);
+            }
         }
+        "background-position" => {
+            if wide {
+                push("background-position-x", tokens);
+                push("background-position-y", tokens);
+                return Some(out);
+            }
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for (index, layer) in split_commas(tokens).into_iter().enumerate() {
+                let Some((x, y)) = position(layer, cx) else {
+                    return Some(Vec::new());
+                };
+                for (list, value) in [(&mut xs, x), (&mut ys, y)] {
+                    if index > 0 {
+                        list.push(Token::Comma);
+                    }
+                    list.extend(tokenize(&format!("calc({}px + {}%)", value.px, value.pct)));
+                }
+            }
+            push("background-position-x", &xs);
+            push("background-position-y", &ys);
+        }
+        "mask" | "-webkit-mask" => {
+            const NAMES: [&str; 4] = ["mask-image", "mask-position", "mask-size", "mask-repeat"];
+            if wide {
+                for name in NAMES {
+                    push(name, tokens);
+                }
+                return Some(out);
+            }
+            let mut lists: [Vec<Token>; 4] = Default::default();
+            for (index, layer) in split_commas(tokens).into_iter().enumerate() {
+                let Some(parts) = layer_parts(layer, cx) else {
+                    return Some(Vec::new());
+                };
+                let or = |list: Vec<Token>, default: &str| match list.is_empty() {
+                    true => tokenize(default),
+                    false => list,
+                };
+                let values = [
+                    or(parts.image, "none"),
+                    or(parts.position, "0% 0%"),
+                    or(parts.size, "auto"),
+                    or(parts.repeat, "repeat"),
+                ];
+                for (list, value) in lists.iter_mut().zip(values) {
+                    if index > 0 {
+                        list.push(Token::Comma);
+                    }
+                    list.extend(value);
+                }
+            }
+            for (name, list) in NAMES.iter().zip(&lists) {
+                push(name, list);
+            }
+        }
+        "-webkit-mask-image" => push("mask-image", tokens),
+        "-webkit-mask-position" => push("mask-position", tokens),
+        "-webkit-mask-size" => push("mask-size", tokens),
+        "-webkit-mask-repeat" => push("mask-repeat", tokens),
+        "-webkit-background-size" => push("background-size", tokens),
+        "-webkit-background-clip" => push("background-clip", tokens),
         "text-decoration" | "-webkit-text-decoration" => {
             let (mut lines, mut decoration_color, mut thickness) =
                 (Vec::new(), ident("currentcolor"), ident("auto"));
+            let mut kind = ident("solid");
             if wide {
                 (lines, decoration_color, thickness) =
                     (tokens.to_vec(), tokens.to_vec(), tokens.to_vec());
@@ -1709,7 +2356,10 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
                         Some("none" | "underline" | "line-through" | "overline") => {
                             lines.push(token.clone())
                         }
-                        Some("solid" | "dotted" | "dashed" | "wavy" | "double" | "blink") => {}
+                        Some("solid" | "dotted" | "dashed" | "wavy" | "double") => {
+                            kind = vec![token.clone()];
+                        }
+                        Some("blink") => {}
                         Some("auto" | "from-font") => thickness = vec![token.clone()],
                         _ if parse_color(token, &cx.units).is_some() => {
                             decoration_color = vec![token.clone()]
@@ -1725,6 +2375,7 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
             push("text-decoration-line", &lines);
             push("text-decoration-color", &decoration_color);
             push("text-decoration-thickness", &thickness);
+            push("text-decoration-style", if wide { tokens } else { &kind });
         }
         "-webkit-text-decoration-color" => push("text-decoration-color", tokens),
         "list-style" => {

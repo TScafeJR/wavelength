@@ -75,7 +75,7 @@ impl Layout<'_> {
             (Some(left), Some(right)) if model.margin[3].is_none() && model.margin[1].is_none() => {
                 containing.x + left + ((containing.w - left - right - width) / 2).clamp_min_zero()
             }
-            (Some(left), Some(right)) if model.margin[3].is_none() => {
+            (Some(_), Some(right)) if model.margin[3].is_none() => {
                 containing.right() - right - margin.right - width
             }
             (Some(left), _) => containing.x + left + margin.left,
@@ -104,58 +104,63 @@ impl Layout<'_> {
         };
         frag
     }
+}
 
-    /// Applies relative offsets, sticky offsets and the scroll position of fixed boxes.
-    /// Runs once every fragment has page coordinates.
-    pub(crate) fn apply_offsets(&self, frag: &mut BoxFragment, parent_content: Option<LRect>) {
-        let style = frag.style.clone();
-        let (mut dx, mut dy) = (Lu::ZERO, Lu::ZERO);
-        match style.position {
-            Position::Relative => {
-                let reference = parent_content.unwrap_or_default();
-                if let Some(left) = style.left {
-                    dx = resolve(left, reference.w);
-                } else if let Some(right) = style.right {
-                    dx = -resolve(right, reference.w);
-                }
-                if let Some(top) = style.top {
-                    dy = resolve(top, reference.h);
-                } else if let Some(bottom) = style.bottom {
-                    dy = -resolve(bottom, reference.h);
-                }
+/// Applies relative offsets, sticky offsets and the scroll position of fixed boxes
+/// to a tree whose fragments have page coordinates.
+pub(crate) fn apply_offsets(
+    frag: &mut BoxFragment,
+    parent_content: Option<LRect>,
+    viewport_h: Lu,
+    scroll_y: Lu,
+) {
+    let style = frag.style.clone();
+    let (mut dx, mut dy) = (Lu::ZERO, Lu::ZERO);
+    match style.position {
+        Position::Relative => {
+            let reference = parent_content.unwrap_or_default();
+            if let Some(left) = style.left {
+                dx = resolve(left, reference.w);
+            } else if let Some(right) = style.right {
+                dx = -resolve(right, reference.w);
             }
-            Position::Sticky => {
-                let limits = parent_content.unwrap_or(frag.rect);
-                if let Some(top) = style.top {
-                    let wanted = self.scroll_y + resolve(top, self.viewport.1);
-                    let most = (limits.bottom() - frag.rect.bottom()).clamp_min_zero();
-                    dy = (wanted - frag.rect.y).clamp_min_zero().min(most);
-                }
-                if let Some(bottom) = style.bottom {
-                    let wanted = self.scroll_y + self.viewport.1 - resolve(bottom, self.viewport.1);
-                    let most = (frag.rect.y - limits.y).clamp_min_zero();
-                    let up = (frag.rect.bottom() + dy - wanted)
-                        .clamp_min_zero()
-                        .min(most);
-                    dy -= up;
-                }
+            if let Some(top) = style.top {
+                dy = resolve(top, reference.h);
+            } else if let Some(bottom) = style.bottom {
+                dy = -resolve(bottom, reference.h);
             }
-            Position::Fixed => dy = self.scroll_y,
-            _ => {}
         }
-        if dx.0 != 0 || dy.0 != 0 {
-            shift(frag, dx, dy);
-        }
-        let content = LRect {
-            x: frag.rect.x + frag.border.left + frag.padding.left,
-            y: frag.rect.y + frag.border.top + frag.padding.top,
-            w: frag.rect.w - frag.border.horizontal() - frag.padding.horizontal(),
-            h: frag.rect.h - frag.border.vertical() - frag.padding.vertical(),
-        };
-        for child in &mut frag.children {
-            if let Fragment::Box(child) = child {
-                self.apply_offsets(child, Some(content));
+        Position::Sticky => {
+            let limits = parent_content.unwrap_or(frag.rect);
+            if let Some(top) = style.top {
+                let wanted = scroll_y + resolve(top, viewport_h);
+                let most = (limits.bottom() - frag.rect.bottom()).clamp_min_zero();
+                dy = (wanted - frag.rect.y).clamp_min_zero().min(most);
             }
+            if let Some(bottom) = style.bottom {
+                let wanted = scroll_y + viewport_h - resolve(bottom, viewport_h);
+                let most = (frag.rect.y - limits.y).clamp_min_zero();
+                let up = (frag.rect.bottom() + dy - wanted)
+                    .clamp_min_zero()
+                    .min(most);
+                dy -= up;
+            }
+        }
+        Position::Fixed => dy = scroll_y,
+        _ => {}
+    }
+    if dx.0 != 0 || dy.0 != 0 {
+        shift(frag, dx, dy);
+    }
+    let content = LRect {
+        x: frag.rect.x + frag.border.left + frag.padding.left,
+        y: frag.rect.y + frag.border.top + frag.padding.top,
+        w: frag.rect.w - frag.border.horizontal() - frag.padding.horizontal(),
+        h: frag.rect.h - frag.border.vertical() - frag.padding.vertical(),
+    };
+    for child in &mut frag.children {
+        if let Fragment::Box(child) = child {
+            apply_offsets(child, Some(content), viewport_h, scroll_y);
         }
     }
 }
