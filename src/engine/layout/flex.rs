@@ -738,12 +738,12 @@ impl Layout<'_> {
             } else {
                 (item.main_pos, item.cross_pos)
             };
-            if let Some(baseline) = laid.frag.first_baseline {
-                frag.first_baseline.get_or_insert(origin.1 + y + baseline);
-            }
-            if let Some(baseline) = laid.frag.last_baseline {
-                frag.last_baseline.get_or_insert(origin.1 + y + baseline);
-            }
+            // An item without text has its baseline at its bottom edge.
+            let bottom = laid.frag.rect.h;
+            let first = laid.frag.first_baseline.unwrap_or(bottom);
+            frag.first_baseline.get_or_insert(origin.1 + y + first);
+            let last = laid.frag.last_baseline.unwrap_or(bottom);
+            frag.last_baseline.get_or_insert(origin.1 + y + last);
             self.adopt(frag, laid.frag, origin.0 + x, origin.1 + y);
         }
 

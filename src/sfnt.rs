@@ -9,10 +9,11 @@
 //! point and run through `avar` before any delta is computed, so instances
 //! land on exactly the coordinates Chrome uses.
 //!
-//! Only `glyf` outlines are read. Fonts with CFF outlines still parse and
-//! report metrics, advances and character maps, but their outlines are empty.
+//! Outlines come from `glyf`, or from `CFF ` and `CFF2` through [`crate::cff`].
 
 use std::sync::Arc;
+
+use crate::cff;
 
 /// Composite glyphs nested deeper than this are treated as empty.
 const MAX_COMPOSITE_DEPTH: u32 = 8;
@@ -449,10 +450,16 @@ impl FontFile {
     /// Windows English names are preferred, then any Unicode name, then
     /// Macintosh Roman names. Missing names are empty strings.
     pub fn names(&self) -> FontNames {
-        let name = |id| self.name(id).unwrap_or_default();
+        Self::names_in(self.bytes(b"name").0)
+    }
+
+    /// The names in the bytes of a `name` table.
+    pub(crate) fn names_in(table: &[u8]) -> FontNames {
+        let name = |id| Self::name(Bytes(table), id).unwrap_or_default();
         let family = name(1);
         FontNames {
-            typographic_family: self.name(16).filter(|typographic| *typographic != family),
+            typographic_family: Self::name(Bytes(table), 16)
+                .filter(|typographic| *typographic != family),
             family,
             subfamily: name(2),
             full: name(4),
@@ -460,8 +467,7 @@ impl FontFile {
         }
     }
 
-    fn name(&self, id: u16) -> Option<String> {
-        let table = self.bytes(b"name");
+    fn name(table: Bytes, id: u16) -> Option<String> {
         let strings = table.at(table.u16(4) as usize);
         let mut best: Option<(u8, String)> = None;
         for i in 0..table.u16(2) as usize {
@@ -641,6 +647,29 @@ fn region_scalar(coords: &[i32], axis: impl Fn(usize) -> (i32, i32, i32)) -> f32
         };
     }
     scalar
+}
+
+/// How much each region of one set of an ItemVariationStore counts at `coords`.
+pub(crate) fn region_scalars(store: Bytes, set: u16, coords: &[i32]) -> Vec<f32> {
+    if store.is_empty() || set >= store.u16(6) {
+        return Vec::new();
+    }
+    let regions = store.at(store.u32(2) as usize);
+    let axis_count = regions.u16(0) as usize;
+    let data = store.at(store.u32(8 + 4 * set as usize) as usize);
+    (0..data.u16(4) as usize)
+        .map(|column| {
+            let axes = regions.at(4 + 6 * axis_count * data.u16(6 + 2 * column) as usize);
+            region_scalar(coords, |i| match i < axis_count {
+                true => (
+                    i32::from(axes.i16(6 * i)),
+                    i32::from(axes.i16(6 * i + 2)),
+                    i32::from(axes.i16(6 * i + 4)),
+                ),
+                false => (0, 0, 0),
+            })
+        })
+        .collect()
 }
 
 /// Evaluates one delta set of an ItemVariationStore at `coords`.
@@ -861,8 +890,8 @@ impl Face {
     /// The glyph's outline in font units, y up, unhinted.
     ///
     /// Variation deltas are applied and composite glyphs are flattened into
-    /// plain contours. Glyphs without a `glyf` outline (spaces, missing
-    /// glyphs, CFF fonts) come back empty.
+    /// plain contours. Glyphs without an outline (spaces, missing glyphs)
+    /// come back empty.
     pub fn outline(&self, glyph: u16) -> Outline {
         self.outline_with(glyph, false)
     }
@@ -875,6 +904,13 @@ impl Face {
     }
 
     fn outline_with(&self, glyph: u16, grid: bool) -> Outline {
+        for (tag, second) in [(b"CFF ", false), (b"CFF2", true)] {
+            let table = self.file.bytes(tag);
+            if !table.is_empty() {
+                let units = self.file.inner.units_per_em;
+                return cff::outline(table, second, glyph, &self.coords, units).unwrap_or_default();
+            }
+        }
         let Some(loaded) = self.load(glyph, 0, &mut MAX_COMPONENTS.clone(), grid) else {
             return Outline::default();
         };

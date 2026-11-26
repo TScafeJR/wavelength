@@ -237,6 +237,9 @@ impl Layout<'_> {
                 }
             }
         }
+        if self.tag(node) == "fieldset" {
+            y -= self.lift_legend(frag);
+        }
         frag.content_size = (widest, y);
         if empty {
             // Everything collapsed: the margins all adjoin each other.
@@ -253,6 +256,32 @@ impl Layout<'_> {
             bottom_strut: strut,
             empty,
         }
+    }
+
+    /// Puts the legend of a fieldset into its top border, and moves what follows up to it.
+    /// Returns by how much.
+    fn lift_legend(&self, frag: &mut BoxFragment) -> Lu {
+        let legend = frag.children.iter().position(
+            |child| matches!(child, Fragment::Box(child) if self.tag(child.node) == "legend"),
+        );
+        let Some(Fragment::Box(legend)) = legend.and_then(|at| frag.children.get(at)) else {
+            return Lu::ZERO;
+        };
+        let (node, height) = (legend.node, legend.rect.h);
+        let border = frag.border.top;
+        let shift = height.min(border);
+        for child in &mut frag.children {
+            match child {
+                Fragment::Box(child) if child.node == node => {
+                    child.rect.y = ((border - height) / 2).clamp_min_zero();
+                }
+                Fragment::Box(child) => child.rect.y -= shift,
+                Fragment::Text(text) => text.baseline -= shift,
+            }
+        }
+        frag.first_baseline = frag.first_baseline.map(|baseline| baseline - shift);
+        frag.last_baseline = frag.last_baseline.map(|baseline| baseline - shift);
+        shift
     }
 
     /// Adds the marker of a list item, outside its content box, beside the first line.
@@ -303,6 +332,7 @@ impl Layout<'_> {
                 ascent: Lu::from_f32(metrics.ascent),
                 descent: Lu::from_f32(metrics.descent),
                 glyphs: (0, shaped.glyphs.len()),
+                offset: 0,
                 shaped,
             }));
             return;

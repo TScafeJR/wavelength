@@ -754,9 +754,8 @@ impl Layout<'_> {
                 + row_start.get(item.row.0).copied().unwrap_or(Lu::ZERO)
                 + item.margin.top
                 + dy;
-            if let Some(baseline) = laid.frag.first_baseline {
-                frag.first_baseline.get_or_insert(y + baseline);
-            }
+            let baseline = laid.frag.first_baseline.unwrap_or(laid.frag.rect.h);
+            frag.first_baseline.get_or_insert(y + baseline);
             self.adopt(frag, laid.frag, x, y);
         }
         for child in out_of_flow {

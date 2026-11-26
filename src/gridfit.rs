@@ -11,7 +11,7 @@
 //! Which pixel boundary each line goes to is a joint decision that this
 //! module approximates closely; see [`GridFit::lines`].
 
-use crate::sfnt::{Face, PathCommand};
+use crate::sfnt::{Face, Outline};
 
 /// The smallest and largest pixel sizes that are fitted.
 const SIZES: std::ops::RangeInclusive<f32> = 8.0..=18.0;
@@ -161,9 +161,9 @@ impl GridFit {
         Some(knots)
     }
 
-    /// The glyph's outline at `size` pixels per em with the warp applied:
-    /// path commands in pixels with y pointing up.
-    pub fn fitted_path(&self, face: &Face, glyph: u16, size: f32) -> Vec<PathCommand> {
+    /// The glyph's outline at `size` pixels per em with the warp applied, in pixels with y
+    /// pointing up.
+    pub fn fitted(&self, face: &Face, glyph: u16, size: f32) -> Outline {
         let scale = size / self.units_per_em;
         let knots = self.warp(size);
         let fit = |y: f32| {
@@ -190,6 +190,6 @@ impl GridFit {
             point.x *= scale;
             point.y = fit(point.y);
         }
-        outline.to_path()
+        outline
     }
 }

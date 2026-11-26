@@ -81,11 +81,18 @@ fn remove_dot_segments(path_and_more: &str) -> String {
 
 /// Turns what was typed into the address bar into a URL.
 ///
-/// Existing files become `file://` URLs and anything without a scheme is assumed to be a web address.
+/// Existing files become `file://` URLs and anything without a scheme is assumed to be a web
+/// address. Those on this computer and on private networks are not expected to be encrypted,
+/// and a port alone is one on this computer.
 pub fn from_input(text: &str) -> String {
     let text = text.trim();
-    if has_scheme(text) && text.contains("://") {
+    let scheme = text.find("://").filter(|&at| text.find(':') == Some(at));
+    if scheme.is_some() && has_scheme(text) {
         return text.to_owned();
+    }
+    let port = text.strip_prefix(':').unwrap_or_default();
+    if port.starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("http://localhost{text}");
     }
     if let Ok(path) = std::fs::canonicalize(text) {
         return format!(
@@ -93,7 +100,22 @@ pub fn from_input(text: &str) -> String {
             percent_encode(&path.to_string_lossy(), b"/-._~")
         );
     }
-    format!("https://{text}")
+    let plain = format!("http://{text}");
+    match is_nearby(&plain) {
+        true => plain,
+        false => format!("https://{text}"),
+    }
+}
+
+/// Whether an address is of something on this computer or on a private network.
+fn is_nearby(address: &str) -> bool {
+    let Some(origin) = crate::policy::origin(address) else {
+        return false;
+    };
+    let host = origin.split_once("://").map_or("", |(_, host)| host);
+    let host = host.split(':').next().unwrap_or_default();
+    let named = !host.is_empty() && !host.starts_with('[') && !host.contains('.');
+    named || host.ends_with(".test") || crate::policy::is_private(address)
 }
 
 /// The bytes a `data:` address holds.
@@ -302,6 +324,34 @@ mod tests {
             from_input("http://localhost:8000/x"),
             "http://localhost:8000/x"
         );
+        let local = [
+            "localhost",
+            "localhost:3000",
+            "LOCALHOST:3000/a",
+            "app.localhost:8080",
+            "127.0.0.1:61000",
+            "[::1]:5173/x",
+            "0.0.0.0:80",
+            "192.168.1.4",
+            "10.0.0.2:9000",
+            "myserver:8000",
+            "shop.test",
+            "printer.local",
+            "localhost:61000/?path=/story/a--b&u=https://b.com",
+        ];
+        for text in local {
+            assert_eq!(from_input(text), format!("http://{text}"));
+        }
+        assert_eq!(from_input(":3000/a"), "http://localhost:3000/a");
+        for text in [
+            "8.8.8.8",
+            "example.com:8443",
+            "localhost.com",
+            "a.com/?u=http://b",
+        ] {
+            assert_eq!(from_input(text), format!("https://{text}"));
+        }
+        assert_eq!(from_input("https://localhost:1"), "https://localhost:1");
         assert!(from_input("Cargo.toml").starts_with("file:///"));
         assert!(from_input("Cargo.toml").ends_with("/Cargo.toml"));
     }

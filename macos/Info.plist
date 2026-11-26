@@ -22,6 +22,10 @@
   <string>__VERSION__</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Pages you allow can take what you say.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>What you say is turned into text for pages you allow.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

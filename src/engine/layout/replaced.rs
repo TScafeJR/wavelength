@@ -6,8 +6,14 @@ use std::rc::Rc;
 use super::inline::segments;
 use super::{BoxFragment, Content, Fragment, Layout, TextFragment};
 use crate::dom::{Document, Element, NodeId};
-use crate::engine::style::{ComputedStyle, LineHeight};
+use crate::engine::style::{ComputedStyle, LineHeight, TextAlign};
+use crate::engine::text::ShapedText;
 use crate::units::Lu;
+
+/// The room the picture of a calendar or a clock takes in a field for a date or a time.
+pub(crate) const DATE_ICON: f32 = 32.0;
+/// What a file field's button says, with room around it.
+pub(crate) const FILE_BUTTON: &str = "\u{2007}Choose File\u{2007}";
 
 /// What a menu keeps free on the left and for its arrow.
 const SELECT_LEFT: Lu = Lu(4 * 64);
@@ -127,6 +133,7 @@ impl Layout<'_> {
                     (height > 0.0).then(|| width / height),
                 )
             }
+            "iframe" => (Some(300.0), Some(150.0), None),
             _ => (None, None, None),
         }
     }
@@ -237,6 +244,7 @@ impl Layout<'_> {
                 ascent,
                 descent,
                 glyphs: (0, count),
+                offset: 0,
                 shaped,
             }));
         }
@@ -262,6 +270,7 @@ impl Layout<'_> {
                     .unwrap_or("text");
                 match kind.to_ascii_lowercase().as_str() {
                     "checkbox" | "radio" => Lu::px(13),
+                    "color" => Lu::px(44),
                     "range" => Lu::px(129),
                     "hidden" => Lu::ZERO,
                     "image" => Lu::ZERO,
@@ -270,6 +279,11 @@ impl Layout<'_> {
                         Lu::from_f32_ceil(self.fonts.shape(style, &label).width)
                     }
                     "file" => Lu::px(253),
+                    kind @ ("date" | "time" | "datetime-local" | "month" | "week") => {
+                        let shown = crate::engine::field::shown_date(kind, "");
+                        let text = self.fonts.shape(style, &shown).width;
+                        Lu::from_f32_ceil(text + DATE_ICON)
+                    }
                     _ => {
                         let size = self
                             .doc
@@ -307,7 +321,9 @@ impl Layout<'_> {
                     .and_then(|e| e.attribute("cols"))
                     .and_then(|cols| cols.parse::<f32>().ok())
                     .unwrap_or(20.0);
-                Lu::from_f32(self.fonts.metrics(style).average_char_width * columns)
+                // There is room for a scroll bar.
+                let text = self.fonts.metrics(style).average_char_width * columns;
+                Lu::from_f32((text + 16.0).ceil())
             }
             _ => {
                 let (width, height, ratio) = self.natural_size(node);
@@ -337,7 +353,7 @@ impl Layout<'_> {
     ) -> Lu {
         let style = Rc::clone(&frag.style);
         match self.tag(node) {
-            "svg" | "img" | "canvas" => {
+            "svg" | "img" | "canvas" | "iframe" => {
                 frag.content = if self.tag(node) == "svg" {
                     Content::Svg
                 } else {
@@ -384,23 +400,34 @@ impl Layout<'_> {
                     .and_then(|e| e.attribute("type"))
                     .unwrap_or("text")
                     .to_ascii_lowercase();
-                if matches!(kind.as_str(), "checkbox" | "radio" | "range") && !multiline {
+                if matches!(kind.as_str(), "checkbox" | "radio" | "range" | "color") && !multiline {
                     if !style.appearance_none {
                         frag.content = Content::Control;
                     }
-                    let height = if kind == "range" { 16 } else { 13 };
+                    let height = match kind.as_str() {
+                        "range" => 16,
+                        "color" => 21,
+                        _ => 13,
+                    };
                     return content_h.unwrap_or(Lu::px(height));
                 }
                 if matches!(kind.as_str(), "hidden" | "image") && !multiline {
                     return content_h.unwrap_or(Lu::ZERO);
                 }
-                let button = matches!(kind.as_str(), "submit" | "button" | "reset") && !multiline;
                 let typed = match kind.as_str() {
                     _ if multiline => typed,
                     "submit" | "button" | "reset" => Some(self.button_label(node)),
                     // What is secret is never shown.
                     "password" => typed.map(|text| "\u{2022}".repeat(text.chars().count())),
-                    "file" => Some("Choose File  No file chosen".to_owned()),
+                    "file" => Some(format!(
+                        "{FILE_BUTTON}  {}",
+                        typed
+                            .filter(|names| !names.is_empty())
+                            .unwrap_or("No file chosen".to_owned())
+                    )),
+                    "date" | "time" | "datetime-local" | "month" | "week" => Some(
+                        super::super::field::shown_date(&kind, typed.as_deref().unwrap_or("")),
+                    ),
                     _ => typed,
                 };
                 let empty_metrics = self.fonts.metrics(&style);
@@ -428,7 +455,18 @@ impl Layout<'_> {
                             .and_then(|e| e.attribute("placeholder"))
                             .unwrap_or_default();
                         let placeholder_style = self.tree.placeholders.get(&node).unwrap_or(&style);
-                        (placeholder.to_owned(), Rc::clone(placeholder_style))
+                        let placeholder =
+                            super::inline::transformed(placeholder, placeholder_style);
+                        let faded = placeholder_style.opacity;
+                        let placeholder_style = match faded < 1.0 {
+                            true => {
+                                let mut style = ComputedStyle::clone(placeholder_style);
+                                style.color.a *= faded;
+                                Rc::new(style)
+                            }
+                            false => Rc::clone(placeholder_style),
+                        };
+                        (placeholder, placeholder_style)
                     }
                 };
                 if text.is_empty() {
@@ -439,61 +477,85 @@ impl Layout<'_> {
                     (Lu::from_f32(metrics.ascent), Lu::from_f32(metrics.descent));
                 let half_leading = (line_height - ascent - descent) / 2;
                 let above = ascent + Lu::px(half_leading.floor());
-                let shaped = self.fonts.shape(&text_style, &text);
-                let mut origin_x = frag.border.left + frag.padding.left;
-                if button {
-                    origin_x +=
-                        ((content_w - Lu::from_f32_ceil(shaped.width)) / 2).clamp_min_zero();
-                }
+                let start_x = frag.border.left + frag.padding.left;
                 let origin_y = frag.border.top + frag.padding.top;
-                let mut lines: Vec<(usize, usize, f32)> = Vec::new();
-                if multiline {
-                    let (mut start, mut end, mut width, mut trimmed) =
-                        (0usize, 0usize, 0.0f32, (0usize, 0.0f32));
-                    for segment in segments(&shaped, true, false, false) {
-                        if !segment.space
-                            && end > start
-                            && Lu::from_f32_ceil(width + segment.width) > content_w
-                        {
-                            lines.push((start, trimmed.0, trimmed.1));
-                            (start, width) = (segment.glyphs.0, 0.0);
-                        }
-                        end = segment.glyphs.1;
-                        width += segment.width;
-                        if !segment.space {
-                            trimmed = (end, width);
-                        }
-                    }
-                    if trimmed.0 > start {
-                        lines.push((start, trimmed.0, trimmed.1));
-                    }
-                } else {
-                    lines.push((0, shaped.glyphs.len(), shaped.width));
-                }
                 // A single-line field centres its text; a text area starts at the top.
                 let first_top = if multiline {
                     Lu::ZERO
                 } else {
                     (height - line_height) / 2
                 };
-                for (index, (start, end, width)) in lines.into_iter().enumerate() {
-                    let offset = shaped.glyphs.get(start).map_or(0.0, |glyph| glyph.x);
-                    let _ = offset;
-                    frag.children.push(Fragment::Text(TextFragment {
-                        node,
-                        style: Rc::clone(&text_style),
-                        x: origin_x,
-                        baseline: origin_y + first_top + line_height * index as i32 + above,
-                        width: Lu::from_f32_ceil(width),
-                        ascent,
-                        descent,
-                        shaped: Rc::clone(&shaped),
-                        glyphs: (start, end),
-                    }));
+                let mut row = 0;
+                let mut offset = 0;
+                let paragraphs: Vec<&str> = match multiline {
+                    true => text.split('\n').collect(),
+                    false => vec![&text],
+                };
+                for paragraph in paragraphs {
+                    let shaped = self.fonts.shape(&text_style, paragraph);
+                    let lines = match multiline {
+                        true => field_lines(&shaped, content_w),
+                        false => vec![(0, shaped.glyphs.len(), shaped.width)],
+                    };
+                    for (start, end, width) in lines {
+                        let spare = (content_w - Lu::from_f32_ceil(width)).clamp_min_zero();
+                        let align = match style.text_align {
+                            TextAlign::Center | TextAlign::WebkitCenter => spare / 2,
+                            TextAlign::Right => spare,
+                            _ => Lu::ZERO,
+                        };
+                        frag.children.push(Fragment::Text(TextFragment {
+                            node,
+                            style: Rc::clone(&text_style),
+                            x: start_x + align,
+                            baseline: origin_y + first_top + line_height * row + above,
+                            width: Lu::from_f32_ceil(width),
+                            ascent,
+                            descent,
+                            shaped: Rc::clone(&shaped),
+                            glyphs: (start, end),
+                            offset,
+                        }));
+                        row += 1;
+                    }
+                    offset += paragraph.len() + 1;
                 }
                 height
             }
             _ => content_h.unwrap_or(Lu::ZERO),
         }
     }
+}
+
+/// The lines of a paragraph in a text area: a range of glyphs, and how wide it is.
+///
+/// Spaces at the end of a line hang over, and words that are too long are broken.
+fn field_lines(shaped: &ShapedText, room: Lu) -> Vec<(usize, usize, f32)> {
+    let mut lines = Vec::new();
+    let (mut start, mut end, mut width, mut seen) = (0usize, 0usize, 0.0f32, 0.0f32);
+    let fits = |width: f32| Lu::from_f32_ceil(width) <= room;
+    for segment in segments(shaped, true, false, false) {
+        if !segment.space && end > start && !fits(width + segment.width) {
+            lines.push((start, end, seen));
+            (start, width) = (segment.glyphs.0, 0.0);
+        }
+        if !segment.space && !fits(width + segment.width) {
+            for index in segment.glyphs.0..segment.glyphs.1 {
+                let advance = shaped.glyphs[index].advance;
+                if index > start && !fits(width + advance) {
+                    lines.push((start, index, width));
+                    (start, width) = (index, 0.0);
+                }
+                width += advance;
+            }
+        } else {
+            width += segment.width;
+        }
+        end = segment.glyphs.1;
+        if !segment.space {
+            seen = width;
+        }
+    }
+    lines.push((start, end.max(start), seen.min(width)));
+    lines
 }

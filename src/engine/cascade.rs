@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use super::style::{ComputedStyle, Cx, Display, Float, LineHeight, Position, expand_shorthand};
 use crate::css::{self, Declaration, Media, PseudoElement, Specificity, Stylesheet};
-use crate::dom::{Changes, Document, Element, NodeId};
+use crate::dom::{Changes, Document, Element, NodeId, State};
 use crate::values::{Token, Units, tokenize};
 
 /// The built-in stylesheet, modelled on Chrome's.
@@ -20,7 +20,7 @@ ul, ol, dl, dt, dd, form, center, blockquote, pre, hr, address, figure, figcapti
 details, summary, hgroup, search, menu, legend, optgroup, dir, listing, xmp, plaintext { display: block }
 li { display: list-item }
 head, base, link, meta, script, style, title, template, datalist, option, area, param,
-source, track, dialog:not([open]), iframe, video, audio, object, embed, noscript, [hidden] { display: none }
+source, track, dialog:not([open]), video, audio, object, embed, noscript, [hidden] { display: none }
 body { margin: 8px }
 p, dl, ul, ol, menu, pre, figure, dir, listing, xmp { margin: 1em 0 }
 blockquote, figure { margin: 1em 40px }
@@ -54,15 +54,22 @@ table { display: table; border-spacing: 2px; border-color: gray; box-sizing: bor
 thead, tbody, tfoot { display: table-row-group; vertical-align: middle }
 tr { display: table-row }
 td, th { display: table-cell; padding: 1px; vertical-align: middle }
-th { text-align: center }
+th { text-align: -wavelength-heading }
 caption { display: table-caption; text-align: center }
-img, canvas { display: inline-block }
+img, canvas, iframe { display: inline-block }
+iframe { border: 2px inset; border-color: #9a9a9a #eee #eee #9a9a9a }
+iframe[frameborder='0'] { border: 0 }
 svg { display: inline-block; overflow: hidden }
 slot { display: contents }
 input, textarea, select, button { display: inline-block; font-size: 13.333px; font-weight: normal;
   font-style: normal; color: #000; line-height: normal; text-align: start; text-indent: 0;
   text-transform: none; letter-spacing: normal; word-spacing: normal; font-family: Arial, system-ui }
 input, select { white-space: nowrap }
+a[href], area[href] { cursor: pointer }
+select, button, label, summary { cursor: default }
+input, textarea { cursor: text }
+input[type=checkbox i], input[type=radio i], input[type=range i], input[type=file i], input[type=image i],
+input[type=submit i], input[type=button i], input[type=reset i], input[type=color i] { cursor: default }
 input, textarea, select { background-color: #fff; border: 2px -wavelength-control #767676; padding: 1px 2px }
 select { border-width: 1px; padding: 0 }
 textarea { border-width: 1px }
@@ -77,8 +84,25 @@ textarea { white-space: pre-wrap; overflow-wrap: break-word; font-family: monosp
 button, input[type=submit i], input[type=button i], input[type=reset i] {
   background-color: #efefef; border: 2px -wavelength-control #767676; padding: 1px 6px; text-align: center;
   box-sizing: border-box }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove #c0c0c0; min-width: min-content }
+legend { padding: 0 2px; width: fit-content }
+input[type=date i], input[type=time i], input[type=datetime-local i], input[type=month i], input[type=week i] {
+  font-family: monospace; cursor: default }
+input[type=file i] { background-color: transparent; border: 0; padding: 0; cursor: default }
+input[type=color i] { width: 50px; height: 27px; padding: 1px 2px; border: 1px solid #767676; border-radius: 0;
+  background-color: #efefef; box-sizing: border-box; cursor: default }
+:focus-visible { outline: auto 1px rgb(0, 95, 204) }
+a:any-link:focus-visible { outline-offset: 1px }
+input[type=checkbox i]:focus-visible, input[type=radio i]:focus-visible { outline-offset: 2px }
 input[type=hidden i] { display: none }
 summary { display: list-item; list-style-type: none }
+input:disabled, textarea:disabled { color: #545454; background-color: rgba(239, 239, 239, 0.3);
+  border-color: rgba(118, 118, 118, 0.3); cursor: default }
+select:disabled { color: gray; border-color: rgba(118, 118, 118, 0.3); opacity: 0.7 }
+button:disabled, input[type=submit i]:disabled, input[type=button i]:disabled, input[type=reset i]:disabled {
+  color: rgba(16, 16, 16, 0.3); background-color: rgba(239, 239, 239, 0.3); border-color: rgba(118, 118, 118, 0.3) }
+input[type=checkbox i]:disabled, input[type=radio i]:disabled, input[type=range i]:disabled,
+input[type=file i]:disabled, input[type=image i]:disabled { background-color: transparent }
 ::placeholder { color: #757575 }
 ";
 
@@ -173,7 +197,13 @@ pub struct StyleTree {
     pub placeholders: HashMap<NodeId, Rc<ComputedStyle>>,
     /// The custom properties each node passes on to its children.
     variables: Vec<Rc<Variables>>,
+    /// How many nodes each one is inside.
+    depths: Vec<u32>,
 }
+
+/// Elements further inside others have no boxes, because laying boxes out takes stack. Parsed
+/// pages are never that deep.
+const DEEPEST: u32 = 600;
 
 /// What a style update changed.
 #[derive(Debug, Clone, Default)]
@@ -208,6 +238,12 @@ pub struct StyleEngine {
     viewport: (f32, f32),
     /// What to look at when siblings change, or `None` to look at everything around them.
     unstable: Option<Vec<css::Unstable>>,
+    /// The elements whose hovering, pressing or focus selectors ask about.
+    stateful: Vec<(State, css::Selector)>,
+    /// Whether selectors ask what is inside or behind an element, with `:has()`.
+    looks_ahead: bool,
+    /// The addresses of imported stylesheets that have not arrived.
+    missing: Vec<String>,
     /// The styles of each shadow root.
     scopes: HashMap<NodeId, Rc<Scope>>,
 }
@@ -237,16 +273,44 @@ fn add_unstable(unstable: &mut Option<Vec<css::Unstable>>, sheet: &Stylesheet) {
     }
 }
 
+/// Adds the elements whose hovering, pressing or focus a stylesheet's selectors ask about.
+fn add_stateful(stateful: &mut Vec<(State, css::Selector)>, sheet: &Stylesheet) {
+    for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+        for part in selector.stateful_parts() {
+            if !stateful.contains(&part) {
+                stateful.push(part);
+            }
+        }
+    }
+}
+
+/// Whether a stylesheet's selectors ask what is inside or behind an element.
+fn looks_ahead(sheet: &Stylesheet) -> bool {
+    let mut selectors = sheet.rules.iter().flat_map(|rule| &rule.selectors);
+    selectors.any(css::Selector::looks_ahead)
+}
+
 /// The text of the `style` and `link` elements in a tree, and of the sheets it adopted, in order.
 fn sheet_texts<'a>(
     doc: &'a Document,
     root: NodeId,
     linked: &'a HashMap<NodeId, String>,
     media: Media,
+    missing: &mut Vec<String>,
 ) -> Vec<Cow<'a, str>> {
+    let mut expand = |text: Cow<'a, str>, base: Option<&str>| match css::expand_imports(
+        &text,
+        base,
+        doc.imports(),
+        missing,
+    ) {
+        Some(expanded) => Cow::Owned(expanded),
+        None => text,
+    };
     let mut texts = Vec::new();
     for id in doc.subtree(root) {
         if let Some(text) = linked.get(&id) {
+            let text = doc.changed_sheet(id).unwrap_or(text);
             let applies = doc.element(id).is_none_or(|link| {
                 let media = link.attribute("media").is_none_or(|m| media.matches(m));
                 let alternate = link.attribute("rel").is_some_and(|rel| {
@@ -256,14 +320,20 @@ fn sheet_texts<'a>(
                 media && !alternate && link.attribute("disabled").is_none()
             });
             if applies {
-                texts.push(Cow::Borrowed(text.as_str()));
+                texts.push(expand(Cow::Borrowed(text), None));
             }
         } else if let Some(element) = doc.element(id).filter(|e| e.name == "style")
             && element
                 .attribute("media")
                 .is_none_or(|query| media.matches(query))
         {
-            texts.push(Cow::Owned(doc.text_content(id)));
+            let base = doc.address();
+            let base = base.map(|address| crate::page::document_base(doc, address));
+            let text = match doc.changed_sheet(id) {
+                Some(text) => Cow::Borrowed(text),
+                None => Cow::Owned(doc.text_content(id)),
+            };
+            texts.push(expand(text, base.as_deref()));
         }
     }
     let adopted = doc.adopted_stylesheets(root);
@@ -289,7 +359,8 @@ impl StyleEngine {
         };
         let user_agent = css::parse(USER_AGENT_CSS, media);
         let mut author = Stylesheet::default();
-        for text in sheet_texts(doc, doc.root(), linked, media) {
+        let mut missing = Vec::new();
+        for text in sheet_texts(doc, doc.root(), linked, media, &mut missing) {
             css::parse_into(&mut author, &text, media);
         }
         let registered = author
@@ -306,12 +377,19 @@ impl StyleEngine {
         let mut unstable = Some(Vec::new());
         add_unstable(&mut unstable, &user_agent);
         add_unstable(&mut unstable, &author);
+        let looks_ahead = looks_ahead(&author);
+        let mut stateful = Vec::new();
+        add_stateful(&mut stateful, &user_agent);
+        add_stateful(&mut stateful, &author);
         let mut engine = Self {
             sheets: [user_agent, author],
             indexes,
             registered,
             viewport,
             unstable,
+            stateful,
+            looks_ahead,
+            missing,
             scopes: HashMap::new(),
         };
         engine.read_scopes(doc, linked, &doc.shadow_roots());
@@ -330,7 +408,7 @@ impl StyleEngine {
             height: self.viewport.1,
         };
         for &root in roots {
-            let text = sheet_texts(doc, root, linked, media).join("\n");
+            let text = sheet_texts(doc, root, linked, media, &mut self.missing).join("\n");
             let known = self.scopes.values().find(|scope| scope.text == text);
             let scope = known.map(Rc::clone).unwrap_or_else(|| {
                 let sheet = css::parse(&text, media);
@@ -342,6 +420,8 @@ impl StyleEngine {
             });
             if !self.scopes.values().any(|known| Rc::ptr_eq(known, &scope)) {
                 add_unstable(&mut self.unstable, &scope.sheet);
+                add_stateful(&mut self.stateful, &scope.sheet);
+                self.looks_ahead |= looks_ahead(&scope.sheet);
             }
             self.scopes.insert(root, scope);
         }
@@ -350,6 +430,10 @@ impl StyleEngine {
 
     /// The nodes whose styles, and whose descendants' styles, may no longer hold.
     pub fn affected(&self, doc: &Document, changes: &Changes) -> Vec<NodeId> {
+        // What an element has in it can decide about it and everything around.
+        if self.looks_ahead && !changes.is_empty() {
+            return vec![doc.root()];
+        }
         let mut affected = changes.restyle.clone();
         let later = |id: NodeId| {
             doc.node(id)
@@ -385,6 +469,20 @@ impl StyleEngine {
         affected.sort_by_key(|id| id.0);
         affected.dedup();
         affected
+    }
+
+    /// The addresses of imported stylesheets that have not arrived.
+    pub fn wanted_imports(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// Whether selectors ask if an element is hovered, pressed or has focus.
+    pub fn asks_state(&self, doc: &Document, state: State, node: NodeId) -> bool {
+        if self.looks_ahead {
+            return true;
+        }
+        let mut parts = self.stateful.iter().filter(|(asked, _)| *asked == state);
+        parts.any(|(_, part)| part.matches(doc, node))
     }
 
     /// The style a list of declarations makes of the initial one, as for text on a canvas.
@@ -450,7 +548,9 @@ impl StyleEngine {
             styles,
             placeholders,
             variables: inherited_variables,
+            depths,
         } = tree;
+        depths.resize(doc.len(), 0);
         let known = styles.len();
         styles.resize_with(doc.len(), || Rc::clone(&root_parent));
         inherited_variables.resize_with(doc.len(), || Rc::clone(&empty));
@@ -487,6 +587,8 @@ impl StyleEngine {
                 || Rc::clone(&empty),
                 |p| Rc::clone(&inherited_variables[p.0]),
             );
+            let depth = parent_id.map_or(0, |p| depths[p.0].saturating_add(1));
+            depths[id.0] = depth;
             let Some(element) = doc.element(id) else {
                 // Text nodes and the document share one inherited style with their siblings.
                 let style = ComputedStyle::inherit(&parent);
@@ -543,6 +645,9 @@ impl StyleEngine {
                 || style.float != Float::None
             {
                 style.display = style.display.blockified();
+            }
+            if depth > DEEPEST {
+                style.display = Display::None;
             }
             if style.position == Position::Static {
                 style.z_index = style.z_index.filter(|_| item_of_flex_or_grid);
@@ -968,6 +1073,13 @@ impl StyleEngine {
                 apply_one(&mut style, name, tokens, units);
             }
         }
+        if style.text_align == super::style::TextAlign::Heading {
+            style.text_align = match parent.text_align {
+                super::style::TextAlign::Start => super::style::TextAlign::Center,
+                other => other,
+            };
+        }
+        style.clamp_lines();
         style.decorate();
         style
     }
@@ -1126,7 +1238,10 @@ pub fn presentational_hints(
             hints.push((property, value.to_owned()));
         }
     }
-    if matches!(name, "img" | "table" | "td" | "th" | "hr" | "svg" | "video") {
+    if matches!(
+        name,
+        "img" | "table" | "td" | "th" | "hr" | "svg" | "video" | "iframe"
+    ) {
         for property in ["width", "height"] {
             if let Some(value) = element.attribute(property).and_then(dimension) {
                 hints.push((property, value));

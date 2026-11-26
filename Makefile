@@ -9,6 +9,8 @@ VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 # are only built in on macOS. Override with `make build FEATURES=--features=window`.
 ifeq ($(shell uname),Darwin)
 FEATURES := --features window,js
+LISTENER := target/release/wavelength-listen
+DRAWER   := target/release/wavelength-pdf
 endif
 
 # The macOS app bundle. Override APP_DIR to install somewhere else,
@@ -30,15 +32,40 @@ else
 build: binary
 endif
 
-binary: ## Build only the optimised binary at target/release/wavelength
+binary: $(LISTENER) $(DRAWER) ## Build only the optimised binary at target/release/wavelength
 	cargo build --release --locked $(FEATURES)
+
+# What listens to the microphone for pages that take speech. It is a program of its
+# own because it needs Apple's frameworks. Without a Swift compiler it is left out.
+target/release/wavelength-listen: macos/listen.swift macos/listen.plist
+	@mkdir -p target/release
+	@if command -v swiftc >/dev/null 2>&1; then \
+		swiftc -O -o $@ macos/listen.swift -Xlinker -sectcreate -Xlinker __TEXT \
+			-Xlinker __info_plist -Xlinker macos/listen.plist && \
+		codesign --force --sign - $@; \
+	else \
+		echo "no Swift compiler: pages will not be able to take speech"; \
+	fi
+
+# What draws PDFs, with Apple's PDFKit. Without a Swift compiler it is left out, too.
+target/release/wavelength-pdf: macos/pdf.swift
+	@mkdir -p target/release
+	@if command -v swiftc >/dev/null 2>&1; then \
+		swiftc -O -o $@ macos/pdf.swift && codesign --force --sign - $@; \
+	else \
+		echo "no Swift compiler: PDFs will not be shown"; \
+	fi
 
 app: binary ## Assemble the macOS app bundle at target/Wavelength.app
 	rm -rf target/$(APP_NAME)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	sed 's/__VERSION__/$(VERSION)/g' macos/Info.plist > $(APP)/Contents/Info.plist
 	cp macos/launcher $(BIN) $(APP)/Contents/MacOS/
+	@if [ -f $(LISTENER) ]; then cp $(LISTENER) $(APP)/Contents/MacOS/; fi
+	@if [ -f $(DRAWER) ]; then cp $(DRAWER) $(APP)/Contents/MacOS/; fi
 	cp macos/icon.icns $(APP)/Contents/Resources/icon.icns
+	@# Signed without an identity, which is enough for the system to remember what it may use.
+	codesign --force --deep --sign - $(APP)
 
 install: app ## Copy Wavelength.app into APP_DIR (default: /Applications)
 	@test -d "$(APP_DIR)" || { echo "APP_DIR does not exist: $(APP_DIR)"; exit 1; }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use super::tls;
-use crate::net::USER_AGENT;
+use crate::net::user_agent;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest message accepted, in bytes.
@@ -222,8 +222,9 @@ fn run(
     } else {
         format!("{host}:{port}")
     };
+    let agent = user_agent();
     let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {USER_AGENT}\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {agent}\r\n\
          Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {key}\r\n"
     );

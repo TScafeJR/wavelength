@@ -1,10 +1,12 @@
 //! Inline SVG: shapes and paths drawn from the DOM subtree of an `svg` element.
 
+use std::rc::Rc;
+
 use super::canvas::{Brush, Paint as Shade};
 use super::layout::{BoxFragment, LRect};
 use super::paint::{Painter, Scene};
 use super::raster::{FillRule, Path, Transform};
-use super::style::{Display, Paint};
+use super::style::{ComputedStyle, Display, Paint};
 use crate::dom::{Document, NodeData, NodeId};
 use crate::sfnt::PathCommand;
 use crate::values::{CssColor, Rgba};
@@ -386,12 +388,14 @@ pub(crate) fn paint_svg(painter: &mut Painter<'_>, frag: &BoxFragment) {
         return;
     }
     let mut viewport = Transform::translate(x0 as f32, y0 as f32);
+    painter.drawing = (width, height);
     if let Some(view_box) = element.attribute("viewbox") {
         let values = numbers(view_box);
         if let [min_x, min_y, box_w, box_h] = values[..]
             && box_w > 0.0
             && box_h > 0.0
         {
+            painter.drawing = (box_w, box_h);
             let none = element
                 .attribute("preserveaspectratio")
                 .is_some_and(|value| value.trim() == "none");
@@ -417,6 +421,27 @@ pub(crate) fn paint_svg(painter: &mut Painter<'_>, frag: &BoxFragment) {
     painter.set_transform(outer);
 }
 
+/// A style with what it has from one place replaced by what is passed on at another.
+fn inherited(
+    own: &ComputedStyle,
+    (from, to): &(Rc<ComputedStyle>, Rc<ComputedStyle>),
+) -> ComputedStyle {
+    let mut style = own.clone();
+    if own.color == from.color {
+        style.color = to.color;
+    }
+    if own.fill == from.fill {
+        style.fill = to.fill.clone();
+    }
+    if own.stroke == from.stroke {
+        style.stroke = to.stroke.clone();
+    }
+    if own.stroke_width == from.stroke_width {
+        style.stroke_width = to.stroke_width;
+    }
+    style
+}
+
 /// How deep references and groups may go into each other.
 const MAX_DEPTH: usize = 64;
 
@@ -434,7 +459,9 @@ fn paint_node(
     let Some(element) = scene.doc.element(node) else {
         return;
     };
-    let style = &scene.tree.styles[node.index()];
+    let own = &scene.tree.styles[node.index()];
+    let changed = painter.used.as_ref().map(|used| inherited(own, used));
+    let style = changed.as_ref().unwrap_or(own);
     if style.display == Display::None {
         return;
     }
@@ -479,16 +506,32 @@ fn paint_node(
                 return;
             };
             let place = transform.then_inner(&Transform::translate(number("x"), number("y")));
+            // What it shows inherits from here, not from where it is.
+            let from = scene.doc.parent_or_host(target).unwrap_or(target);
+            let passed = (
+                Rc::clone(&scene.tree.styles[from.index()]),
+                painter.used.as_ref().map_or_else(
+                    || Rc::clone(&scene.tree.styles[node.index()]),
+                    |used| Rc::new(inherited(&scene.tree.styles[node.index()], used)),
+                ),
+            );
+            let before = painter.used.replace(passed);
             let whole = scene
                 .doc
                 .element(target)
                 .is_some_and(|element| matches!(element.name.as_str(), "symbol" | "svg"));
             if whole {
-                let size = (number("width"), number("height"));
+                // Without a size, it fills the drawing.
+                let or = |given: f32, all: f32| if given > 0.0 { given } else { all };
+                let size = (
+                    or(number("width"), painter.drawing.0),
+                    or(number("height"), painter.drawing.1),
+                );
                 paint_inside(painter, target, &place, size, opacity, depth);
             } else {
                 paint_node(painter, target, &place, opacity, depth + 1);
             }
+            painter.used = before;
             return;
         }
         "text" => {

@@ -180,7 +180,7 @@
     }
     return null;
   };
-  const HANDLED = 'abort blur change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop error focus focusin focusout input invalid keydown keypress keyup load loadend loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend select submit toggle touchcancel touchend touchmove touchstart transitionend animationend animationstart wheel'.split(' ');
+  const HANDLED = 'abort blur change click close contextmenu copy cut dblclick drag dragend dragenter dragleave dragover dragstart drop error focus focusin focusout input invalid keydown keypress keyup load loadend loadstart mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress reset resize scroll scrollend select submit toggle transitionend animationend animationstart wheel'.split(' ');
   const addHandlers = (proto, names, owner = (self) => self) => {
     for (const type of names) Object.defineProperty(proto, 'on' + type, {
       configurable: true, enumerable: true,
@@ -417,8 +417,8 @@
     set innerHTML(v) { Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML').set.call(this, v); }
     setHTMLUnsafe(v) { this.innerHTML = v; } getHTML() { return this.innerHTML; }
     get activeElement() { let e = document.deepActive(); while (e && e.getRootNode() !== this) { const root = e.getRootNode(); e = root instanceof ShadowRoot ? root.host : null; } return e; }
-    get styleSheets() { return []; } get fullscreenElement() { return null; } get pointerLockElement() { return null; }
-    elementFromPoint() { return null; } elementsFromPoint() { return []; } getSelection() { return selectionObject; } getAnimations() { return []; }
+    get styleSheets() { return allSheets(this); } get fullscreenElement() { return null; } get pointerLockElement() { return null; }
+    elementFromPoint(x, y) { return pointed(x, y, this); } elementsFromPoint(x, y) { const e = pointed(x, y, this); return e ? [e] : []; } getSelection() { return selectionObject; } getAnimations() { return []; }
     get adoptedStyleSheets() { return adoptedList(this); } set adoptedStyleSheets(v) { adoptSheets(this, v); }
   }
 
@@ -434,16 +434,80 @@
     const next = [...sheets]; if (next.some((s) => !(s instanceof CSSStyleSheet))) throw new TypeError('not a CSSStyleSheet');
     const list = adoptedList(root); list.length = 0; list.push(...next); pushSheets(root);
   };
-  class CSSStyleSheet {
-    constructor() { define(this, '_rules', []); this.disabled = false; this.media = { mediaText: '' }; this.ownerNode = null; this.href = null; this.type = 'text/css'; }
-    _text() { return this._rules.map((r) => r.cssText).join('\n'); }
-    _changed() { for (const [root, list] of adopted) if (list.includes(this)) pushSheets(root); }
-    replaceSync(text) { this._rules.splice(0, Infinity, ...(String(text).trim() ? [{ cssText: String(text), parentStyleSheet: this }] : [])); this._changed(); }
-    replace(text) { this.replaceSync(text); return Promise.resolve(this); }
-    insertRule(rule, index = 0) { this._rules.splice(index, 0, { cssText: String(rule), parentStyleSheet: this }); this._changed(); return index; }
-    deleteRule(index) { this._rules.splice(index, 1); this._changed(); }
-    get cssRules() { return this._rules.slice(); } get rules() { return this.cssRules; }
+  // The rules of a stylesheet, as what comes before a block and the block, or null without one.
+  const splitRules = (css) => {
+    const list = []; let start = 0, open = -1, depth = 0, round = 0;
+    for (let i = 0; i < css.length; i++) {
+      const c = css[i];
+      if (c === '\\') i++;
+      else if (c === '/' && css[i + 1] === '*') { const end = css.indexOf('*/', i + 2), stop = end < 0 ? css.length : end + 2; css = css.slice(0, i) + ' ' + css.slice(stop); }
+      else if (c === '"' || c === "'") { for (i++; i < css.length && css[i] !== c; i++) if (css[i] === '\\') i++; }
+      else if (c === '(') round++; else if (c === ')') round = Math.max(0, round - 1);
+      else if (c === '{') { if (!depth++) open = i; }
+      else if (c === '}') { if (!depth) start = i + 1; else if (!--depth) { list.push([css.slice(start, open).trim(), css.slice(open + 1, i).trim()]); start = i + 1; round = 0; } }
+      else if (c === ';' && !depth && !round) { const text = css.slice(start, i).trim(); if (text) list.push([text, null]); start = i + 1; }
+    }
+    if (depth) list.push([css.slice(start, open).trim(), css.slice(open + 1).trim()]); else if (css.slice(start).trim().startsWith('@import')) list.push([css.slice(start).trim(), null]);
+    return list;
+  };
+  const ruleList = (rules) => { const list = rules.slice(); list.item = (i) => list[i] || null; return list; };
+  const ruleStyle = (rule) => { const target = new CSSStyleDeclaration(); define(target, '_read', () => parseStyle(rule._block)); define(target, '_write', (map) => { rule._block = [...map].map(([n, [v, p]]) => `${n}: ${v}${p ? ' !' + p : ''};`).join(' '); rule._changed(); }); define(target, '_rule', rule); return styleProxy(target); };
+  class CSSRule {
+    constructor(sheet, parent, prelude, block) { define(this, '_prelude', prelude); define(this, '_block', block); this.parentStyleSheet = sheet; this.parentRule = parent; }
+    _changed() { if (this.parentStyleSheet) this.parentStyleSheet._changed(); }
+    get cssText() { return this._block === null ? this._prelude + ';' : `${this._prelude} { ${this._block} }`; } set cssText(_) { }
+    get type() { return 0; }
   }
+  Object.assign(CSSRule, { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, SUPPORTS_RULE: 12 });
+  class CSSStyleRule extends CSSRule { get type() { return 1; } get selectorText() { return this._prelude; } set selectorText(v) { define(this, '_prelude', String(v)); this._changed(); } get style() { return this._style || (define(this, '_style', ruleStyle(this)), this._style); } set style(v) { this.style.cssText = v; } get cssRules() { return ruleList([]); } }
+  class CSSFontFaceRule extends CSSRule { get type() { return 5; } get style() { return this._style || (define(this, '_style', ruleStyle(this)), this._style); } }
+  class CSSKeyframeRule extends CSSRule { get type() { return 8; } get keyText() { return this._prelude; } get style() { return this._style || (define(this, '_style', ruleStyle(this)), this._style); } }
+  class CSSImportRule extends CSSRule { get type() { return 3; } get href() { const m = /(?:url\(\s*)?["']?([^"')\s]+)/.exec(this._prelude.slice(7)); return m ? m[1] : ''; } get media() { return { mediaText: '' }; } get styleSheet() { return null; } }
+  class CSSGroupingRule extends CSSRule {
+    get _list() { if (!this._rules) define(this, '_rules', parseRules(this._block || '', this.parentStyleSheet, this)); return this._rules; }
+    get cssRules() { return ruleList(this._list); }
+    get cssText() { return this._rules ? `${this._prelude} { ${this._rules.map((r) => r.cssText).join(' ')} }` : super.cssText; }
+    insertRule(text, index = 0) { insertInto(this._list, text, index, this.parentStyleSheet, this); this._changed(); return index; } deleteRule(index) { deleteFrom(this._list, index); this._changed(); }
+    get conditionText() { return this._prelude.replace(/^@[\w-]+\s*/, ''); }
+  }
+  class CSSMediaRule extends CSSGroupingRule { get type() { return 4; } get media() { return { mediaText: this.conditionText, length: 1, item: () => this.conditionText, toString: () => this.conditionText }; } }
+  class CSSSupportsRule extends CSSGroupingRule { get type() { return 12; } } class CSSContainerRule extends CSSGroupingRule { } class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this.conditionText; } } class CSSLayerStatementRule extends CSSRule { }
+  class CSSKeyframesRule extends CSSGroupingRule { get type() { return 7; } get name() { return this.conditionText; } appendRule(text) { insertInto(this._list, text, this._list.length, this.parentStyleSheet, this); this._changed(); } findRule(key) { return this._list.find((r) => r.keyText === key) || null; } }
+  const makeRule = (sheet, parent, prelude, block) => {
+    const at = /^@([\w-]+)/.exec(prelude), name = at && at[1].toLowerCase().replace(/^-\w+-/, '');
+    const Kind = !at ? (parent instanceof CSSKeyframesRule ? CSSKeyframeRule : CSSStyleRule) : block === null ? ({ import: CSSImportRule, layer: CSSLayerStatementRule }[name] || CSSRule) : ({ media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, layer: CSSLayerBlockRule, keyframes: CSSKeyframesRule, 'font-face': CSSFontFaceRule }[name] || CSSRule);
+    return new Kind(sheet, parent, prelude, block);
+  };
+  const parseRules = (text, sheet, parent) => splitRules(text).filter(([p, b]) => p && (b !== null || p[0] === '@')).map(([p, b]) => makeRule(sheet, parent, p, b));
+  const insertInto = (list, text, index, sheet, parent) => {
+    const rules = parseRules(String(text), sheet, parent); if (!rules.length) throw new DOMException(`Failed to parse the rule '${text}'.`, 'SyntaxError');
+    if (index > list.length || index < 0) throw new DOMException('The index is not in the list.', 'IndexSizeError'); list.splice(index, 0, rules[0]); return rules[0];
+  };
+  const deleteFrom = (list, index) => { if (index >= list.length || index < 0) throw new DOMException('The index is not in the list.', 'IndexSizeError'); list.splice(index, 1); };
+  class CSSStyleSheet {
+    constructor(options = {}) { define(this, '_rules', []); define(this, '_off', !!options.disabled); define(this, '_mediaText', typeof options.media === 'string' ? options.media : ''); this.ownerNode = null; this.ownerRule = null; this.parentStyleSheet = null; this.href = null; this.title = null; this.type = 'text/css'; }
+    get media() { const sheet = this; return { get mediaText() { return sheet.ownerNode ? sheet.ownerNode.getAttribute('media') || '' : sheet._mediaText; }, set mediaText(v) { if (sheet.ownerNode) sheet.ownerNode.setAttribute('media', v); else { define(sheet, '_mediaText', v); sheet._changed(); } }, get length() { return this.mediaText ? 1 : 0; }, item() { return this.mediaText; }, toString() { return this.mediaText; } }; }
+    get disabled() { return this._off; } set disabled(v) { if (this._off !== !!v) { define(this, '_off', !!v); this._changed(); } }
+    _text() { const text = this._rules.map((r) => r.cssText).join('\n'); return this._mediaText && !this.ownerNode ? `@media ${this._mediaText} { ${text} }` : text; }
+    _changed() { if (this.ownerNode) { if (this.ownerNode.isConnected) native.setSheet(this.ownerNode[ID], this._off ? '' : this._text()); } else for (const [root, list] of adopted) if (list.includes(this)) pushSheets(root); }
+    replaceSync(text) { this._rules.splice(0, Infinity, ...parseRules(String(text), this, null)); this._changed(); }
+    replace(text) { this.replaceSync(text); return Promise.resolve(this); }
+    insertRule(text, index = 0) { const rule = insertInto(this._rules, text, index, this, null); if (this.ownerNode && !this._off && index === this._rules.length - 1 && this.ownerNode.isConnected) native.appendSheet(this.ownerNode[ID], rule.cssText); else this._changed(); return index; }
+    deleteRule(index) { deleteFrom(this._rules, index); this._changed(); }
+    addRule(selector, style, index = this._rules.length) { this.insertRule(`${selector} { ${style} }`, index); return -1; } removeRule(index = 0) { this.deleteRule(index); }
+    get cssRules() { return ruleList(this._rules); } get rules() { return this.cssRules; }
+  }
+  // The stylesheet of a `style` or `link` element, read again when what it says has changed.
+  const ownSheets = new WeakMap();
+  const ownSheet = (node) => {
+    if (!node.isConnected) return null;
+    const link = node.localName === 'link'; if (link && !(node.rel || '').toLowerCase().split(/\s+/).includes('stylesheet')) return null;
+    const source = native.sheetText(node[ID]); if (source === null || source === undefined) return null;
+    let sheet = ownSheets.get(node); if (sheet && sheet._source === source) return sheet;
+    sheet = new CSSStyleSheet(); sheet.ownerNode = node; sheet.href = link ? node.href : null; define(sheet, '_source', source); sheet._rules.push(...parseRules(source, sheet, null));
+    ownSheets.set(node, sheet); return sheet;
+  };
+  const allSheets = (root) => { const list = []; for (const n of root.querySelectorAll('style, link[rel~="stylesheet" i]')) { const s = ownSheet(n); if (s) list.push(s); } list.item = (i) => list[i] || null; return list; };
   class DOMTokenList {
     constructor(element, attribute) { define(this, '_e', element); define(this, '_a', attribute); }
     get _list() { return [...new Set((this._e.getAttribute(this._a) || '').split(/\s+/).filter(Boolean))]; }
@@ -499,7 +563,7 @@
     get length() { return this._read().size; }
     get cssText() { return [...this._read()].map(([n, [v, p]]) => `${n}: ${v}${p ? ' !' + p : ''};`).join(' '); }
     set cssText(text) { this._write(parseStyle(String(text))); }
-    get parentRule() { return null; }
+    get parentRule() { return this._rule || null; }
   }
   const styleProxy = (target) => new Proxy(target, {
     get(t, name) { if (typeof name === 'symbol' || name in t) { const v = Reflect.get(t, name, t); return typeof v === 'function' ? v.bind(t) : v; } return /^\d+$/.test(name) ? t.item(+name) : t.getPropertyValue(kebab(name)); },
@@ -616,14 +680,29 @@
     get clientHeight() { if (this === document.documentElement) return native.viewport()[1]; const r = rectOf(this); return r ? Math.round(r[3] - computedPx(this, 'border-top-width') - computedPx(this, 'border-bottom-width')) : 0; }
     get clientTop() { return computedPx(this, 'border-top-width'); } get clientLeft() { return computedPx(this, 'border-left-width'); }
     get scrollWidth() { return this.clientWidth; }
-    get scrollHeight() { return this === document.documentElement || this === document.body ? Math.max(Math.round(native.contentHeight()), native.viewport()[1]) : this.clientHeight; }
-    get scrollTop() { return this === document.documentElement ? native.scroll()[1] : prop(this).scrollTop || 0; }
-    set scrollTop(v) { if (this === document.documentElement) global.scrollTo(0, v); else prop(this).scrollTop = +v || 0; }
+    get scrollHeight() { if (this === document.documentElement || this === document.body) return Math.max(Math.round(native.contentHeight()), native.viewport()[1]); const s = native.elementScroll(this[ID]); return s ? Math.round(s[2]) : this.clientHeight; }
+    get scrollTop() { if (this === document.documentElement) return native.scroll()[1]; const s = native.elementScroll(this[ID]); return s ? s[0] : prop(this).scrollTop || 0; }
+    set scrollTop(v) {
+      if (this === document.documentElement) return global.scrollTo(0, v);
+      const before = this.scrollTop, now = native.setElementScroll(this[ID], +v || 0);
+      if (now === null) prop(this).scrollTop = +v || 0; else if (now !== before) addTimer(hooks.elementScrolled, 0, false, [this[ID]]);
+    }
     get scrollLeft() { return prop(this).scrollLeft || 0; } set scrollLeft(v) { prop(this).scrollLeft = +v || 0; }
     scrollTo(x, y) { if (this === document.documentElement) global.scrollTo(x, y); else if (typeof x === 'object') { if (x.top !== undefined) this.scrollTop = x.top; } else this.scrollTop = y; }
     scroll(x, y) { this.scrollTo(x, y); }
     scrollBy(x, y) { const top = typeof x === 'object' ? x.top || 0 : y; this.scrollTop = this.scrollTop + top; }
-    scrollIntoView() { const r = rectOf(this); if (r) global.scrollTo(0, native.scroll()[1] + r[1]); }
+    scrollIntoView(how) {
+      // Each box around it that scrolls by itself is scrolled first, then the page.
+      const block = typeof how === 'object' && how ? how.block || 'start' : how === false ? 'end' : 'start';
+      const along = (r, top, height) => block === 'end' ? r[1] + r[3] - (top + height) : block === 'center' ? r[1] + r[3] / 2 - (top + height / 2)
+        : block === 'nearest' ? (r[1] < top ? r[1] - top : r[1] + r[3] > top + height ? r[1] + r[3] - (top + height) : 0) : r[1] - top;
+      for (let box = this.parentElement; box && box !== document.body && box !== document.documentElement; box = box.parentElement) {
+        const s = native.elementScroll(box[ID]); const r = rectOf(this), b = rectOf(box);
+        if (!s || s[2] <= s[1] || !r || !b) continue;
+        box.scrollTop = s[0] + along(r, b[1] + computedPx(box, 'border-top-width'), s[1]);
+      }
+      const r = rectOf(this); if (r) global.scrollTo(0, native.scroll()[1] + along(r, 0, native.viewport()[1]));
+    }
     checkVisibility() { return native.style(this[ID], 'display') !== 'none' && !!rectOf(this); }
     attachShadow(init) {
       if (!init || !/^(open|closed)$/.test(init.mode)) throw new TypeError('a mode of "open" or "closed" is needed');
@@ -683,7 +762,7 @@
     get contentEditable() { return this.getAttribute('contenteditable') || 'inherit'; } set contentEditable(v) { this.setAttribute('contenteditable', v); }
     focus() { moveFocus(this); }
     blur() { if (activeElement === this) moveFocus(null); }
-    click() { if (this.disabled || !activateClick(this, {})) return; const link = this.closest('a[href]'); if (link) go(link.href); }
+    click() { if (this.disabled || !activateClick(this, {})) return; const link = this.closest('a[href]'); if (link) followLink(link); }
     showPopover() { } hidePopover() { }
   }
   class ElementInternals {
@@ -732,7 +811,7 @@
   element('HTMLTableElement', 'table'); element('HTMLTableSectionElement', 'tbody thead tfoot'); element('HTMLTableRowElement', 'tr');
   element('HTMLTableCellElement', 'td th', '', '', 'colSpan rowSpan'); element('HTMLTableColElement', 'col colgroup'); element('HTMLTableCaptionElement', 'caption');
   element('HTMLTitleElement', 'title'); element('HTMLMetaElement', 'meta', 'name content media'); element('HTMLBaseElement', 'base');
-  element('HTMLStyleElement', 'style', 'media type'); element('HTMLDetailsElement', 'details', '', 'open'); element('HTMLPictureElement', 'picture');
+  Object.defineProperties(element('HTMLStyleElement', 'style', 'media type').prototype, { sheet: { get() { return ownSheet(this); } }, disabled: { get() { const s = ownSheet(this); return !!s && s.disabled; }, set(v) { const s = ownSheet(this); if (s) s.disabled = v; } } }); element('HTMLDetailsElement', 'details', '', 'open'); element('HTMLPictureElement', 'picture');
   element('HTMLFieldSetElement', 'fieldset', 'name', 'disabled'); element('HTMLLegendElement', 'legend'); element('HTMLOptGroupElement', 'optgroup', 'label', 'disabled');
   element('HTMLProgressElement', 'progress'); element('HTMLMeterElement', 'meter'); element('HTMLOutputElement', 'output'); element('HTMLDataListElement', 'datalist');
   element('HTMLQuoteElement', 'q blockquote'); element('HTMLModElement', 'ins del'); element('HTMLTimeElement', 'time', 'dateTime'); element('HTMLMapElement', 'map'); element('HTMLAreaElement', 'area');
@@ -755,8 +834,8 @@
   const Anchor = element('HTMLAnchorElement', 'a', 'target rel download hreflang type referrerPolicy'); urlProperty(Anchor, 'href');
   for (const part of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']) Object.defineProperty(Anchor.prototype, part, { get() { try { return new URL(this.href)[part]; } catch (_) { return ''; } } });
   Anchor.prototype.toString = function () { return this.href; };
-  const Link = element('HTMLLinkElement', 'link', 'rel type media as crossOrigin integrity', 'disabled'); urlProperty(Link, 'href');
-  Object.defineProperties(Link.prototype, { relList: { get() { return new DOMTokenList(this, 'rel'); } }, sheet: { get() { return prop(this).loaded ? { cssRules: [], ownerNode: this } : null; } } });
+  const Link = element('HTMLLinkElement', 'link', 'rel type media as crossOrigin integrity', 'disabled'); urlProperty(Link, 'href'); Object.defineProperty(Link.prototype, 'sheet', { get() { return ownSheet(this); } });
+  Object.defineProperties(Link.prototype, { relList: { get() { return new DOMTokenList(this, 'rel'); } } });
   const Script = element('HTMLScriptElement', 'script', 'type charset crossOrigin integrity', 'defer noModule'); urlProperty(Script, 'src');
   Object.defineProperties(Script.prototype, { text: { get() { return this.textContent; }, set(v) { this.textContent = v; } }, async: { get() { return this.hasAttribute('async') || !!prop(this).async; }, set(v) { prop(this).async = !!v; this.toggleAttribute('async', !!v); } } });
   define(Script, 'supports', (type) => type === 'classic' || type === 'module');
@@ -765,8 +844,8 @@
   for (const [name, index] of [['width', 2], ['height', 3]]) Object.defineProperty(Img.prototype, name, { get() { const r = rectOf(this); if (r) return Math.round(r[index]); const set = parseInt(this.getAttribute(name), 10); return set >= 0 ? set : index === 2 ? this.naturalWidth : this.naturalHeight; }, set(v) { this.setAttribute(name, v); } });
   Object.defineProperties(Img.prototype, { complete: { get() { const p = prop(this); return !this.getAttribute('src') || !!p.loaded || !!p.failed; } }, currentSrc: { get() { const s = native.pictureSource(this[ID]); try { return s ? new URL(s, document.baseURI).href : ''; } catch (_) { return s; } } } });
   Img.prototype.decode = function () { return Promise.resolve(); };
-  const IFrame = element('HTMLIFrameElement', 'iframe', 'name allow sandbox srcdoc loading'); urlProperty(IFrame, 'src');
-  Object.defineProperties(IFrame.prototype, { contentWindow: { get() { return null; } }, contentDocument: { get() { return null; } } });
+  const IFrame = element('HTMLIFrameElement', 'iframe', 'name allow sandbox srcdoc loading'); urlProperty(IFrame, 'src'); Object.defineProperties(IFrame.prototype, { contentWindow: { get() { return frameWindow(this); } }, contentDocument: { get() { const open = native.windowOf(this[ID]); return open ? open.document : null; } }, getSVGDocument: { value() { return null; } }, sandbox: { get() { return new DOMTokenList(this, 'sandbox'); }, set(v) { this.setAttribute('sandbox', v); } } });
+  
   const Media = element('HTMLMediaElement', '', 'preload crossOrigin', 'autoplay loop controls muted'); urlProperty(Media, 'src');
   Object.assign(Media.prototype, { play() { return Promise.reject(new DOMException('Media is not supported.', 'NotSupportedError')); }, pause() { }, load() { }, canPlayType() { return ''; } });
   element('HTMLVideoElement', 'video', 'poster', 'playsInline', '', Media); element('HTMLAudioElement', 'audio', '', '', '', Media);
@@ -894,6 +973,14 @@
   const webgl = () => webglLibrary || (webglLibrary = evaluate(native.library('webgl'))(evaluate(native.library('glsl'))(), { Event, DOMException, pixelsOf, warn: (text) => native.log(text), later: (f) => addTimer(f, 0, false, []) }));
   const showWebgl = (canvas) => { const core = prop(canvas).webgl; if (!core || !core.dirty) return; native.canvasWrite(canvas[ID], core.present(), core.screen.w, f64([0, 0, 0, 0, core.screen.w, core.screen.h])); };
   const showAll = () => { let any = false; for (const ref of contexts) { const canvas = ref.deref(); if (!canvas) { contexts.delete(ref); continue; } const core = prop(canvas).webgl; if (core && core.dirty) { showWebgl(canvas); core.dirty = false; core.afterPresent(); any = true; } } return any; };
+  // The element at a point of the viewport, as seen from a tree.
+  const pointed = (x, y, root) => {
+    const [w, h] = native.viewport(); if (!(x >= 0 && y >= 0 && x < w && y < h)) return null;
+    const id = native.elementAt(+x, +y); let n = id === null || id === undefined ? null : wrap(id); if (n && n.nodeType !== 1) n = n.parentElement || (n.parentNode instanceof ShadowRoot ? n.parentNode.host : null);
+    if (!n) return root === document ? document.documentElement : null;
+    for (let top = n.getRootNode(); top !== root && top instanceof ShadowRoot; top = n.getRootNode()) n = top.host;
+    return n;
+  };
   const isClean = (img) => { const p = prop(img); if (p.clean !== undefined) return p.clean; try { const url = new URL(img.src); return /^(data|blob):$/.test(url.protocol) || url.origin === location.origin && url.origin !== 'null'; } catch (_) { return false; } };
   const DEFAULTS = () => ({ t: [1, 0, 0, 1, 0, 0], clip: 0, fill: '#000000', stroke: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, dash: [], dashOffset: 0, font: '10px sans-serif', align: 'start', baseline: 'alphabetic', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px', fontKerning: 'auto', alpha: 1, op: 'source-over', shadowColor: 'rgba(0, 0, 0, 0)', shadowBlur: 0, shadowX: 0, shadowY: 0, smooth: true, quality: 'low', filter: 'none' });
   const OPERATIONS = 'source-over source-in source-out source-atop destination-over destination-in destination-out destination-atop lighter copy xor multiply screen overlay darken lighten color-dodge color-burn hard-light soft-light difference exclusion'.split(' ');
@@ -1042,24 +1129,31 @@
     type: { configurable: true, enumerable: true, get() { return (this.getAttribute('type') || 'text').toLowerCase(); }, set(v) { this.setAttribute('type', v); } },
     value: {
       configurable: true, enumerable: true,
-      get() { if (/^(checkbox|radio)$/.test(this.type)) return this.getAttribute('value') ?? 'on'; if (/^(hidden|submit|button|reset|image)$/.test(this.type)) return this.getAttribute('value') ?? ''; return native.value(this[ID]); },
-      set(v) { v = v === null || v === undefined ? '' : String(v); if (/^(checkbox|radio|hidden|submit|button|reset|image)$/.test(this.type)) this.setAttribute('value', v); else native.setValue(this[ID], v); },
+      get() { if (this.type === 'file') { const f = this.files[0]; return f ? 'C:\\fakepath\\' + f.name : ''; } if (/^(checkbox|radio)$/.test(this.type)) return this.getAttribute('value') ?? 'on'; if (/^(hidden|submit|button|reset|image)$/.test(this.type)) return this.getAttribute('value') ?? ''; return native.value(this[ID]); },
+      set(v) { v = v === null || v === undefined ? '' : String(v); if (this.type === 'file') { if (v === '') { prop(this).files = new FileList([]); native.setValue(this[ID], ''); } return; } if (/^(checkbox|radio|hidden|submit|button|reset|image)$/.test(this.type)) this.setAttribute('value', v); else native.setValue(this[ID], v); },
     },
     checked: {
       configurable: true, enumerable: true, get() { const p = prop(this); return p.checked === undefined ? this.hasAttribute('checked') : p.checked; },
-      set(v) { prop(this).checked = !!v; native.setValue(this[ID], v ? '1' : '0'); if (v && this.type === 'radio' && this.name) for (const o of (this.form || document).querySelectorAll(`input[type=radio][name="${CSS.escape(this.name)}"]`)) if (o !== this && o.form === this.form) { prop(o).checked = false; native.setValue(o[ID], '0'); } },
+      set(v) { prop(this).checked = !!v; if (!/^(checkbox|radio)$/.test(this.type)) return; native.setValue(this[ID], v ? '1' : '0'); if (v && this.type === 'radio' && this.name) for (const o of (this.form || document).querySelectorAll(`input[type=radio][name="${CSS.escape(this.name)}"]`)) if (o !== this && o.form === this.form) { prop(o).checked = false; native.setValue(o[ID], '0'); } },
     },
     indeterminate: { configurable: true, enumerable: true, get() { return !!prop(this).indeterminate; }, set(v) { prop(this).indeterminate = !!v; } },
-    valueAsNumber: { get() { return parseFloat(this.value); }, set(v) { this.value = String(v); } }, files: { get() { return null; } },
+    valueAsNumber: { get() { return parseFloat(this.value); }, set(v) { this.value = String(v); } },
+    files: { configurable: true, enumerable: true, get() { return this.type === 'file' ? prop(this).files || (prop(this).files = new FileList([])) : null; }, set(v) { if (this.type === 'file' && v instanceof FileList) { prop(this).files = v; native.setValue(this[ID], fileNames(v)); } } },
+    webkitdirectory: { configurable: true, enumerable: true, get() { return this.hasAttribute('webkitdirectory'); }, set(v) { this.toggleAttribute('webkitdirectory', !!v); } },
     ...valid,
   });
   const selection = {
-    get selectionStart() { return prop(this).start ?? this.value.length; }, set selectionStart(v) { prop(this).start = v; },
-    get selectionEnd() { return prop(this).end ?? this.value.length; }, set selectionEnd(v) { prop(this).end = v; },
-    get selectionDirection() { return 'none'; }, set selectionDirection(_) { },
-    setSelectionRange(a, b) { prop(this).start = a; prop(this).end = b; }, select() { this.setSelectionRange(0, this.value.length); }, setRangeText() { },
+    get selectionStart() { return native.selection(this[ID])[0]; }, set selectionStart(v) { this.setSelectionRange(v, Math.max(v, this.selectionEnd)); },
+    get selectionEnd() { return native.selection(this[ID])[1]; }, set selectionEnd(v) { this.setSelectionRange(Math.min(v, this.selectionStart), v); },
+    get selectionDirection() { const [, , back] = native.selection(this[ID]); return back ? 'backward' : 'none'; }, set selectionDirection(d) { this.setSelectionRange(this.selectionStart, this.selectionEnd, d); },
+    setSelectionRange(a, b, direction) { const n = this.value.length, e = Math.min(Math.max(b >>> 0, 0), n), s = Math.min(a >>> 0, e); if (direction === 'backward') native.select(this[ID], e, s); else native.select(this[ID], s, e); },
+    select() { this.setSelectionRange(0, this.value.length); this.dispatchEvent(new Event('select', { bubbles: true })); },
+    setRangeText(text, start = this.selectionStart, end = this.selectionEnd, mode = 'preserve') {
+      const v = this.value, s = this.selectionStart, e = this.selectionEnd, grown = String(text).length - (end - start); this.value = v.slice(0, start) + text + v.slice(end);
+      if (mode === 'select') this.setSelectionRange(start, start + text.length); else if (mode === 'start') this.setSelectionRange(start, start); else if (mode === 'end') this.setSelectionRange(start + text.length, start + text.length); else this.setSelectionRange(s > end ? s + grown : Math.min(s, start + text.length), e > end ? e + grown : Math.min(e, start + text.length));
+    },
   };
-  mix(Input.prototype, validation, selection); Input.prototype.showPicker = function () { }; Input.prototype.stepUp = function () { };
+  mix(Input.prototype, validation, selection); Input.prototype.showPicker = function () { if (!native.isActive()) throw new DOMException('showPicker() needs a click.', 'NotAllowedError'); pick(this); }; Input.prototype.stepUp = function () { };
   const TextArea = element('HTMLTextAreaElement', 'textarea', 'name placeholder autocomplete wrap', 'disabled required readOnly', 'rows cols maxLength minLength');
   Object.defineProperties(TextArea.prototype, {
     type: { get() { return 'textarea'; } },
@@ -1124,6 +1218,75 @@
     if (previous && previous.isConnected) { previous.dispatchEvent(new FocusEvent('blur', { composed: true, relatedTarget: next })); previous.dispatchEvent(new FocusEvent('focusout', { composed: true, bubbles: true, relatedTarget: next })); }
     if (next && activeElement === next) { next.dispatchEvent(new FocusEvent('focus', { composed: true, relatedTarget: previous })); next.dispatchEvent(new FocusEvent('focusin', { composed: true, bubbles: true, relatedTarget: previous })); }
   };
+  // ---- Speech ----
+  let speechCount = 0; const speeches = new Map();
+  class SpeechRecognitionEvent extends Event { constructor(type, init = {}) { super(type, init); this.resultIndex = init.resultIndex || 0; this.results = init.results || []; } }
+  class SpeechRecognitionErrorEvent extends Event { constructor(type, init = {}) { super(type, init); this.error = init.error || ''; this.message = init.message || ''; } }
+  class SpeechRecognition extends EventTarget {
+    constructor() { super(); this._id = 0; this._results = []; this.lang = ''; this.continuous = this.interimResults = false; this.maxAlternatives = 1; this.grammars = []; }
+    start() { if (this._id) throw new DOMException('Recognition has already started.', 'InvalidStateError'); this._id = ++speechCount; this._results = []; this._begun = this._sounded = false; speeches.set(this._id, this); native.speechStart(this._id, String(this.lang || document.documentElement.lang || ''), this.continuous, this.interimResults); }
+    stop() { if (this._id) native.speechStop(this._id); }
+    abort() { if (this._id) native.speechAbort(this._id); }
+    _fire(type) { this.dispatchEvent(new Event(type)); }
+    _heard(kind, a, b, c) {
+      if (kind === 'start') { this._begun = true; this._fire('start'); this._fire('audiostart'); }
+      else if (kind === 'sound') { this._sounded = true; this._fire('soundstart'); this._fire('speechstart'); }
+      else if (kind === 'result') {
+        const result = [{ transcript: c, confidence: +b || 0 }]; result.isFinal = a === 'final'; result.item = (i) => result[i];
+        if (this._results.length && !this._results.at(-1).isFinal) this._results.pop(); this._results.push(result); const results = [...this._results]; results.item = (i) => results[i];
+        if (result.isFinal && !c) this.dispatchEvent(new SpeechRecognitionEvent('nomatch', { results })); else this.dispatchEvent(new SpeechRecognitionEvent('result', { resultIndex: results.length - 1, results }));
+      } else if (kind === 'error') this.dispatchEvent(new SpeechRecognitionErrorEvent('error', { error: a, message: b }));
+      else if (kind === 'end') { speeches.delete(this._id); this._id = 0; if (this._sounded) { this._fire('speechend'); this._fire('soundend'); } if (this._begun) this._fire('audioend'); this._fire('end'); }
+    }
+  }
+  addHandlers(SpeechRecognition.prototype, 'start audiostart soundstart speechstart speechend soundend audioend result nomatch error end'.split(' '));
+  // ---- Fonts ----
+  let fontCount = 0; const fontWaiters = new Set();
+  const fontSources = (text) => { const list = [], pattern = /(url|local)\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/g; let m; while ((m = pattern.exec(text))) list.push([m[1], m[2] ?? m[3] ?? m[4]]); return list; };
+  class FontFace {
+    constructor(family, source, descriptors = {}) {
+      this._id = ++fontCount; this._source = source; this._bytes = null; this.status = 'unloaded'; this.family = String(family).replace(/^(["'])(.*)\1$/, '$2');
+      for (const [name, value] of [['style', 'normal'], ['weight', 'normal'], ['stretch', 'normal'], ['unicodeRange', 'U+0-10FFFF'], ['variant', 'normal'], ['featureSettings', 'normal'], ['variationSettings', 'normal'], ['display', 'auto'], ['ascentOverride', 'normal'], ['descentOverride', 'normal'], ['lineGapOverride', 'normal'], ['sizeAdjust', '100%']]) this[name] = descriptors[name] === undefined ? value : String(descriptors[name]);
+      this._loaded = new Promise((resolve, reject) => { this._resolve = resolve; this._reject = reject; }); this._loaded.catch(() => { });
+      if (typeof source !== 'string') this.load().catch(() => { });
+    }
+    get loaded() { return this._loaded; }
+    load() { if (this.status === 'unloaded') { this.status = 'loading'; this._fetch().then((bytes) => { this._bytes = bytes; this.status = 'loaded'; if (fontSet._own.has(this)) this._add(); this._resolve(this); }, (e) => { this.status = 'error'; this._reject(e); }); } return this._loaded; }
+    async _fetch() {
+      const fail = () => new DOMException(`Failed to load the font ${this.family}.`, 'NetworkError');
+      if (typeof this._source !== 'string') { const s = this._source, bytes = ArrayBuffer.isView(s) ? new Uint8Array(s.buffer, s.byteOffset, s.byteLength) : new Uint8Array(s); if (!native.readFont(bytes)) throw new DOMException('Invalid font data.', 'SyntaxError'); return bytes; }
+      for (const [kind, where] of fontSources(this._source)) {
+        if (kind !== 'url') continue;
+        try { const reply = await fetch(new URL(where, document.baseURI)); const bytes = new Uint8Array(await reply.arrayBuffer()); if (reply.ok && native.readFont(bytes)) return bytes; } catch (_) { /* the next one may work */ }
+      }
+      throw fail();
+    }
+    _css() { return `font-family:"${this.family.replace(/["\\]/g, '')}";font-weight:${this.weight};font-style:${this.style};unicode-range:${this.unicodeRange};size-adjust:${this.sizeAdjust};ascent-override:${this.ascentOverride};descent-override:${this.descentOverride};line-gap-override:${this.lineGapOverride}`; }
+    _add() { if (this._bytes) native.addFont(this._id, this._css(), this._bytes); }
+  }
+  class FontFaceSet extends EventTarget {
+    constructor() { super(); this._own = new Set(); }
+    get status() { return native.fontsBusy() || [...this._own].some((f) => f.status === 'loading') ? 'loading' : 'loaded'; }
+    get ready() { return this._until(() => this.status === 'loaded').then(() => this); }
+    _until(test) { return test() ? Promise.resolve() : new Promise((resolve) => fontWaiters.add({ test, resolve })); }
+    add(face) { if (!this._own.has(face)) { this._own.add(face); face._add(); } return this; }
+    delete(face) { const had = this._own.delete(face); if (had) native.removeFont(face._id); return had; }
+    clear() { for (const face of [...this._own]) this.delete(face); }
+    has(face) { return this._own.has(face); }
+    _all() { const list = [], f = native.fontFaces(); for (let i = 0; i < f.length; i += 4) { const face = Object.create(FontFace.prototype); Object.assign(face, { family: f[i], weight: f[i + 1], style: f[i + 2], status: f[i + 3], _loaded: Promise.resolve() }); face.load = () => this.load(`${face.style} ${face.weight.split(' ')[0]} 16px "${face.family}"`).then(() => face); list.push(face); } return [...list, ...this._own]; }
+    get size() { return this._all().length; }
+    values() { return this._all().values(); } keys() { return this.values(); } entries() { return this._all().map((f) => [f, f]).values(); } [Symbol.iterator]() { return this.values(); }
+    forEach(call, self) { for (const f of this._all()) call.call(self, f, f, this); }
+    _style(font) { return `font:${font}`; }
+    check(font, text = ' ') { return native.wantFonts(this._style(font), String(text)); }
+    load(font, text = ' ') {
+      const names = String(font).toLowerCase(), mine = [...this._own].filter((f) => names.includes(f.family.toLowerCase())); for (const f of mine) f.load().catch(() => { });
+      const style = this._style(font); native.wantFonts(style, String(text));
+      return this._until(() => native.wantFonts(style, String(text)) && mine.every((f) => f.status !== 'loading')).then(() => this._all().filter((f) => f.status === 'loaded' && names.includes(f.family.toLowerCase())));
+    }
+  }
+  addHandlers(FontFaceSet.prototype, ['loading', 'loadingdone', 'loadingerror']);
+  const fontSet = new FontFaceSet();
   class Range {
     constructor() { this.startContainer = this.endContainer = this.commonAncestorContainer = document; this.startOffset = this.endOffset = 0; }
     get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
@@ -1134,7 +1297,26 @@
     createContextualFragment(html) { const t = document.createElement('div'); t.innerHTML = html; const f = document.createDocumentFragment(); for (const node of scriptsIn(t)) prop(node).started = false; f.append(...t.childNodes); return f; }
     deleteContents() { } toString() { return this.startContainer.textContent || ''; }
   }
-  const selectionObject = { rangeCount: 0, isCollapsed: true, anchorNode: null, focusNode: null, anchorOffset: 0, focusOffset: 0, type: 'None', removeAllRanges() { }, addRange() { }, getRangeAt() { return new Range(); }, collapse() { }, extend() { }, toString() { return ''; } };
+  // A place between nodes, as one in text.
+  const textPoint = (node, offset) => {
+    if (node.nodeType === 3) return [node, Math.min(offset, node.data.length)];
+    const texts = (n, list = []) => { if (n.nodeType === 3) list.push(n); else for (const c of n.childNodes) texts(c, list); return list; };
+    for (let i = offset; i < node.childNodes.length; i++) { const t = texts(node.childNodes[i]); if (t.length) return [t[0], 0]; }
+    for (let i = Math.min(offset, node.childNodes.length) - 1; i >= 0; i--) { const t = texts(node.childNodes[i]); if (t.length) return [t.at(-1), t.at(-1).data.length]; }
+    return null;
+  };
+  const selectionObject = new (class Selection {
+    _get() { const m = native.marked(); return m ? [wrap(m[0]), m[1], wrap(m[2]), m[3]] : null; }
+    _set(a, ao, b, bo) { const from = textPoint(a, ao), to = textPoint(b, bo); if (from && to) native.mark(from[0][ID], from[1], to[0][ID], to[1]); else native.mark(-1, 0, -1, 0); Promise.resolve().then(() => document.dispatchEvent(new Event('selectionchange'))); }
+    get anchorNode() { const m = this._get(); return m && m[0]; } get anchorOffset() { const m = this._get(); return m ? m[1] : 0; } get focusNode() { const m = this._get(); return m && m[2]; } get focusOffset() { const m = this._get(); return m ? m[3] : 0; }
+    get baseNode() { return this.anchorNode; } get extentNode() { return this.focusNode; } get isCollapsed() { const m = this._get(); return !m || m[0] === m[2] && m[1] === m[3]; } get rangeCount() { return this._get() ? 1 : 0; } get type() { return !this._get() ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
+    get direction() { const m = this._get(); if (!m || this.isCollapsed) return 'none'; return m[0] === m[2] ? (m[1] <= m[3] ? 'forward' : 'backward') : m[0].compareDocumentPosition(m[2]) & 4 ? 'forward' : 'backward'; }
+    getRangeAt(i) { const m = this._get(); if (!m || i) throw new DOMException('There is no such range.', 'IndexSizeError'); const r = new Range(), back = this.direction === 'backward'; r.setStart(...(back ? [m[2], m[3]] : [m[0], m[1]])); r.setEnd(...(back ? [m[0], m[1]] : [m[2], m[3]])); return r; }
+    addRange(r) { if (!this.rangeCount) this._set(r.startContainer, r.startOffset, r.endContainer, r.endOffset); } removeAllRanges() { native.mark(-1, 0, -1, 0); } empty() { this.removeAllRanges(); } removeRange() { this.removeAllRanges(); }
+    collapse(n, o = 0) { if (n) this._set(n, o, n, o); else this.removeAllRanges(); } setPosition(n, o) { this.collapse(n, o); } extend(n, o = 0) { const m = this._get(); if (m) this._set(m[0], m[1], n, o); } setBaseAndExtent(a, ao, b, bo) { this._set(a, ao, b, bo); } selectAllChildren(n) { this._set(n, 0, n, n.childNodes.length); }
+    collapseToStart() { const r = this.getRangeAt(0); this.collapse(r.startContainer, r.startOffset); } collapseToEnd() { const r = this.getRangeAt(0); this.collapse(r.endContainer, r.endOffset); }
+    containsNode(n) { const m = this._get(); return !!m && (n.contains(m[0]) || n.contains(m[2])); } modify() { } deleteFromDocument() { } toString() { return native.markedText(); }
+  })();
   const NodeFilter = { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xFFFFFFFF, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_COMMENT: 128 };
   class TreeWalker {
     constructor(root, show, filter) { this.root = this.currentNode = root; this.whatToShow = show; this.filter = filter; }
@@ -1156,9 +1338,9 @@
     get cookie() { return native.cookie(); } set cookie(v) { native.setCookie(String(v)); }
     get domain() { return location.hostname; } get referrer() { return ''; } get characterSet() { return 'UTF-8'; } get charset() { return 'UTF-8'; } get contentType() { return 'text/html'; } get compatMode() { return 'CSS1Compat'; } get doctype() { return { name: 'html' }; }
     get hidden() { return false; } get visibilityState() { return 'visible'; } get scrollingElement() { return this.documentElement; } get fullscreenElement() { return null; }
-    get styleSheets() { return []; } get adoptedStyleSheets() { return adoptedList(this); } set adoptedStyleSheets(v) { adoptSheets(this, v); }
+    get styleSheets() { return allSheets(this); } get adoptedStyleSheets() { return adoptedList(this); } set adoptedStyleSheets(v) { adoptSheets(this, v); }
     deepActive() { return activeElement && activeElement.isConnected ? activeElement : null; }
-    get fonts() { return { ready: Promise.resolve(), status: 'loaded', load: () => Promise.resolve([]), check: () => true, addEventListener() { }, removeEventListener() { }, forEach() { } }; }
+    get fonts() { return fontSet; }
     get implementation() { return { createHTMLDocument: () => new DOMParser().parseFromString('', 'text/html'), hasFeature: () => true }; }
     get forms() { return this.getElementsByTagName('form'); } get images() { return this.getElementsByTagName('img'); } get links() { return this.querySelectorAll('a[href]'); } get scripts() { return this.getElementsByTagName('script'); }
     createElement(name) {
@@ -1174,8 +1356,8 @@
     importNode(node, deep) { return node.cloneNode(deep); } adoptNode(node) { node.remove && node.remove(); return node; }
     getElementById(id) { return wrap(native.byId(this[ID], String(id))); }
     getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(name)}"]`); }
-    elementFromPoint() { return null; } elementsFromPoint() { return []; }
-    hasFocus() { return true; } getSelection() { return selectionObject; } execCommand() { return false; } queryCommandSupported() { return false; }
+    elementFromPoint(x, y) { return pointed(x, y, this); } elementsFromPoint(x, y) { const list = []; for (let e = pointed(x, y, this); e; e = e.parentElement) list.push(e); return list; }
+    hasFocus() { return true; } getSelection() { return selectionObject; } execCommand(...a) { return runCommand(...a); } queryCommandSupported(name) { return /^(copy|cut|inserttext|selectall)$/i.test(name); } queryCommandEnabled(name) { return this.queryCommandSupported(name); }
     open() { if (readyState !== 'loading') openDocument(); return this; } close() { finishWriting(); } write(...text) { writeDocument(text.map(String).join('')); } writeln(...text) { writeDocument(text.map(String).join('') + '\n'); }
     getAnimations() { return []; }
   }
@@ -1528,6 +1710,7 @@
     get size() { return this._b.length; } slice(a, b, type) { return new Blob([this._b.slice(a, b)], { type }); }
     async text() { return new TextDecoder().decode(this._b); } async arrayBuffer() { return this._b.slice().buffer; } async bytes() { return this._b.slice(); } stream() { return streamOf(this._b); }
   }
+  class FileList { constructor(files) { files.forEach((file, i) => { this[i] = file; }); define(this, 'length', files.length); } item(i) { return this[i] || null; } [Symbol.iterator]() { return Array.prototype.slice.call(this)[Symbol.iterator](); } }
   class File extends Blob { constructor(parts, name, options = {}) { super(parts, options); this.name = String(name); this.lastModified = options.lastModified ?? Date.now(); } }
   class FormData {
     constructor(form, submitter) { define(this, '_l', []); if (!form) return;
@@ -1546,13 +1729,160 @@
     append(n, v) { this._l.push([String(n), v instanceof Blob ? v : String(v)]); } set(n, v) { this.delete(n); this.append(n, v); } get(n) { const e = this._l.find(([k]) => k === n); return e ? e[1] : null; } getAll(n) { return this._l.filter(([k]) => k === n).map((e) => e[1]); } has(n) { return this._l.some(([k]) => k === n); } delete(n) { const kept = this._l.filter(([k]) => k !== n); this._l.splice(0, Infinity, ...kept); }
     forEach(f, self) { for (const [n, v] of this._l) f.call(self, v, n, this); } entries() { return this._l[Symbol.iterator](); } *keys() { for (const e of this._l) yield e[0]; } *values() { for (const e of this._l) yield e[1]; } [Symbol.iterator]() { return this.entries(); }
   }
-  class ReadableStream {
-    constructor(source = {}) { define(this, '_q', []); define(this, '_closed', false); define(this, '_waiting', []); this.locked = false; const c = { enqueue: (v) => { const w = this._waiting.shift(); if (w) w({ value: v, done: false }); else this._q.push(v); }, close: () => { this._closed = true; for (const w of this._waiting.splice(0)) w({ value: undefined, done: true }); }, error: () => c.close(), desiredSize: 1 }; if (source.start) source.start(c); define(this, '_pull', source.pull ? () => source.pull(c) : null); }
-    getReader() { this.locked = true; const s = this; return { read() { if (!s._q.length && !s._closed && s._pull) s._pull(); if (s._q.length) return Promise.resolve({ value: s._q.shift(), done: false }); if (s._closed) return Promise.resolve({ value: undefined, done: true }); return new Promise((r) => s._waiting.push(r)); }, releaseLock() { s.locked = false; }, cancel() { s._closed = true; s._q.length = 0; return Promise.resolve(); }, closed: Promise.resolve() }; }
-    cancel() { this._closed = true; return Promise.resolve(); }
-    async *[Symbol.asyncIterator]() { const r = this.getReader(); for (; ;) { const { value, done } = await r.read(); if (done) return; yield value; } }
+  // ---- Streams ----
+  const settled = (value) => Promise.resolve(value), hushed = (promise) => { promise.catch(() => { }); return promise; };
+  const sizes = (strategy, hwm) => ({ hwm: strategy && strategy.highWaterMark !== undefined ? +strategy.highWaterMark : hwm, size: strategy && strategy.size ? (chunk) => +strategy.size(chunk) : () => 1 });
+  class ReadableStreamDefaultController {
+    get desiredSize() { const s = this._s; return s._state === 'errored' ? null : s._state === 'closed' ? 0 : s._hwm - s._total; }
+    get byobRequest() { return null; }
+    enqueue(chunk) {
+      const s = this._s; if (s._state !== 'readable' || s._closing) throw new TypeError('The stream is closed.');
+      const waiting = s._waiting.shift(); if (waiting) waiting.resolve({ value: chunk, done: false }); else { const size = s._size(chunk); s._q.push([chunk, size]); s._total += size; }
+      s._pullMore();
+    }
+    close() { const s = this._s; if (s._state !== 'readable' || s._closing) throw new TypeError('The stream is closed.'); s._closing = true; if (!s._q.length) s._close(); }
+    error(reason) { this._s._fail(reason); }
   }
-  const streamOf = (bytes) => new ReadableStream({ start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+  class ReadableStreamDefaultReader {
+    constructor(stream) {
+      if (stream._reader) throw new TypeError('The stream is locked.'); stream._reader = this; define(this, '_s', stream); define(this, '_byob', false);
+      define(this, '_closed', hushed(new Promise((resolve, reject) => { define(this, '_end', { resolve, reject }); })));
+      if (stream._state === 'closed') this._end.resolve(); if (stream._state === 'errored') this._end.reject(stream._error);
+    }
+    get closed() { return this._closed; }
+    read(view) {
+      const s = this._s; if (!s) return Promise.reject(new TypeError('The reader was released.')); s._disturbed = true;
+      if (s._q.length) {
+        let [chunk, size] = s._q.shift(); s._total -= size;
+        if (this._byob && view) { const from = bytesOf(chunk), n = Math.min(from.length, view.byteLength), into = new Uint8Array(view.buffer, view.byteOffset, n); into.set(from.subarray(0, n)); if (n < from.length) { const rest = from.subarray(n); s._q.unshift([rest, s._size(rest)]); s._total += s._size(rest); } chunk = into; }
+        if (s._closing && !s._q.length) s._close(); else s._pullMore();
+        return settled({ value: chunk, done: false });
+      }
+      if (s._state === 'closed') return settled({ value: this._byob && view ? new Uint8Array(view.buffer, view.byteOffset, 0) : undefined, done: true });
+      if (s._state === 'errored') return Promise.reject(s._error);
+      const promise = new Promise((resolve, reject) => s._waiting.push({ resolve, reject })); s._pullMore();
+      return !(this._byob && view) ? promise : promise.then((r) => { if (r.done) return r; s._q.unshift([r.value, s._size(r.value)]); s._total += s._size(r.value); return this.read(view); });
+    }
+    cancel(reason) { return this._s ? this._s._cancel(reason) : Promise.reject(new TypeError('The reader was released.')); }
+    releaseLock() {
+      const s = this._s; if (!s) return; const gone = new TypeError('The reader was released.');
+      for (const w of s._waiting.splice(0)) w.reject(gone);
+      if (s._state !== 'readable') define(this, '_closed', hushed(Promise.reject(gone))); else this._end.reject(gone);
+      s._reader = null; define(this, '_s', null);
+    }
+  }
+  class ReadableStreamBYOBReader extends ReadableStreamDefaultReader { constructor(stream) { super(stream); define(this, '_byob', true); } }
+  class ReadableStream {
+    constructor(source = {}, strategy) {
+      source = source || {}; const { hwm, size } = sizes(strategy, source.type === 'bytes' ? 0 : 1);
+      for (const [k, v] of Object.entries({ _q: [], _waiting: [], _total: 0, _hwm: hwm, _size: size, _state: 'readable', _error: undefined, _closing: false, _reader: null, _disturbed: false, _source: source, _started: false, _pulling: false, _again: false })) define(this, k, v);
+      const c = Object.create(ReadableStreamDefaultController.prototype); define(c, '_s', this); define(this, '_c', c);
+      const started = source.start ? source.start(c) : undefined;
+      settled(started).then(() => { this._started = true; this._pullMore(); }, (e) => this._fail(e));
+    }
+    get locked() { return !!this._reader; }
+    _pullMore() {
+      const source = this._source; if (!source.pull || !this._started || this._state !== 'readable' || this._closing || !(this._waiting.length || this._hwm - this._total > 0)) return;
+      if (this._pulling) { this._again = true; return; } this._pulling = true;
+      let pulled; try { pulled = settled(source.pull(this._c)); } catch (e) { pulled = Promise.reject(e); }
+      pulled.then(() => { this._pulling = false; if (this._again) { this._again = false; this._pullMore(); } }, (e) => this._fail(e));
+    }
+    _close() { this._state = 'closed'; for (const w of this._waiting.splice(0)) w.resolve({ value: undefined, done: true }); if (this._reader) this._reader._end.resolve(); }
+    _fail(reason) { if (this._state !== 'readable') return; this._state = 'errored'; this._error = reason; this._q.length = 0; this._total = 0; for (const w of this._waiting.splice(0)) w.reject(reason); if (this._reader) this._reader._end.reject(reason); }
+    _cancel(reason) {
+      this._disturbed = true; if (this._state === 'closed') return settled(); if (this._state === 'errored') return Promise.reject(this._error);
+      this._q.length = 0; this._total = 0; this._close();
+      try { return settled(this._source.cancel ? this._source.cancel(reason) : undefined).then(() => undefined); } catch (e) { return Promise.reject(e); }
+    }
+    cancel(reason) { return this.locked ? Promise.reject(new TypeError('The stream is locked.')) : this._cancel(reason); }
+    getReader(options) { return options && options.mode === 'byob' ? new ReadableStreamBYOBReader(this) : new ReadableStreamDefaultReader(this); }
+    tee() {
+      const reader = this.getReader(), branches = [], reasons = [], gone = [false, false]; let reading = false, over, cancelled = new Promise((resolve) => { over = resolve; });
+      const pull = () => {
+        if (reading) return settled(); reading = true;
+        return reader.read().then(({ value, done }) => { reading = false; for (const i of [0, 1]) if (!gone[i]) { if (done) branches[i]._c.close(); else branches[i]._c.enqueue(value); } }, (e) => { for (const b of branches) b._fail(e); });
+      };
+      for (const i of [0, 1]) branches.push(new ReadableStream({ pull, cancel(reason) { gone[i] = true; reasons[i] = reason; if (gone[0] && gone[1]) over(reader.cancel(reasons)); return cancelled; } }));
+      return branches;
+    }
+    async pipeTo(target, { preventClose, preventAbort, preventCancel, signal } = {}) {
+      const reader = this.getReader(), writer = target.getWriter(); let stop; const stopped = new Promise((_, reject) => { stop = () => reject(signal.reason); }); hushed(stopped);
+      if (signal) { if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true }); }
+      try {
+        for (; ;) { await Promise.race([writer.ready, stopped]); const { value, done } = await Promise.race([reader.read(), stopped]); if (done) break; await Promise.race([writer.write(value), stopped]); }
+        if (!preventClose) await writer.close();
+      } catch (e) {
+        if (!preventAbort && target._state !== 'errored') hushed(writer.abort(e)); if (!preventCancel && this._state === 'readable') hushed(reader.cancel(e)); throw e;
+      } finally { if (signal) signal.removeEventListener('abort', stop); reader.releaseLock(); writer.releaseLock(); }
+    }
+    pipeThrough({ writable, readable }, options) { hushed(this.pipeTo(writable, options)); return readable; }
+    async *values({ preventCancel } = {}) {
+      const reader = this.getReader(); let over = false;
+      try { for (; ;) { const { value, done } = await reader.read(); if (done) { over = true; return; } yield value; } } catch (e) { over = true; throw e; } finally { if (!over && !preventCancel) hushed(reader.cancel()); reader.releaseLock(); }
+    }
+    [Symbol.asyncIterator](options) { return this.values(options); }
+    static from(list) { const it = list[Symbol.asyncIterator] ? list[Symbol.asyncIterator]() : list[Symbol.iterator](); return new ReadableStream({ async pull(c) { const { value, done } = await it.next(); if (done) c.close(); else c.enqueue(await value); }, cancel(r) { return it.return && it.return(r); } }, { highWaterMark: 0 }); }
+  }
+  class WritableStreamDefaultController { get signal() { return this._signal; } error(reason) { this._s._fail(reason); } }
+  class WritableStreamDefaultWriter {
+    constructor(stream) { if (stream._writer) throw new TypeError('The stream is locked.'); stream._writer = this; define(this, '_s', stream); }
+    _stream() { if (!this._s) throw new TypeError('The writer was released.'); return this._s; }
+    get closed() { return this._s ? this._s._closed : hushed(Promise.reject(new TypeError('The writer was released.'))); }
+    get ready() { const s = this._s; return !s ? hushed(Promise.reject(new TypeError('The writer was released.'))) : s._ready(); }
+    get desiredSize() { const s = this._stream(); return s._state === 'errored' ? null : s._state === 'closed' ? 0 : s._hwm - s._total; }
+    async write(chunk) { return this._stream()._write(chunk); } async close() { return this._stream()._finish(); } async abort(reason) { return this._stream()._abort(reason); }
+    releaseLock() { if (this._s) { this._s._writer = null; define(this, '_s', null); } }
+  }
+  class WritableStream {
+    constructor(sink = {}, strategy) {
+      sink = sink || {}; const { hwm, size } = sizes(strategy, 1); let ends; const closed = hushed(new Promise((resolve, reject) => { ends = { resolve, reject }; }));
+      for (const [k, v] of Object.entries({ _sink: sink, _state: 'writable', _error: undefined, _hwm: hwm, _size: size, _total: 0, _writer: null, _closing: false, _ends: ends, _closed: closed, _waiting: [] })) define(this, k, v);
+      const c = Object.create(WritableStreamDefaultController.prototype), aborter = new AbortController(); define(c, '_s', this); define(c, '_signal', aborter.signal); define(this, '_aborter', aborter); define(this, '_c', c);
+      let started; try { started = settled(sink.start ? sink.start(c) : undefined); } catch (e) { this._fail(e); throw e; }
+      define(this, '_tail', started.catch((e) => this._fail(e)));
+    }
+    get locked() { return !!this._writer; } getWriter() { return new WritableStreamDefaultWriter(this); }
+    _ready() { if (this._state === 'errored') return hushed(Promise.reject(this._error)); if (this._state !== 'writable' || this._hwm - this._total > 0) return settled(); return new Promise((resolve, reject) => this._waiting.push({ resolve, reject })); }
+    _fail(reason) { if (this._state !== 'writable') return; this._state = 'errored'; this._error = reason; this._ends.reject(reason); for (const w of this._waiting.splice(0)) w.reject(reason); }
+    _write(chunk) {
+      if (this._state === 'errored') return Promise.reject(this._error); if (this._state !== 'writable' || this._closing) return Promise.reject(new TypeError('The stream is closed.'));
+      const size = this._size(chunk); this._total += size;
+      const done = this._tail.then(async () => { if (this._state === 'errored') throw this._error; if (this._sink.write) await this._sink.write(chunk, this._c); }).then(() => { this._total -= size; if (this._hwm - this._total > 0) for (const w of this._waiting.splice(0)) w.resolve(); }, (e) => { this._fail(e); throw e; });
+      this._tail = done.catch(() => { }); return done;
+    }
+    _finish() {
+      if (this._state === 'errored') return Promise.reject(this._error); if (this._state !== 'writable' || this._closing) return Promise.reject(new TypeError('The stream is closed.')); this._closing = true;
+      return this._tail.then(async () => { if (this._state === 'errored') throw this._error; if (this._sink.close) await this._sink.close(this._c); }).then(() => { this._state = 'closed'; this._ends.resolve(); for (const w of this._waiting.splice(0)) w.resolve(); }, (e) => { this._fail(e); throw e; });
+    }
+    async _abort(reason) { if (this._state !== 'writable') return; this._fail(reason); this._aborter.abort(reason); if (this._sink.abort) await this._sink.abort(reason); }
+    close() { return this.locked ? Promise.reject(new TypeError('The stream is locked.')) : this._finish(); }
+    abort(reason) { return this.locked ? Promise.reject(new TypeError('The stream is locked.')) : this._abort(reason); }
+  }
+  class TransformStreamDefaultController { get desiredSize() { return this._r._c.desiredSize; } enqueue(chunk) { this._r._c.enqueue(chunk); } error(reason) { this._r._fail(reason); this._w._fail(reason); } terminate() { if (this._r._state === 'readable' && !this._r._closing) this._r._c.close(); this._w._fail(new TypeError('The stream was terminated.')); } }
+  class TransformStream {
+    constructor(transformer = {}, into, out) {
+      transformer = transformer || {}; const c = Object.create(TransformStreamDefaultController.prototype); let wanted, want;
+      const reset = () => { wanted = new Promise((resolve) => { want = resolve; }); }; reset();
+      const start = settled().then(() => transformer.start ? transformer.start(c) : undefined), room = () => this.readable._waiting.length || this.readable._hwm - this.readable._total > 0;
+      define(this, 'readable', new ReadableStream({ pull() { want(); }, cancel: async (reason) => { want(); this.writable._fail(reason); if (transformer.cancel) await transformer.cancel(reason); } }, { highWaterMark: 0, ...out }));
+      define(this, 'writable', new WritableStream({
+        start: () => start,
+        write: async (chunk) => {
+          while (!room() && this.readable._state === 'readable') { reset(); await wanted; }
+          try { if (transformer.transform) await transformer.transform(chunk, c); else c.enqueue(chunk); } catch (e) { this.readable._fail(e); throw e; }
+        },
+        close: async () => { try { if (transformer.flush) await transformer.flush(c); } catch (e) { this.readable._fail(e); throw e; } if (this.readable._state === 'readable' && !this.readable._closing) this.readable._c.close(); },
+        abort: async (reason) => { this.readable._fail(reason); if (transformer.cancel) await transformer.cancel(reason); },
+      }, into));
+      define(c, '_r', this.readable); define(c, '_w', this.writable); hushed(start.catch((e) => c.error(e)));
+    }
+  }
+  class TextDecoderStream { constructor(label, options) { const decoder = new TextDecoder(label, options), t = new TransformStream({ transform(chunk, c) { const text = decoder.decode(chunk, { stream: true }); if (text) c.enqueue(text); }, flush(c) { const text = decoder.decode(); if (text) c.enqueue(text); } }); define(this, 'readable', t.readable); define(this, 'writable', t.writable); this.encoding = decoder.encoding; } }
+  class TextEncoderStream { constructor() { const t = new TransformStream({ transform(chunk, c) { const bytes = encoder.encode(String(chunk)); if (bytes.length) c.enqueue(bytes); } }); define(this, 'readable', t.readable); define(this, 'writable', t.writable); this.encoding = 'utf-8'; } }
+  class CountQueuingStrategy { constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; } size() { return 1; } }
+  class ByteLengthQueuingStrategy { constructor({ highWaterMark }) { this.highWaterMark = highWaterMark; } size(chunk) { return chunk.byteLength; } }
+  const streamOf = (bytes) => new ReadableStream({ type: 'bytes', start(c) { if (bytes.length) c.enqueue(bytes); c.close(); } });
+  const join = (chunks) => { const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0)); let at = 0; for (const c of chunks) { out.set(c, at); at += c.length; } return out; };
   const packBody = (body, headers) => {
     const type = (t) => { if (!headers.has('content-type')) headers.set('content-type', t); };
     if (body === null || body === undefined) return null;
@@ -1566,18 +1896,24 @@
     }
     type('text/plain;charset=UTF-8'); return encoder.encode(body);
   };
+  const fillBody = (self, body) => { const stream = body instanceof ReadableStream ? body : null; define(self, '_bytes', stream ? null : packBody(body, self.headers)); define(self, '_stream', stream); define(self, '_used', false); };
   const bodyMixin = {
-    get body() { return this._bytes === null ? null : this._stream || (this._stream = streamOf(this._bytes)); },
+    get body() { return this._stream || (this._bytes === null ? null : this._stream = streamOf(this._bytes)); },
+    get bodyUsed() { return this._used || !!this._stream && this._stream._disturbed; },
+    async bytes() {
+      if (this.bodyUsed || this._stream && this._stream.locked) throw new TypeError('body stream already read');
+      if (!this._stream) { this._used = this._bytes !== null; return (this._bytes || new Uint8Array()).slice(); }
+      const reader = this._stream.getReader(), chunks = []; for (; ;) { const { value, done } = await reader.read(); if (done) return join(chunks); if (!ArrayBuffer.isView(value)) throw new TypeError('The stream has something else than bytes.'); chunks.push(bytesOf(value)); }
+    },
     async arrayBuffer() { return (await this.bytes()).buffer; },
-    async bytes() { if (this.bodyUsed) throw new TypeError('body stream already read'); this.bodyUsed = this._bytes !== null; return (this._bytes || new Uint8Array()).slice(); },
     async text() { return new TextDecoder().decode(await this.bytes()); }, async json() { return JSON.parse(await this.text()); },
     async blob() { return new Blob([await this.bytes()], { type: this.headers.get('content-type') || '' }); },
     async formData() { const f = new FormData(); for (const [n, v] of new URLSearchParams(await this.text())) f.append(n, v); return f; },
   };
   class Response {
-    constructor(body = null, init = {}) { this.status = init.status ?? 200; this.statusText = init.statusText ?? ''; this.headers = new Headers(init.headers); this.type = 'default'; this.url = ''; this.redirected = false; this.bodyUsed = false; define(this, '_bytes', packBody(body, this.headers)); define(this, '_stream', null); }
+    constructor(body = null, init = {}) { this.status = init.status ?? 200; this.statusText = init.statusText ?? ''; this.headers = new Headers(init.headers); this.type = 'default'; this.url = ''; this.redirected = false; fillBody(this, body); }
     get ok() { return this.status >= 200 && this.status < 300; }
-    clone() { const r = new Response(this._bytes, { status: this.status, statusText: this.statusText, headers: this.headers }); r.url = this.url; r.type = this.type; return r; }
+    clone() { if (this.bodyUsed || this._stream && this._stream.locked) throw new TypeError('body stream already read'); let other = this._bytes; if (this._stream) [this._stream, other] = this._stream.tee(); const r = new Response(other, { status: this.status, statusText: this.statusText, headers: this.headers }); r.url = this.url; r.type = this.type; return r; }
     static json(data, init = {}) { return new Response(JSON.stringify(data), { ...init, headers: { 'content-type': 'application/json', ...init.headers } }); } static error() { const r = new Response(); r.status = 0; r.type = 'error'; return r; }
     static redirect(url, status = 302) { return new Response(null, { status, headers: { location: url } }); }
   }
@@ -1585,23 +1921,27 @@
     constructor(input, init = {}) {
       const from = input instanceof Request ? input : null;
       this.url = from ? from.url : new URL(input, document.baseURI).href; this.method = String(init.method || (from ? from.method : 'GET')); if (/^(get|head|post|put|delete|options|patch)$/i.test(this.method)) this.method = this.method.toUpperCase();
-      this.headers = new Headers(init.headers || (from ? from.headers : undefined)); this.signal = init.signal || (from ? from.signal : new AbortSignal()); this.mode = init.mode || 'cors'; this.credentials = init.credentials || 'same-origin'; this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = ''; this.integrity = ''; this.keepalive = !!init.keepalive; this.bodyUsed = false;
-      define(this, '_bytes', init.body !== undefined && init.body !== null ? packBody(init.body, this.headers) : from ? from._bytes : null); define(this, '_stream', null);
+      this.headers = new Headers(init.headers || (from ? from.headers : undefined)); this.signal = init.signal || (from ? from.signal : new AbortSignal()); this.mode = init.mode || 'cors'; this.credentials = init.credentials || 'same-origin'; this.cache = init.cache || 'default'; this.redirect = init.redirect || 'follow'; this.referrer = ''; this.integrity = ''; this.keepalive = !!init.keepalive;
+      fillBody(this, init.body !== undefined && init.body !== null ? init.body : from ? from._stream || from._bytes : null);
     }
-    clone() { return new Request(this); }
+    clone() { if (this.bodyUsed) throw new TypeError('body stream already read'); if (!this._stream) return new Request(this); const [a, b] = this._stream.tee(); this._stream = a; return new Request(this, { body: b }); }
   }
   mix(Response.prototype, bodyMixin); mix(Request.prototype, bodyMixin);
   let fetchId = 0; const fetches = new Map();
-  const fetch = (input, init) => new Promise((resolve, reject) => {
-    const request = new Request(input, init);
-    if (request.signal.aborted) { reject(request.signal.reason); return; }
-    const bytes = localBytes(request.url);
-    if (bytes) { const type = request.url.startsWith('blob:') ? blobs.get(request.url).type : request.url.slice(5, request.url.indexOf(',')).replace(/;\s*base64\s*$/i, '') || 'text/plain;charset=US-ASCII'; const response = new Response(bytes, { headers: { 'content-type': type } }); response.url = request.url; resolve(response); return; }
-    if (!/^https?:/.test(request.url)) { reject(new TypeError('Failed to fetch')); return; }
-    const id = ++fetchId; fetches.set(id, { resolve, reject });
-    request.signal.addEventListener('abort', () => { if (fetches.delete(id)) reject(request.signal.reason); }, { once: true });
-    native.fetch(id, request.method, request.url, [...request.headers].flat(), request._bytes, request.credentials);
-  });
+  // Sends a request. The page is not waiting for one in the `background`, which may never end.
+  const send = async (request, background) => {
+    if (request.signal.aborted) throw request.signal.reason;
+    const local = localBytes(request.url);
+    if (local) { const type = request.url.startsWith('blob:') ? blobs.get(request.url).type : request.url.slice(5, request.url.indexOf(',')).replace(/;\s*base64\s*$/i, '') || 'text/plain;charset=US-ASCII'; const response = new Response(local, { headers: { 'content-type': type } }); response.url = request.url; return response; }
+    if (!/^https?:/.test(request.url)) throw new TypeError('Failed to fetch');
+    const body = request._stream ? await request.bytes() : request._bytes;
+    return new Promise((resolve, reject) => {
+      const id = ++fetchId, entry = { resolve, reject, stream: null, method: request.method }; fetches.set(id, entry);
+      request.signal.addEventListener('abort', () => { if (!fetches.delete(id)) return; native.fetchStop(id); if (entry.stream) entry.stream.error(request.signal.reason); else reject(request.signal.reason); }, { once: true });
+      native.fetch(id, request.method, request.url, [...request.headers].flat(), body, request.credentials, !!background);
+    });
+  };
+  const fetch = (input, init) => { try { return send(new Request(input, init)); } catch (e) { return Promise.reject(e); } };
   class XMLHttpRequest extends EventTarget {
     constructor() { super(); this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseType = ''; this.responseURL = ''; this.timeout = 0; this.withCredentials = false; this.upload = new EventTarget(); }
     open(method, url, later = true) { this._m = method; this._u = url; this._now = !later; this._h = new Headers(); this._state(1); }
@@ -1620,12 +1960,23 @@
     }
     send(body = null) {
       if (this._now) { this._sendNow(body); return; }
-      this._c = new AbortController(); const end = (type) => { this.dispatchEvent(new ProgressEvent(type)); this.dispatchEvent(new ProgressEvent('loadend')); };
-      fetch(this._u, { method: this._m, headers: this._h, body: /^(get|head)$/i.test(this._m) ? null : body, credentials: this.withCredentials ? 'include' : 'same-origin', signal: this._c.signal }).then(async (r) => {
-        this._r = r; this.status = r.status; this.responseURL = r.url; const t = this.responseType;
-        if (t === 'arraybuffer') this.response = await r.arrayBuffer(); else if (t === 'blob') this.response = await r.blob(); else { this.responseText = await r.text(); try { this.response = t === 'json' ? JSON.parse(this.responseText) : this.responseText; } catch (_) { this.response = null; } }
-        this._state(4); end('load');
-      }, (e) => { this._state(4); end(e && e.name === 'AbortError' ? 'abort' : 'error'); });
+      this._c = new AbortController(); let late = false; const progress = (target, type, loaded = 0, total = 0) => target.dispatchEvent(new ProgressEvent(type, { loaded, total, lengthComputable: total > 0 })), end = (type, ...sizes) => { progress(this, type, ...sizes); progress(this, 'loadend', ...sizes); };
+      progress(this, 'loadstart'); if (this.timeout > 0) addTimer(() => { if (this.readyState < 4) { late = true; this._c.abort(); } }, this.timeout, false, []);
+      const request = new Request(this._u, { method: this._m, headers: this._h, body: /^(get|head)$/i.test(this._m) ? null : body, credentials: this.withCredentials ? 'include' : 'same-origin', signal: this._c.signal }), sent = request._bytes ? request._bytes.length : 0;
+      if (sent) progress(this.upload, 'loadstart', 0, sent);
+      send(request).then(async (r) => {
+        if (sent) for (const type of ['progress', 'load', 'loadend']) progress(this.upload, type, sent, sent);
+        this._r = r; this.status = r.status; this.responseURL = r.url; this._state(2);
+        const t = this.responseType, texts = t === '' || t === 'text', decoder = new TextDecoder(), total = +r.headers.get('content-length') || 0, chunks = []; let loaded = 0;
+        if (r.body) for (const reader = r.body.getReader(); ;) {
+          const { value, done } = await reader.read(); if (done) break; chunks.push(value); loaded += value.length;
+          if (texts) { this.responseText += decoder.decode(value, { stream: true }); this.response = this.responseText; }
+          this._state(3); progress(this, 'progress', loaded, total);
+        }
+        const bytes = texts ? null : join(chunks);
+        if (texts) { this.responseText += decoder.decode(); this.response = this.responseText; } else if (t === 'arraybuffer') this.response = bytes.buffer; else if (t === 'blob') this.response = new Blob([bytes], { type: r.headers.get('content-type') || '' }); else { try { this.response = t === 'json' ? JSON.parse(new TextDecoder().decode(bytes)) : null; } catch (_) { this.response = null; } }
+        this._state(4); end('load', loaded, total);
+      }).catch((e) => { this.status = 0; this._state(4); end(late ? 'timeout' : e && e.name === 'AbortError' ? 'abort' : 'error'); });
     }
   }
   Object.assign(XMLHttpRequest, { UNSENT: 0, OPENED: 1, HEADERS_RECEIVED: 2, LOADING: 3, DONE: 4 });
@@ -1670,7 +2021,42 @@
   };
   for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) { define(WebSocket, name, value); define(WebSocket.prototype, name, value); }
   addHandlers(WebSocket.prototype, ['open', 'message', 'error', 'close']);
-  class EventSource extends EventTarget { constructor(url) { super(); this.url = String(url); this.readyState = 2; addTimer(() => this.dispatchEvent(new Event('error')), 0, false, []); } close() { } }
+  class EventSource extends EventTarget {
+    constructor(url, init = {}) {
+      super(); let parsed; try { parsed = new URL(url, document.baseURI).href; } catch (_) { throw new DOMException(`The URL '${url}' is invalid.`, 'SyntaxError'); }
+      for (const [k, v] of Object.entries({ _url: parsed, _state: 0, _last: '', _wait: 3000, _with: !!(init && init.withCredentials), _c: null, _timer: 0 })) define(this, k, v);
+      this._go();
+    }
+    get url() { return this._url; } get readyState() { return this._state; } get withCredentials() { return this._with; }
+    close() { this._state = 2; timers.delete(this._timer); if (this._c) this._c.abort(); }
+    _end() { if (this._state === 2) return; this._state = 2; this._c.abort(); this.dispatchEvent(new Event('error')); }
+    // The connection was lost, and is made again after a while.
+    _again() { if (this._state === 2) return; this._state = 0; this.dispatchEvent(new Event('error')); if (this._state === 0) this._timer = addTimer(() => this._go(), this._wait, false, []); }
+    async _go() {
+      const c = this._c = new AbortController(), headers = { accept: 'text/event-stream', 'cache-control': 'no-cache' }; if (this._last) headers['last-event-id'] = this._last;
+      try {
+        const r = await send(new Request(this._url, { headers, credentials: this._with ? 'include' : 'same-origin', signal: c.signal }), true);
+        if (r.status !== 200 || !/^text\/event-stream\s*(;|$)/i.test(r.headers.get('content-type') || '') || !r.body) { this._end(); return; }
+        if (this._state === 2) return; this._state = 1; this.dispatchEvent(new Event('open'));
+        const decoder = new TextDecoder(), reader = r.body.getReader(), origin = new URL(r.url || this._url).origin; let rest = '', first = true, data = [], type = '', id = this._last;
+        for (; ;) {
+          const { value, done } = await reader.read(); if (done) break;
+          rest += decoder.decode(value, { stream: true }); if (first && rest) { first = false; if (rest.charCodeAt(0) === 0xFEFF) rest = rest.slice(1); }
+          for (; ;) {
+            const end = /\r\n|\n|\r/.exec(rest); if (!end || end[0] === '\r' && end.index + 1 === rest.length) break;
+            const line = rest.slice(0, end.index); rest = rest.slice(end.index + end[0].length);
+            if (this._state === 2) return;
+            if (!line) { this._last = id; if (data.length) this.dispatchEvent(new MessageEvent(type || 'message', { data: data.join('\n'), lastEventId: id, origin })); data = []; type = ''; continue; }
+            const colon = line.indexOf(':'); if (colon === 0) continue;
+            const name = colon < 0 ? line : line.slice(0, colon); let text = colon < 0 ? '' : line.slice(colon + 1); if (text[0] === ' ') text = text.slice(1);
+            if (name === 'data') data.push(text); else if (name === 'event') type = text; else if (name === 'id') { if (!text.includes('\0')) id = text; } else if (name === 'retry' && /^\d+$/.test(text)) this._wait = +text;
+          }
+        }
+        this._again();
+      } catch (_) { if (!c.signal.aborted) this._again(); }
+    }
+  }
+  for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSED', 2]]) { define(EventSource, name, value); define(EventSource.prototype, name, value); }
   addHandlers(EventSource.prototype, ['open', 'message', 'error']);
 
   // ---- Storage, location, history ----
@@ -1728,6 +2114,463 @@
     return copy(value);
   };
 
+  // ---- Frames ----
+  // Values as text, for pages that share no objects.
+  const toBase64 = (bytes) => { let text = ''; for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(text); };
+  const fromBase64 = (text) => { const raw = atob(text), out = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; };
+  const pack = (value) => {
+    const seen = new Map(), bytes = (v) => toBase64(new Uint8Array(v.buffer || v, v.byteOffset || 0, v.byteLength));
+    const write = (v) => {
+      if (v === undefined) return { u: 1 }; if (v === null || typeof v === 'string' || typeof v === 'boolean') return v;
+      if (typeof v === 'number') return Number.isFinite(v) && !Object.is(v, -0) ? v : { n: String(Object.is(v, -0) ? '-0' : v) }; if (typeof v === 'bigint') return { i: String(v) };
+      if (typeof v === 'function' || typeof v === 'symbol' || v instanceof Node) throw new DOMException(`${String(v)} could not be cloned.`, 'DataCloneError');
+      if (seen.has(v)) return { r: seen.get(v) }; const id = seen.size; seen.set(v, id);
+      if (v instanceof Date) return { d: +v, k: id }; if (v instanceof RegExp) return { x: [v.source, v.flags], k: id };
+      if (v instanceof ArrayBuffer) return { b: bytes(v), k: id }; if (ArrayBuffer.isView(v)) return { t: v.constructor.name, b: bytes(v), k: id };
+      if (v instanceof Map) return { m: [...v].map(([a, b]) => [write(a), write(b)]), k: id }; if (v instanceof Set) return { s: [...v].map(write), k: id };
+      if (v instanceof Error) return { e: [v.name, v.message, v.stack], k: id };
+      if (v instanceof Blob) return { bl: [v.type, toBase64(v._b), v instanceof File ? v.name : null, v.lastModified || 0], k: id };
+      if (Array.isArray(v)) return { a: v.map(write), k: id };
+      return { o: Object.keys(v).map((key) => [key, write(v[key])]), k: id };
+    };
+    return JSON.stringify(write(value));
+  };
+  const unpack = (text) => {
+    const seen = new Map(), keep = (p, v) => { seen.set(p.k, v); return v; };
+    const read = (p) => {
+      if (p === null || typeof p !== 'object') return p; if (p.u) return undefined; if ('n' in p) return Number(p.n); if ('i' in p) return BigInt(p.i); if ('r' in p) return seen.get(p.r);
+      if ('d' in p) return keep(p, new Date(p.d)); if ('x' in p) return keep(p, new RegExp(...p.x));
+      if ('bl' in p) { const [type, data, name, lastModified] = p.bl, raw = fromBase64(data); return keep(p, name === null ? new Blob([raw], { type }) : new File([raw], name, { type, lastModified })); }
+      if ('b' in p) { const raw = typeof p.b === 'string' ? fromBase64(p.b) : new Uint8Array(p.b); return keep(p, !p.t ? raw.buffer : p.t === 'DataView' ? new DataView(raw.buffer) : new (globalThis[p.t] || Uint8Array)(raw.buffer)); }
+      if ('m' in p) { const out = keep(p, new Map()); for (const [a, b] of p.m) out.set(read(a), read(b)); return out; } if ('s' in p) { const out = keep(p, new Set()); for (const x of p.s) out.add(read(x)); return out; }
+      if ('e' in p) { const e = new (globalThis[p.e[0]] || Error)(p.e[1]); e.stack = p.e[2]; return keep(p, e); }
+      if ('a' in p) { const out = keep(p, []); for (const x of p.a) out.push(read(x)); return out; }
+      const out = keep(p, {}); for (const [key, x] of p.o) Object.defineProperty(out, key, { value: read(x), writable: true, enumerable: true, configurable: true }); return out;
+    };
+    return read(JSON.parse(text));
+  };
+
+  // ---- IndexedDB ----
+  // Keys are written so that their order as text is the order of the standard: numbers, dates,
+  // strings, binary and arrays, each marked by a first letter.
+  const keyText = (key, seen = new Set()) => {
+    const number = (n) => { const view = new DataView(new ArrayBuffer(8)); view.setFloat64(0, n); const b = new Uint8Array(view.buffer); if (b[0] & 0x80) for (let i = 0; i < 8; i++) b[i] ^= 0xff; else b[0] |= 0x80; return String.fromCharCode(...b); };
+    const units = (list) => { let out = ''; for (const u of list) out += u < 0x7f ? String.fromCharCode(u + 1) : u < 0x3fff + 0x7f ? String.fromCharCode(0x80 | (u - 0x7f) >> 8, (u - 0x7f) & 0xff) : String.fromCharCode(0xc0 | u >> 10, (u >> 2) & 0xff, (u & 3) << 6); return out + '\0'; };
+    if (typeof key === 'number' && !Number.isNaN(key)) return '\x10' + number(key);
+    if (key instanceof Date && !Number.isNaN(+key)) return '\x20' + number(+key);
+    if (typeof key === 'string') { const list = []; for (let i = 0; i < key.length; i++) list.push(key.charCodeAt(i)); return '\x30' + units(list); }
+    if (key instanceof ArrayBuffer || ArrayBuffer.isView(key)) return '\x40' + units(bytesOf(key));
+    if (Array.isArray(key) && !seen.has(key)) { seen.add(key); let out = '\x50'; for (let i = 0; i < key.length; i++) { const part = keyText(key[i], seen); if (part === null) return null; out += part; } seen.delete(key); return out + '\0'; }
+    return null;
+  };
+  const keyOf = (text) => {
+    let at = 0;
+    const number = () => { const b = new Uint8Array(8); for (let i = 0; i < 8; i++) b[i] = text.charCodeAt(at++); if (b[0] & 0x80) b[0] &= 0x7f; else for (let i = 0; i < 8; i++) b[i] ^= 0xff; return new DataView(b.buffer).getFloat64(0); };
+    const units = () => { const out = []; for (; ;) { const c = text.charCodeAt(at++); if (!c) return out; if (c < 0x80) out.push(c - 1); else if (c < 0xc0) out.push(((c & 0x3f) << 8 | text.charCodeAt(at++)) + 0x7f); else { const b = text.charCodeAt(at++), d = text.charCodeAt(at++); out.push((c & 0x3f) << 10 | b << 2 | d >> 6); } } };
+    const read = () => {
+      const tag = text.charCodeAt(at++);
+      if (tag === 0x10) return number(); if (tag === 0x20) return new Date(number());
+      if (tag === 0x30) return String.fromCharCode(...units()); if (tag === 0x40) return new Uint8Array(units()).buffer;
+      const list = []; while (text.charCodeAt(at)) list.push(read()); at++; return list;
+    };
+    return read();
+  };
+  const dataError = (what) => new DOMException(what, 'DataError');
+  const validKey = (key) => { const text = keyText(key); if (text === null) throw dataError('The parameter is not a valid key.'); return text; };
+  const atPath = (value, path) => {
+    if (Array.isArray(path)) return path.map((one) => atPath(value, one));
+    if (path === '') return value;
+    for (const part of path.split('.')) { if (value === null || value === undefined || typeof value !== 'object' && typeof value !== 'string') return undefined; value = part === 'length' && (typeof value === 'string' || Array.isArray(value)) ? value.length : value[part]; }
+    return value;
+  };
+  class IDBKeyRange {
+    constructor(lower, upper, lowerOpen, upperOpen) { this.lower = lower; this.upper = upper; this.lowerOpen = !!lowerOpen; this.upperOpen = !!upperOpen; }
+    _texts() { return [this.lower === undefined ? null : keyText(this.lower), this.upper === undefined ? null : keyText(this.upper)]; }
+    includes(key) { const t = validKey(key), [l, u] = this._texts(); return (l === null || t > l || !this.lowerOpen && t === l) && (u === null || t < u || !this.upperOpen && t === u); }
+    static only(v) { validKey(v); return new IDBKeyRange(v, v, false, false); }
+    static lowerBound(v, open) { validKey(v); return new IDBKeyRange(v, undefined, open, true); }
+    static upperBound(v, open) { validKey(v); return new IDBKeyRange(undefined, v, true, open); }
+    static bound(l, u, lo, uo) { const a = validKey(l), b = validKey(u); if (a > b || a === b && (lo || uo)) throw dataError('The lower bound is greater than the upper bound.'); return new IDBKeyRange(l, u, lo, uo); }
+  }
+  // A range as the store reads it: low, high, and whether each is left out.
+  const rangeOf = (query) => {
+    if (query === undefined || query === null) return [null, null, false, false];
+    if (query instanceof IDBKeyRange) { const [l, u] = query._texts(); return [l, u, query.lowerOpen, query.upperOpen]; }
+    const t = validKey(query); return [t, t, false, false];
+  };
+  class DOMStringList extends Array { contains(name) { return this.includes(name); } item(i) { return this[i] ?? null; } }
+  const names = (object) => DOMStringList.from(Object.keys(object).sort());
+  class IDBRequest extends EventTarget {
+    constructor(source, transaction) { super(); define(this, '_result', undefined); define(this, '_error', null); this.source = source; this.transaction = transaction; this.readyState = 'pending'; }
+    get result() { if (this.readyState !== 'done') throw new DOMException('The request has not finished.', 'InvalidStateError'); return this._result; }
+    get error() { if (this.readyState !== 'done') throw new DOMException('The request has not finished.', 'InvalidStateError'); return this._error; }
+  }
+  addHandlers(IDBRequest.prototype, ['success', 'error']);
+  class IDBOpenDBRequest extends IDBRequest { }
+  addHandlers(IDBOpenDBRequest.prototype, ['blocked', 'upgradeneeded']);
+  const IDBVersionChangeEvent = eventClass(Event, { oldVersion: 0, newVersion: null });
+  // Fires an event at a request and those around it. Returns whether nobody prevented it.
+  const fire = (target, event, around = []) => {
+    define(event, '_around', around);
+    let go = target.dispatchEvent(event);
+    if (event.bubbles) for (const outer of around) if (!event._stopped) go = outer.dispatchEvent(event) && go;
+    return go;
+  };
+  class IDBTransaction extends EventTarget {
+    constructor(db, stores, mode) {
+      super(); this.db = db; this.mode = mode; this.error = null; this.durability = 'default';
+      for (const [k, v] of Object.entries({ _stores: stores, _queue: [], _state: 'waiting', _id: 0, _meta: null, _handles: new Map(), _active: false })) define(this, k, v);
+    }
+    get objectStoreNames() { return DOMStringList.from([...this._stores].sort()); }
+    objectStore(name) {
+      if (this._state === 'finished') throw new DOMException('The transaction has finished.', 'InvalidStateError');
+      if (!this._stores.includes(name) || !this._schema().stores[name]) throw new DOMException(`No objectStore named ${name} in this transaction.`, 'NotFoundError');
+      let handle = this._handles.get(name); if (!handle) this._handles.set(name, handle = new IDBObjectStore(this, name)); return handle;
+    }
+    _schema() { return this._meta || this.db._meta; }
+    _request(source, work, request = new IDBRequest(source, this)) {
+      if (this._state === 'finished' || !this._active && this._state !== 'waiting') throw new DOMException('The transaction is not active.', 'TransactionInactiveError');
+      request.readyState = 'pending'; this._queue.push([request, work]); this._wake(); return request;
+    }
+    _wake() { if (this._state === 'running' && !this._timer) define(this, '_timer', addTimer(() => { this._timer = 0; this._step(); }, 0, false, [])); }
+    _start() {
+      this._id = native.idbBegin(this.db.name); this._state = 'running';
+      if (this.mode !== 'readonly') { const meta = native.idbMetaIn(this._id); if (meta) this._meta = JSON.parse(meta); }
+      this._active = true; this._wake();
+    }
+    _step() {
+      if (this._state !== 'running') return;
+      // What the last handlers and the promises after them asked for is in; nothing more can be.
+      this._active = false;
+      const next = this._queue.shift();
+      if (!next) { this._finish(); return; }
+      const [request, work] = next; let failed = null;
+      try { request._result = work(); } catch (e) { failed = e; }
+      request.readyState = 'done'; this._active = true;
+      if (failed) {
+        request._error = failed; request._result = undefined; this.error = this.error;
+        const go = fire(request, new Event('error', { bubbles: true, cancelable: true }), [this, this.db]);
+        if (go && this._state === 'running') this._abort(failed);
+      } else {
+        try { fire(request, new Event('success')); } catch (e) { report(e); this._abort(new DOMException('A handler failed.', 'AbortError')); }
+      }
+      // Until the next step, what the handlers and the promises after them ask for goes in.
+      this._wake();
+    }
+    _finish() {
+      if (this._state !== 'running') return; this._state = 'finished';
+      if (this._meta && this.mode !== 'readonly') native.idbSetMeta(this._id, JSON.stringify(this._meta));
+      native.idbCommit(this._id); if (this._meta) this.db._meta = this._meta;
+      this.db._done(this); addTimer(() => fire(this, new Event('complete')), 0, false, []);
+    }
+    _abort(error) {
+      if (this._state === 'finished') return; const was = this._state; this._state = 'finished'; if (this._id) native.idbAbort(this._id);
+      this.error = error || null;
+      const failed = new DOMException('The transaction was aborted.', 'AbortError');
+      for (const [request] of this._queue.splice(0)) { request.readyState = 'done'; request._error = failed; request._result = undefined; fire(request, new Event('error', { bubbles: true, cancelable: true }), [this, this.db]); }
+      if (this.mode === 'versionchange') this.db._aborted(); this.db._done(this);
+      if (was !== 'waiting' || true) addTimer(() => fire(this, new Event('abort', { bubbles: true }), [this.db]), 0, false, []);
+    }
+    abort() { if (this._state === 'finished') throw new DOMException('The transaction has finished.', 'InvalidStateError'); this._abort(null); }
+    commit() { if (this._state === 'running' && !this._queue.length) this._finish(); }
+  }
+  addHandlers(IDBTransaction.prototype, ['complete', 'error', 'abort']);
+  const writable = (tx) => { if (tx.mode === 'readonly') throw new DOMException('The transaction is read-only.', 'ReadOnlyError'); };
+  // Where a store and its indexes keep their entries.
+  const spaceOf = (store, index) => index === undefined ? 's' + store : 'i' + store + '\0' + index;
+  const indexEntries = (definition, value) => {
+    const found = atPath(value, definition.keyPath), out = new Set();
+    if (definition.multiEntry && Array.isArray(found)) { for (const one of found) { const t = keyText(one); if (t !== null) out.add(t); } } else if (found !== undefined) { const t = keyText(found); if (t !== null) out.add(t); }
+    return [...out];
+  };
+  const scanned = (id, space, range, reverse, most) => { const list = native.idbScan(id, space, range[0], range[1], range[2], range[3], reverse, most) || []; const out = []; for (let i = 0; i < list.length; i += 2) out.push([list[i], list[i + 1]]); return out; };
+  class IDBObjectStore {
+    constructor(transaction, name) { this.transaction = transaction; define(this, '_name', name); }
+    _def() { const d = this.transaction._schema().stores[this._name]; if (!d) throw new DOMException('The store was deleted.', 'InvalidStateError'); return d; }
+    get name() { return this._name; } get keyPath() { return this._def().keyPath; } get autoIncrement() { return this._def().autoIncrement; } get indexNames() { return names(this._def().indexes); }
+    _put(value, key, adding) {
+      const tx = this.transaction; writable(tx); const shape = this._def();
+      if (shape.keyPath !== null && key !== undefined) throw dataError('A key was given to a store with a key path.');
+      const copy = unpack(pack(value)); let primary = shape.keyPath !== null ? atPath(copy, shape.keyPath) : key;
+      return tx._request(this, () => {
+        // As the transaction sees it, which may have changed since.
+        const def = this._def();
+        if (primary === undefined) {
+          if (!def.autoIncrement) throw dataError('There is no key.');
+          primary = ++def.current;
+          if (def.keyPath !== null) { const parts = def.keyPath.split('.'); let at = copy; for (const part of parts.slice(0, -1)) at = at[part] ??= {}; at[parts.at(-1)] = primary; }
+        } else if (def.autoIncrement && typeof primary === 'number' && primary >= def.current) def.current = Math.floor(primary);
+        const text = validKey(primary), space = spaceOf(this._name), before = native.idbGet(tx._id, space, text);
+        if (adding && before !== null && before !== undefined) throw new DOMException('A record with that key exists.', 'ConstraintError');
+        const old = before === null || before === undefined ? null : unpack(before);
+        for (const [name, index] of Object.entries(def.indexes)) {
+          const space = spaceOf(this._name, name), fresh = indexEntries(index, copy);
+          if (index.unique) for (const entry of fresh) { const there = scanned(tx._id, space, [entry, entry + '￿', false, false], false, 2).filter(([, p]) => p !== text); if (there.length) throw new DOMException(`The index '${name}' already has that key.`, 'ConstraintError'); }
+          if (old !== null) for (const entry of indexEntries(index, old)) native.idbPut(tx._id, space, entry + text, null);
+          for (const entry of fresh) native.idbPut(tx._id, space, entry + text, text);
+        }
+        native.idbPut(tx._id, space, text, pack(copy)); return primary;
+      });
+    }
+    put(value, key) { return this._put(value, key, false); } add(value, key) { return this._put(value, key, true); }
+    _remove(tx, text) {
+      const def = this._def(), space = spaceOf(this._name), before = native.idbGet(tx._id, space, text); if (before === null || before === undefined) return;
+      const old = unpack(before); for (const [name, index] of Object.entries(def.indexes)) for (const entry of indexEntries(index, old)) native.idbPut(tx._id, spaceOf(this._name, name), entry + text, null);
+      native.idbPut(tx._id, space, text, null);
+    }
+    delete(query) { const tx = this.transaction; writable(tx); const range = rangeOf(query); return tx._request(this, () => { for (const [text] of scanned(tx._id, spaceOf(this._name), range, false, 1e9)) this._remove(tx, text); }); }
+    clear() { const tx = this.transaction; writable(tx); return tx._request(this, () => { native.idbEmpty(tx._id, spaceOf(this._name)); for (const name of Object.keys(this._def().indexes)) native.idbEmpty(tx._id, spaceOf(this._name, name)); }); }
+    _read(query, work) { const tx = this.transaction; this._def(); const range = rangeOf(query); return tx._request(this, () => work(tx._id, range)); }
+    get(query) { if (query === undefined) throw dataError('No key was given.'); return this._read(query, (id, range) => { const [hit] = scanned(id, spaceOf(this._name), range, false, 1); return hit ? unpack(hit[1]) : undefined; }); }
+    getKey(query) { return this._read(query, (id, range) => { const [hit] = scanned(id, spaceOf(this._name), range, false, 1); return hit ? keyOf(hit[0]) : undefined; }); }
+    getAll(query, count) { if (query && typeof query === 'object' && !(query instanceof IDBKeyRange) && !Array.isArray(query) && !(query instanceof Date) && !ArrayBuffer.isView(query) && !(query instanceof ArrayBuffer)) { count = query.count; query = query.query; } return this._read(query, (id, range) => scanned(id, spaceOf(this._name), range, false, count > 0 ? count : 1e9).map(([, v]) => unpack(v))); }
+    getAllKeys(query, count) { return this._read(query, (id, range) => scanned(id, spaceOf(this._name), range, false, count > 0 ? count : 1e9).map(([k]) => keyOf(k))); }
+    count(query) { return this._read(query, (id, range) => scanned(id, spaceOf(this._name), range, false, 1e9).length); }
+    openCursor(query, direction) { return openCursor(this, query, direction, true); }
+    openKeyCursor(query, direction) { return openCursor(this, query, direction, false); }
+    index(name) { if (!this._def().indexes[name]) throw new DOMException(`No index named ${name}.`, 'NotFoundError'); return new IDBIndex(this, name); }
+    createIndex(name, keyPath, options = {}) {
+      const tx = this.transaction; if (tx.mode !== 'versionchange') throw new DOMException('Indexes are made while upgrading.', 'InvalidStateError');
+      const def = this._def(); if (def.indexes[name]) throw new DOMException(`An index named ${name} exists.`, 'ConstraintError');
+      const index = { keyPath, unique: !!options.unique, multiEntry: !!options.multiEntry }; def.indexes[name] = index;
+      for (const [text, value] of scanned(tx._id, spaceOf(this._name), [null, null, false, false], false, 1e9)) for (const entry of indexEntries(index, unpack(value))) native.idbPut(tx._id, spaceOf(this._name, name), entry + text, text);
+      return new IDBIndex(this, name);
+    }
+    deleteIndex(name) { const tx = this.transaction; if (tx.mode !== 'versionchange') throw new DOMException('Indexes are removed while upgrading.', 'InvalidStateError'); const def = this._def(); if (!def.indexes[name]) throw new DOMException(`No index named ${name}.`, 'NotFoundError'); delete def.indexes[name]; native.idbEmpty(tx._id, spaceOf(this._name, name)); }
+  }
+  class IDBIndex {
+    constructor(store, name) { this.objectStore = store; define(this, '_name', name); }
+    _def() { const d = this.objectStore._def().indexes[this._name]; if (!d) throw new DOMException('The index was deleted.', 'InvalidStateError'); return d; }
+    get name() { return this._name; } get keyPath() { return this._def().keyPath; } get unique() { return this._def().unique; } get multiEntry() { return this._def().multiEntry; }
+    // Entries in a range of index keys, each with the key of its record.
+    _entries(id, range, reverse, most, from = null, open = true) {
+      const [l, u, lo, uo] = range; let low = [l, false], high = [u === null ? null : u + '\uffff', false];
+      if (from !== null) { if (reverse) high = [from, open]; else low = [from, open]; }
+      const inside = ([k, p]) => { const own = k.slice(0, k.length - p.length); return (l === null || own > l || !lo && own === l) && (u === null || own < u || !uo && own === u); };
+      const out = []; let bound = null;
+      // Entries outside the range of index keys are passed over a few at a time.
+      for (; ;) {
+        const range = bound === null ? [low[0], high[0], low[1], high[1]] : reverse ? [low[0], bound, low[1], true] : [bound, high[0], true, high[1]];
+        const found = scanned(id, spaceOf(this.objectStore._name, this._name), range, reverse, Math.min(most - out.length + 16, 1e9));
+        for (const entry of found) { if (inside(entry)) { out.push(entry); if (out.length >= most) return out; } }
+        if (found.length < Math.min(most - out.length + 16, 1e9) || !found.length) return out;
+        bound = found.at(-1)[0];
+      }
+    }
+    _read(query, work) { const store = this.objectStore, tx = store.transaction; this._def(); const range = rangeOf(query); return tx._request(this, () => work(tx._id, range)); }
+    _value(id, primary) { return unpack(native.idbGet(id, spaceOf(this.objectStore._name), primary)); }
+    get(query) { return this._read(query, (id, range) => { const [hit] = this._entries(id, range, false, 1); return hit ? this._value(id, hit[1]) : undefined; }); }
+    getKey(query) { return this._read(query, (id, range) => { const [hit] = this._entries(id, range, false, 1); return hit ? keyOf(hit[1]) : undefined; }); }
+    getAll(query, count) { return this._read(query, (id, range) => this._entries(id, range, false, count > 0 ? count : 1e9).map(([, p]) => this._value(id, p))); }
+    getAllKeys(query, count) { return this._read(query, (id, range) => this._entries(id, range, false, count > 0 ? count : 1e9).map(([, p]) => keyOf(p))); }
+    count(query) { return this._read(query, (id, range) => this._entries(id, range, false, 1e9).length); }
+    openCursor(query, direction) { return openCursor(this, query, direction, true); }
+    openKeyCursor(query, direction) { return openCursor(this, query, direction, false); }
+  }
+  class IDBCursor {
+    constructor(source, request, direction, withValue) { this.source = source; this.request = request; this.direction = direction; for (const [k, v] of Object.entries({ _with: withValue, _key: undefined, _primary: undefined, _value: undefined, _at: null, _range: null, _got: false })) define(this, k, v); }
+    get key() { return this._key; } get primaryKey() { return this._primary; }
+    _store() { return this.source instanceof IDBIndex ? this.source.objectStore : this.source; }
+    _move(skip, target) {
+      const tx = this._store().transaction; if (!this._got) throw new DOMException('The cursor is moving.', 'InvalidStateError'); this._got = false;
+      tx._request(this.source, () => this._seek(tx._id, skip, target), this.request); this.request.readyState = 'pending';
+    }
+    // Moves on by `skip` entries, or to a key, and says what is there.
+    _seek(id, skip = 1, target = null) {
+      const reverse = this.direction.startsWith('prev'), unique = this.direction.endsWith('unique'), index = this.source instanceof IDBIndex;
+      for (let left = skip; left > 0; left--) {
+        const [l, u, lo, uo] = this._range, at = this._at, own = at === null ? null : at.slice(0, at.length - this._primaryText.length);
+        let hit;
+        if (index) {
+          let from = at, open = true;
+          if (at !== null && unique) from = reverse ? own : own + '\uffff';
+          if (target !== null && left === 1) [from, open] = [reverse ? target + '\uffff' : target, false];
+          hit = this.source._entries(id, this._range, reverse, 1, from, open)[0];
+        } else {
+          let range = [l, u, lo, uo];
+          if (at !== null) range = reverse ? [l, at, lo, true] : [at, u, true, uo];
+          if (target !== null && left === 1) range = reverse ? [l, target, lo, false] : [target, u, false, uo];
+          hit = scanned(id, spaceOf(this._store()._name), range, reverse, 1)[0];
+        }
+        if (!hit) { this._at = null; return null; }
+        const [text, other] = hit; this._at = text;
+        if (index) { this._primaryText = other; this._key = keyOf(text.slice(0, text.length - other.length)); this._primary = keyOf(other); if (this._with) this._value = this.source._value(id, other); }
+        else { this._primaryText = text; this._key = this._primary = keyOf(text); if (this._with) this._value = unpack(other); }
+      }
+      this._got = true; return this;
+    }
+    advance(count) { if (!(count > 0)) throw new TypeError('The count is not positive.'); this._move(count); }
+    continue(key) { this._move(1, key === undefined ? null : validKey(key)); }
+    continuePrimaryKey(key, primary) { this._move(1, validKey(key) + validKey(primary)); }
+    update(value) { const store = this._store(); if (store.keyPath !== null) { const key = atPath(value, store.keyPath); if (keyText(key) !== this._primaryText) throw dataError('The key of the value changed.'); return store.put(value); } return store.put(value, this._primary); }
+    delete() { const store = this._store(), tx = store.transaction; writable(tx); const text = this._primaryText; return tx._request(store, () => { store._remove(tx, text); }); }
+  }
+  class IDBCursorWithValue extends IDBCursor { get value() { return this._value; } }
+  const openCursor = (source, query, direction = 'next', withValue) => {
+    const store = source instanceof IDBIndex ? source.objectStore : source, tx = store.transaction, request = new IDBRequest(source, tx);
+    const cursor = new (withValue ? IDBCursorWithValue : IDBCursor)(source, request, direction, withValue); cursor._range = rangeOf(query);
+    if (source instanceof IDBIndex && cursor._range[1] !== null) { /* index ranges are cut in _entries */ }
+    cursor._got = true; cursor._got = false;
+    return tx._request(source, () => cursor._seek(tx._id, 1), request);
+  };
+  let connectionId = 0; const connections = new Set();
+  class IDBDatabase extends EventTarget {
+    constructor(name, meta) { super(); this.name = name; for (const [k, v] of Object.entries({ _meta: meta, _closed: false, _running: [], _waiting: [], _upgrade: null, _id: ++connectionId })) define(this, k, v); }
+    get version() { return this._meta.version; } get objectStoreNames() { return names(this._meta.stores); }
+    createObjectStore(name, options = {}) {
+      const tx = this._upgrade; if (!tx || tx._state !== 'running') throw new DOMException('Stores are made while upgrading.', 'InvalidStateError');
+      if (tx._meta.stores[name]) throw new DOMException(`A store named ${name} exists.`, 'ConstraintError');
+      const keyPath = options.keyPath ?? null; if (options.autoIncrement && (keyPath === '' || Array.isArray(keyPath))) throw new DOMException('That key path cannot have keys made for it.', 'InvalidAccessError');
+      tx._meta.stores[name] = { keyPath, autoIncrement: !!options.autoIncrement, current: 0, indexes: {} }; tx._stores.push(name); this._meta = tx._meta;
+      return tx.objectStore(name);
+    }
+    deleteObjectStore(name) {
+      const tx = this._upgrade; if (!tx || tx._state !== 'running') throw new DOMException('Stores are removed while upgrading.', 'InvalidStateError');
+      const def = tx._meta.stores[name]; if (!def) throw new DOMException(`No store named ${name}.`, 'NotFoundError');
+      for (const index of Object.keys(def.indexes)) native.idbEmpty(tx._id, spaceOf(name, index)); native.idbEmpty(tx._id, spaceOf(name)); delete tx._meta.stores[name];
+    }
+    transaction(stores, mode = 'readonly', options = {}) {
+      if (this._closed) throw new DOMException('The connection is closing.', 'InvalidStateError');
+      if (this._upgrade && this._upgrade._state !== 'finished') throw new DOMException('An upgrade is running.', 'InvalidStateError');
+      stores = [...new Set(typeof stores === 'string' ? [stores] : [...stores])]; if (!stores.length) throw new DOMException('No stores were named.', 'InvalidAccessError');
+      for (const name of stores) if (!this._meta.stores[name]) throw new DOMException(`No objectStore named ${name}.`, 'NotFoundError');
+      if (!/^(readonly|readwrite)$/.test(mode)) throw new TypeError('The mode is not valid.');
+      const tx = new IDBTransaction(this, stores, mode); tx.durability = options.durability || 'default'; tx._active = true;
+      this._waiting.push(tx); addTimer(() => { tx._active = false; this._schedule(); }, 0, false, []); return tx;
+    }
+    // Starts the transactions that nothing running stands in the way of, in order.
+    _schedule() {
+      for (const tx of [...this._waiting]) {
+        if (tx._state !== 'waiting') { this._waiting.splice(this._waiting.indexOf(tx), 1); continue; }
+        const clash = (other) => other._stores.some((name) => tx._stores.includes(name)) && (other.mode !== 'readonly' || tx.mode !== 'readonly');
+        const earlier = this._waiting.slice(0, this._waiting.indexOf(tx));
+        if (this._running.some(clash) || earlier.some(clash)) continue;
+        this._waiting.splice(this._waiting.indexOf(tx), 1); this._running.push(tx); tx._start();
+      }
+    }
+    _done(tx) { this._running = this._running.filter((other) => other !== tx); this._schedule(); }
+    _aborted() { }
+    close() { if (this._closed) return; this._closed = true; connections.delete(this); native.idbConnect(this.name, -1); }
+  }
+  addHandlers(IDBDatabase.prototype, ['abort', 'close', 'error', 'versionchange']);
+  const emptyMeta = () => ({ version: 0, stores: {} });
+  const openDatabase = (request, name, version) => {
+    const others = () => [...connections].filter((db) => db.name === name && !db._closed);
+    const known = native.idbMeta(name), meta = known ? JSON.parse(known) : emptyMeta(), old = meta.version;
+    if (version === undefined) version = Math.max(old, 1);
+    if (version < old) { request.readyState = 'done'; request._error = new DOMException(`The requested version (${version}) is less than the existing version (${old}).`, 'VersionError'); fire(request, new Event('error', { bubbles: true, cancelable: true })); return; }
+    const opened = () => { const db = new IDBDatabase(name, meta); connections.add(db); native.idbConnect(name, 1); return db; };
+    if (version === old) { const db = opened(); request.readyState = 'done'; request._result = db; fire(request, new Event('success')); return; }
+    // Others with it open are asked to close it first.
+    for (const db of others()) db.dispatchEvent(new IDBVersionChangeEvent('versionchange', { oldVersion: old, newVersion: version }));
+    const upgrade = () => {
+      if (others().length || native.idbOthers(name) > 0) { if (!request._blocked) { request._blocked = true; native.idbAskClose(name); fire(request, new IDBVersionChangeEvent('blocked', { oldVersion: old, newVersion: version })); } addTimer(upgrade, 50, false, []); return; }
+      const db = opened(), tx = new IDBTransaction(db, Object.keys(meta.stores), 'versionchange');
+      db._upgrade = tx; request.transaction = tx; db._running.push(tx); tx._start(); tx._meta = JSON.parse(JSON.stringify(meta)); tx._meta.version = version; db._meta = tx._meta;
+      request.readyState = 'done'; request._result = db; tx._active = true;
+      try { fire(request, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: version })); } catch (e) { report(e); tx._abort(new DOMException('The upgrade failed.', 'AbortError')); }
+      tx._active = false;
+      tx.addEventListener('complete', () => { request.transaction = null; db._upgrade = null; if (!db._closed) fire(request, new Event('success')); else { request._result = undefined; request._error = new DOMException('The connection was closed.', 'AbortError'); fire(request, new Event('error', { bubbles: true, cancelable: true })); } });
+      tx.addEventListener('abort', () => { request.transaction = null; db._meta = meta; db.close(); request._result = undefined; request._error = tx.error || new DOMException('The upgrade was aborted.', 'AbortError'); fire(request, new Event('error', { bubbles: true, cancelable: true })); });
+      tx._wake();
+    };
+    upgrade();
+  };
+  const indexedDB = {
+    open(name, version) {
+      name = String(name); if (version !== undefined) { version = Number(version); if (!Number.isInteger(version) || version < 1) throw new TypeError('The version is not valid.'); }
+      const request = new IDBOpenDBRequest(null, null); addTimer(() => openDatabase(request, name, version), 0, false, []); return request;
+    },
+    deleteDatabase(name) {
+      name = String(name); const request = new IDBOpenDBRequest(null, null);
+      addTimer(() => { const known = native.idbMeta(name), old = known ? JSON.parse(known).version : 0; for (const db of [...connections].filter((db) => db.name === name)) { db.dispatchEvent(new IDBVersionChangeEvent('versionchange', { oldVersion: old, newVersion: null })); db.close(); } native.idbDelete(name); request.readyState = 'done'; request._result = undefined; fire(request, new IDBVersionChangeEvent('success', { oldVersion: old, newVersion: null })); }, 0, false, []);
+      return request;
+    },
+    databases() { const list = native.idbDatabases() || []; const out = []; for (let i = 0; i < list.length; i += 2) out.push({ name: list[i], version: JSON.parse(list[i + 1]).version }); return Promise.resolve(out); },
+    cmp(a, b) { const x = validKey(a), y = validKey(b); return x < y ? -1 : x > y ? 1 : 0; },
+  };
+  class IDBFactory { } Object.setPrototypeOf(indexedDB, IDBFactory.prototype);
+  // The window of another page, as far as it can be seen from here.
+  const otherWindow = (kind, node) => {
+    const denied = (what) => { throw new DOMException(`Blocked a frame with origin "${location.origin}" from accessing ${what} of another frame.`, 'SecurityError'); };
+    const goTo = (address) => { const url = new URL(address, document.baseURI).href; if (kind === 'frame') node.src = url; else native.leave(url); };
+    const place = new Proxy({}, { get(_, name) { if (name === 'replace' || name === 'assign') return goTo; if (typeof name === 'symbol') return undefined; return denied('location'); }, set(_, name, value) { if (name === 'href') { goTo(value); return true; } return denied('location'); } });
+    const post = (data, origin = '/', transfer) => { if (origin && typeof origin === 'object') origin = origin.targetOrigin || '/'; origin = String(origin); if (origin !== '*' && origin !== '/') { try { origin = new URL(origin).origin; } catch (_) { throw new DOMException(`Invalid target origin '${origin}'.`, 'SyntaxError'); } } native.postMessage(kind, node ? node[ID] : -1, pack(data), origin); };
+    let self; const around = () => kind === 'frame' ? global : kind === 'parent' ? topWindow : self;
+    const seen = { postMessage: post, close() { }, focus() { if (kind === 'frame') node.focus(); }, blur() { }, closed: false, length: 0, opener: null };
+    // A page of the same origin is open to this one, as it is in other browsers.
+    const real = () => native.windowOf(kind === 'frame' ? node[ID] : kind === 'parent' ? -2 : -3);
+    return self = new Proxy(Object.create(null), {
+      get(_, name) {
+        if (name in seen) return kind === 'frame' && name === 'closed' ? !node.isConnected : seen[name];
+        if (name === 'window' || name === 'self' || name === 'frames') return self; if (name === 'parent') return around(); if (name === 'top') return kind === 'frame' && !framed ? global : topWindow;
+        const open = real(); if (open) return open[name];
+        if (name === 'location') return place;
+        if (typeof name === 'symbol' || name === 'then' || name === 'toJSON') return undefined;
+        return denied(`the property "${name}"`);
+      },
+      set(_, name, value) { const open = real(); if (open) { open[name] = value; return true; } if (name === 'location') { goTo(value); return true; } return denied(`the property "${String(name)}"`); },
+      has(_, name) { const open = real(); return open ? name in open : name in seen || name === 'location' || name === 'parent' || name === 'top'; }, getPrototypeOf() { return null; }, ownKeys() { return []; }, defineProperty() { return denied('a property'); }, deleteProperty() { return denied('a property'); },
+    });
+  };
+  // A window this page opened, or with no number the one that opened this page's.
+  const remoteWindow = (id) => {
+    const denied = (what) => { throw new DOMException(`Blocked a page with origin "${location.origin}" from accessing ${what} of another window.`, 'SecurityError'); };
+    const goTo = (address) => { if (id >= 0) native.windowGo(id, new URL(address, document.baseURI).href); };
+    const place = new Proxy({}, { get(_, name) { if (name === 'replace' || name === 'assign') return goTo; if (typeof name === 'symbol') return undefined; return denied('location'); }, set(_, name, value) { if (name === 'href') { goTo(value); return true; } return denied('location'); } });
+    const post = (data, origin = '/') => { if (origin && typeof origin === 'object') origin = origin.targetOrigin || '/'; origin = String(origin); if (origin !== '*' && origin !== '/') { try { origin = new URL(origin).origin; } catch (_) { throw new DOMException(`Invalid target origin '${origin}'.`, 'SyntaxError'); } } native.windowSay(id, pack(data), origin); };
+    let self; const seen = { postMessage: post, close() { if (id >= 0) native.windowClose(id); }, focus() { if (id >= 0) native.windowFocus(id); }, blur() { }, closed: false, length: 0, opener: id >= 0 ? global : null };
+    const real = () => seen.closed ? null : native.windowOf(id >= 0 ? -1000 - id : -1);
+    self = new Proxy(Object.create(null), {
+      get(_, name) { if (name in seen) return seen[name]; if (name === 'window' || name === 'self' || name === 'frames' || name === 'parent' || name === 'top') return self; const open = real(); if (open) return open[name]; if (name === 'location') return place; if (typeof name === 'symbol' || name === 'then' || name === 'toJSON') return undefined; return denied(`the property "${name}"`); },
+      set(_, name, value) { const open = real(); if (open) { open[name] = value; return true; } if (name === 'location') { goTo(value); return true; } if (name === 'opener') return true; return denied(`the property "${String(name)}"`); },
+      has(_, name) { const open = real(); return open ? name in open : name in seen || name === 'location'; }, getPrototypeOf() { return null; }, ownKeys() { return []; }, defineProperty() { return denied('a property'); }, deleteProperty() { return denied('a property'); },
+    });
+    return { self, seen, goTo };
+  };
+  let windowId = 0, opener = null; const openWindows = new Map();
+  const openWindow = (address = '', name = '_blank', features = '') => {
+    let url = 'about:blank'; name = String(name); if (String(address) !== '') { try { url = new URL(address, document.baseURI).href; } catch (_) { throw new DOMException(`The URL '${address}' is invalid.`, 'SyntaxError'); } }
+    if (/^_(self|top|parent)$/i.test(name)) { if (framed && !/^_self$/i.test(name)) native.leave(url); else go(url); return global; }
+    const alone = /\bno(opener|referrer)\b/i.test(features), known = name && !/^_blank$/i.test(name) ? [...openWindows.values()].find((w) => w.name === name && !w.seen.closed) : null;
+    if (known && !alone) { if (String(address) !== '') known.goTo(url); known.seen.focus(); return known.self; }
+    const id = ++windowId; if (!native.openWindow(id, url, !alone)) return null;
+    if (alone || framed) return null;
+    const opened = { ...remoteWindow(id), name }; openWindows.set(id, opened); return opened.self;
+  };
+  const followLink = (link) => { const target = (link.getAttribute('target') || '').toLowerCase(); if (target && !/^_(self|top|parent)$/.test(target)) openWindow(link.href, '_blank', 'noopener'); else if (framed && /^_(top|parent)$/.test(target)) native.leave(link.href); else go(link.href); };
+  // ---- Clipboard ----
+  class DataTransferItemList { constructor(list) { list.forEach((item, i) => { this[i] = item; }); define(this, 'length', list.length); } [Symbol.iterator]() { return Array.prototype.slice.call(this)[Symbol.iterator](); } }
+  class DataTransfer {
+    constructor() { define(this, '_m', new Map()); this.dropEffect = 'none'; this.effectAllowed = 'uninitialized'; }
+    _type(t) { t = String(t).toLowerCase(); return t === 'text' ? 'text/plain' : t === 'url' ? 'text/uri-list' : t; }
+    getData(t) { return this._m.get(this._type(t)) || ''; } setData(t, v) { this._m.set(this._type(t), String(v)); } clearData(t) { if (t === undefined) this._m.clear(); else this._m.delete(this._type(t)); }
+    get types() { return [...this._m.keys()]; } get files() { return []; } get items() { return new DataTransferItemList([...this._m].map(([type, value]) => ({ kind: 'string', type, getAsString(f) { setTimeout(() => f(value)); }, getAsFile: () => null }))); } setDragImage() { }
+  }
+  class ClipboardItem { constructor(data) { define(this, '_d', data); } get types() { return Object.keys(this._d); } async getType(type) { if (!(type in this._d)) throw new DOMException('There is no such type.', 'NotFoundError'); const v = await this._d[type]; return v instanceof Blob ? v : new Blob([v], { type }); } static supports(type) { return /^text\/(plain|html)$/.test(type); } }
+  const refused = () => new DOMException('The clipboard may only be used right after a click or a key.', 'NotAllowedError');
+  let pasteId = 0; const pastes = new Map();
+  class Clipboard extends EventTarget {
+    async writeText(text) { if (!native.copy(String(text))) throw refused(); }
+    readText() { return new Promise((resolve, reject) => { const id = ++pasteId; pastes.set(id, { resolve, reject }); if (!native.paste(id)) { pastes.delete(id); reject(refused()); } }); }
+    async write(items) { if (!native.isActive()) throw refused(); const item = [...items][0], type = item && ['text/plain', 'text/html'].find((t) => item.types.includes(t)); if (!type) throw new DOMException('Only text can be copied.', 'NotAllowedError'); let text = await (await item.getType(type)).text(); if (type === 'text/html') text = new DOMParser().parseFromString(text, 'text/html').body.textContent; if (!native.copy(text)) throw refused(); }
+    async read() { return [new ClipboardItem({ 'text/plain': new Blob([await this.readText()], { type: 'text/plain' }) })]; }
+  }
+  // Lets the page say what is copied. Returns nothing where it leaves that alone.
+  const copying = (cut) => { const data = new DataTransfer(), target = document.deepActive() || document.body || document, event = new ClipboardEvent(cut ? 'cut' : 'copy', { bubbles: true, cancelable: true, composed: true, clipboardData: data }); return target.dispatchEvent(event) ? null : data.getData('text/plain'); };
+  const runCommand = (name, _, value) => {
+    name = String(name).toLowerCase(); const field = document.deepActive(), typing = field && /^(input|textarea)$/.test(field.localName) && !field.readOnly && !field.disabled;
+    const put = (text, inputType) => { field.setRangeText(text, field.selectionStart, field.selectionEnd, 'end'); field.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType, data: text })); };
+    if (name === 'copy' || name === 'cut') { const own = copying(name === 'cut'), text = own === null ? native.selectedText() || '' : own; if (!text) return false; const done = native.copy(text); if (done && own === null && name === 'cut' && typing) put('', 'deleteByCut'); return done; }
+    if (name === 'inserttext' && typing) { put(String(value ?? ''), 'insertText'); return true; }
+    if (name === 'selectall') { if (typing) field.select(); else selectionObject.selectAllChildren(document.body); return true; }
+    return false;
+  };
+  const framed = native.isFramed(), origins = native.frameOrigin();
+  const parentWindow = framed ? otherWindow('parent') : null, topWindow = framed ? (origins.length > 1 ? otherWindow('top') : parentWindow) : null;
+  const frameWindows = new WeakMap();
+  const frameWindow = (node) => { if (!node.isConnected) return null; let w = frameWindows.get(node); if (!w) frameWindows.set(node, w = otherWindow('frame', node)); return w; };
+  const frameList = () => [...document.querySelectorAll('iframe')];
   // ---- Window ----
   const format = (v, depth = 0) => {
     if (typeof v === 'string') return depth ? JSON.stringify(v) : v;
@@ -1753,11 +2596,23 @@
   class Navigator { }
   const navigator = new Navigator();
   Object.defineProperties(Navigator.prototype, Object.fromEntries(Object.entries({
-    userAgent: native.userAgent(), appName: 'Netscape', appVersion: native.userAgent().replace('Mozilla/', ''), product: 'Gecko', vendor: '', platform: '', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, doNotTrack: null, hardwareConcurrency: 4, maxTouchPoints: 0, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [], standalone: false, userActivation: { hasBeenActive: false, isActive: false },
+    userAgent: native.userAgent(), appName: 'Netscape', appVersion: native.userAgent().replace('Mozilla/', ''), product: 'Gecko', vendor: '', platform: /Macintosh/.test(native.userAgent()) ? 'MacIntel' : /Windows/.test(native.userAgent()) ? 'Win32' : 'Linux x86_64', language: 'en-US', languages: ['en-US', 'en'], onLine: true, cookieEnabled: true, doNotTrack: null, hardwareConcurrency: 4, maxTouchPoints: 0, webdriver: false, pdfViewerEnabled: false, plugins: [], mimeTypes: [], standalone: false, userActivation: { get hasBeenActive() { return native.isActive(); }, get isActive() { return native.isActive(); } },
+    userAgentData: (() => {
+      // Client hints, the same as the headers sent with each request.
+      const brands = native.brands().split(', ').map((entry) => { const [, brand, version] = entry.match(/"([^"]*)";v="([^"]*)"/) || []; return { brand, version }; });
+      const platform = native.platform(), full = native.userAgent().match(/Chrome\/([\d.]+)/)?.[1] || '';
+      const data = { brands, mobile: false, platform,
+        getHighEntropyValues: (hints) => Promise.resolve(Object.fromEntries([['brands', brands], ['mobile', false], ['platform', platform],
+          ...[['architecture', /arm/i.test(native.arch()) ? 'arm' : 'x86'], ['bitness', '64'], ['model', ''], ['platformVersion', native.osVersion()],
+            ['uaFullVersion', full], ['fullVersionList', brands.map((b) => ({ brand: b.brand, version: b.brand === 'Chromium' ? full : b.version }))], ['wow64', false]]
+            .filter(([name]) => (hints || []).includes(name))])),
+        toJSON() { return { brands, mobile: false, platform }; } };
+      return data;
+    })(),
     sendBeacon: () => false, vibrate: () => false, javaEnabled: () => false,
-    clipboard: { writeText: () => Promise.reject(new DOMException('Not allowed.', 'NotAllowedError')), readText: () => Promise.reject(new DOMException('Not allowed.', 'NotAllowedError')) },
+    clipboard: new Clipboard(),
     geolocation: { getCurrentPosition(_, fail) { if (fail) setTimeout(() => fail({ code: 1, message: 'denied' })); }, watchPosition: () => 0, clearWatch: quiet },
-    permissions: { query: () => Promise.resolve({ state: 'denied', addEventListener: quiet, removeEventListener: quiet }) },
+    permissions: { query: (what) => Promise.resolve({ name: what && what.name, state: { 'clipboard-write': 'granted', 'clipboard-read': 'prompt' }[what && what.name] || 'denied', onchange: null, addEventListener: quiet, removeEventListener: quiet }) },
     locks: { request: (name, options, callback) => Promise.resolve().then(() => (callback || options)({ name, mode: 'exclusive' })), query: () => Promise.resolve({ held: [], pending: [] }) },
     storage: { estimate: () => Promise.resolve({ quota: 0, usage: 0 }), persist: () => Promise.resolve(false) }, mediaDevices: { getUserMedia: () => Promise.reject(new DOMException('Not allowed.', 'NotAllowedError')), enumerateDevices: () => Promise.resolve([]) },
   }).map(([k, value]) => [k, { get: () => value, configurable: true, enumerable: true }])));
@@ -1792,8 +2647,8 @@
   const getter = (name, get, set) => Object.defineProperty(global, name, { get, set: set || ((value) => Object.defineProperty(global, name, { value, writable: true, configurable: true, enumerable: true })), configurable: true, enumerable: true });
   for (const name of 'WebGLRenderingContext WebGL2RenderingContext WebGLBuffer WebGLTexture WebGLProgram WebGLShader WebGLFramebuffer WebGLRenderbuffer WebGLVertexArrayObject WebGLUniformLocation WebGLSampler WebGLQuery WebGLSync WebGLTransformFeedback WebGLActiveInfo WebGLShaderPrecisionFormat WebGLContextEvent'.split(' ')) Object.defineProperty(global, name, { configurable: true, get() { return webgl().classes[name]; }, set(value) { define(global, name, value); } });
   expose({
-    self: global, frames: global, parent: global, top: global, opener: null, frameElement: null, name: '', closed: false, document, navigator, history, console, crypto, performance, CSS, customElements, localStorage: localArea, sessionStorage: sessionArea, devicePixelRatio: 1, isSecureContext: true, origin: location.origin, length: 0, status: '',
-    screen: Object.assign(new Screen(), { width: native.viewport()[0], height: native.viewport()[1], availWidth: native.viewport()[0], availHeight: native.viewport()[1], colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener: quiet, removeEventListener: quiet } }),
+    self: global, frames: global, parent: parentWindow || global, top: topWindow || global, opener: native.wasOpened() ? (opener = remoteWindow(-1)).self : null, frameElement: null, name: '', closed: false, document, navigator, history, console, crypto, performance, CSS, customElements, localStorage: localArea, sessionStorage: sessionArea, devicePixelRatio: 1, isSecureContext: true, origin: location.origin, length: 0, status: '',
+    screen: Object.assign(new Screen(), { colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener: quiet, removeEventListener: quiet } }),
     visualViewport: Object.assign(viewportEvents, { get width() { return native.viewport()[0]; }, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0 }),
     setTimeout: (f, d, ...a) => addTimer(f, d, false, a), setInterval: (f, d, ...a) => addTimer(f, d, true, a), clearTimeout: clear, clearInterval: clear,
     requestAnimationFrame: (f) => { frames.set(++frameId, f); return frameId; }, cancelAnimationFrame: (id) => { frames.delete(id); },
@@ -1801,13 +2656,16 @@
     queueMicrotask: (f) => { Promise.resolve().then(() => { try { f(); } catch (e) { report(e); } }); },
     addEventListener: (t, f, o) => windowTarget.addEventListener(t, f, o), removeEventListener: (t, f, o) => windowTarget.removeEventListener(t, f, o), dispatchEvent: (e) => windowTarget.dispatchEvent(e),
     getComputedStyle: computedStyles, matchMedia, fetch, atob, btoa, structuredClone, scrollTo, scroll: scrollTo, scrollBy: (x, y) => scrollTo(0, native.scroll()[1] + (typeof x === 'object' ? x.top || 0 : y)), getSelection: () => selectionObject,
-    alert: (m) => native.log('alert: ' + m), confirm: () => false, prompt: () => null, open: () => null, close: quiet, stop: quiet, focus: quiet, blur: quiet, print: quiet, moveTo: quiet, resizeTo: quiet,
+    alert: (m = '') => { native.dialog('alert', String(m), ''); }, confirm: (m = '') => !!native.dialog('confirm', String(m), ''), prompt: (m = '', d = '') => native.dialog('prompt', String(m), String(d ?? '')) ?? null, open: openWindow, close: () => { if (native.wasOpened()) native.windowClose(-1); }, stop: quiet, focus: quiet, blur: quiet, print: quiet, moveTo: quiet, resizeTo: quiet,
     postMessage: (data) => addTimer(() => windowTarget.dispatchEvent(new MessageEvent('message', { data, origin: location.origin, source: global })), 0, false, []), reportError: report,
     Image: function (w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }, Option: function (text = '', value) { const o = document.createElement('option'); o.text = text; if (value !== undefined) o.value = value; return o; }, Audio: function (src) { const a = document.createElement('audio'); if (src) a.src = src; return a; },
-    Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, DragEvent, KeyboardEvent, FocusEvent, InputEvent, CompositionEvent, TouchEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, TransitionEvent, AnimationEvent, ProgressEvent, CloseEvent, SubmitEvent, ClipboardEvent, BeforeUnloadEvent, MediaQueryListEvent,
-    EventTarget, Node, Element, HTMLElement, SVGElement, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Document, Attr, NodeList, HTMLCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, ElementInternals, DOMMatrix, DOMMatrixReadOnly, WebKitCSSMatrix: DOMMatrix, Path2D, CanvasGradient, CanvasPattern, CanvasRenderingContext2D, OffscreenCanvas, OffscreenCanvasRenderingContext2D: CanvasRenderingContext2D, ImageBitmap, ImageData, TextMetrics, createImageBitmap, DOMRect, DOMRectReadOnly, DOMException, Range, NodeFilter, TreeWalker, DOMParser, XMLSerializer, MutationObserver, ResizeObserver, IntersectionObserver, PerformanceObserver, MessageChannel, MessagePort, BroadcastChannel, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, Headers, Request, Response, Blob, File, FormData, ReadableStream, XMLHttpRequest, WebSocket, EventSource, Storage, History, Location, MediaQueryList, Navigator, Screen,
+    Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, DragEvent, KeyboardEvent, FocusEvent, InputEvent, CompositionEvent, TouchEvent, ErrorEvent, PromiseRejectionEvent, MessageEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, StorageEvent, TransitionEvent, AnimationEvent, ProgressEvent, CloseEvent, SubmitEvent, ClipboardEvent, FileList, indexedDB, IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList, Clipboard, ClipboardItem, DataTransfer, DataTransferItemList, BeforeUnloadEvent, MediaQueryListEvent,
+    EventTarget, FontFace, FontFaceSet, Node, Element, HTMLElement, SVGElement, CharacterData, Text, Comment, DocumentFragment, ShadowRoot, Document, Attr, NodeList, HTMLCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet: CSSStyleSheet, CSSRule, CSSStyleRule, CSSMediaRule, CSSGroupingRule, CSSSupportsRule, CSSContainerRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSFontFaceRule, CSSKeyframesRule, CSSKeyframeRule, CSSImportRule, ElementInternals, DOMMatrix, DOMMatrixReadOnly, WebKitCSSMatrix: DOMMatrix, Path2D, CanvasGradient, CanvasPattern, CanvasRenderingContext2D, OffscreenCanvas, OffscreenCanvasRenderingContext2D: CanvasRenderingContext2D, ImageBitmap, ImageData, TextMetrics, createImageBitmap, DOMRect, DOMRectReadOnly, DOMException, Range, NodeFilter, TreeWalker, DOMParser, XMLSerializer, MutationObserver, ResizeObserver, IntersectionObserver, PerformanceObserver, MessageChannel, MessagePort, BroadcastChannel, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, Headers, Request, Response, Blob, File, FormData, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextDecoderStream, TextEncoderStream, CountQueuingStrategy, ByteLengthQueuingStrategy, XMLHttpRequest, WebSocket, EventSource, Storage, History, Location, MediaQueryList, Navigator, Screen,
   });
+  if (native.speechAvailable()) { for (const [name, value] of Object.entries({ SpeechRecognition, SpeechRecognitionEvent, SpeechRecognitionErrorEvent, SpeechGrammarList: class { addFromString() { } addFromURI() { } } })) { define(global, name, value); define(global, 'webkit' + name, value); } }
   Object.defineProperty(global, 'window', { value: global, enumerable: true });
+  Object.defineProperty(global, 'length', { configurable: true, get: () => document.querySelectorAll('iframe').length });
+  for (let i = 0; i < 10; i++) Object.defineProperty(global, i, { configurable: true, get: () => { const n = frameList()[i]; return n ? frameWindow(n) : undefined; } });
   // Elements are reachable from the window by id, behind everything that is really there.
   class Window extends EventTarget { }
   define(global, 'Window', Window);
@@ -1817,12 +2675,167 @@
     set: (t, name, value, self) => Reflect.defineProperty(self, name, { value, writable: true, enumerable: true, configurable: true }),
   }));
   getter('location', () => location, (v) => { location.href = v; });
-  getter('innerWidth', () => native.viewport()[0]); getter('innerHeight', () => native.viewport()[1]); getter('outerWidth', () => native.viewport()[0]); getter('outerHeight', () => native.viewport()[1]);
-  for (const n of ['scrollX', 'pageXOffset']) getter(n, () => native.scroll()[0]); for (const n of ['scrollY', 'pageYOffset']) getter(n, () => native.scroll()[1]); getter('screenX', () => 0); getter('screenY', () => 0);
+  getter('innerWidth', () => native.viewport()[0]); getter('innerHeight', () => native.viewport()[1]); getter('outerWidth', () => native.display()[8]); getter('outerHeight', () => native.display()[9]);
+  for (const n of ['scrollX', 'pageXOffset']) getter(n, () => native.scroll()[0]); for (const n of ['scrollY', 'pageYOffset']) getter(n, () => native.scroll()[1]); for (const n of ['screenX', 'screenLeft']) getter(n, () => native.display()[6]); for (const n of ['screenY', 'screenTop']) getter(n, () => native.display()[7]); getter('devicePixelRatio', () => native.display()[10]);
   Object.defineProperty(viewportEvents, 'height', { get: () => native.viewport()[1] });
   addHandlers(global, [...HANDLED, 'beforeunload', 'hashchange', 'message', 'online', 'offline', 'pagehide', 'pageshow', 'popstate', 'storage', 'unhandledrejection', 'rejectionhandled', 'unload'], () => windowTarget);
 
+  // ---- Being a browser ----
+  {
+  // What every browser has: its objects belong to interfaces of their own names, and it says
+  // what screen and window it is in.
+  const brand = (name, object, parent) => {
+    const Interface = { [name]: function () { throw new TypeError('Illegal constructor'); } }[name];
+    if (parent) Object.setPrototypeOf(Interface.prototype, parent.prototype);
+    Object.defineProperty(Interface.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    if (object) Object.setPrototypeOf(object, Interface.prototype);
+    define(global, name, Interface);
+    return Interface;
+  };
+  Object.defineProperty(Screen.prototype, Symbol.toStringTag, { value: 'Screen', configurable: true }); define(global, 'Screen', Screen);
+  for (const [name, at] of Object.entries({ width: 0, height: 1, availLeft: 2, availTop: 3, availWidth: 4, availHeight: 5 })) {
+    Object.defineProperty(Screen.prototype, name, { get() { return native.display()[at]; }, configurable: true, enumerable: true });
+  }
+  brand('Crypto', crypto);
+  if (crypto.subtle) brand('SubtleCrypto', crypto.subtle);
+  brand('CryptoKey', null);
+  brand('ScreenOrientation', global.screen.orientation, EventTarget);
+  brand('VisualViewport', global.visualViewport, EventTarget);
+  const BarProp = brand('BarProp', null);
+  Object.defineProperty(BarProp.prototype, 'visible', { get: () => true, configurable: true, enumerable: true });
+  for (const name of ['toolbar', 'menubar', 'locationbar', 'personalbar', 'scrollbars', 'statusbar']) define(global, name, Object.create(BarProp.prototype));
+  getter('clientInformation', () => navigator);
+  define(global, 'crossOriginIsolated', false);
+  define(global, 'Selection', selectionObject.constructor);
+  // Permissions, and what is known of each.
+  const PermissionStatus = brand('PermissionStatus', null, EventTarget);
+  const permissions = navigator.permissions, ask = permissions.query;
+  permissions.query = function query(what) { return ask(what).then((status) => Object.setPrototypeOf(status, PermissionStatus.prototype)); };
+  brand('Permissions', permissions);
+  // Notifications are not shown, which is said the way browsers say it.
+  class Notification extends EventTarget {
+    constructor(title) { super(); if (!arguments.length) throw new TypeError("Failed to construct 'Notification': 1 argument required."); throw new TypeError("Failed to construct 'Notification': permission has not been granted."); }
+    static get permission() { return 'denied'; }
+    static get maxActions() { return 2; }
+    static requestPermission(done) { const answer = Promise.resolve('denied'); if (typeof done === 'function') answer.then(done); return answer; }
+  }
+  define(global, 'Notification', Notification);
+  // The browser shows PDFs itself, which pages learn the way the HTML standard says: from a
+  // fixed list of plugins that every such browser gives.
+  const Plugin = brand('Plugin', null), PluginArray = brand('PluginArray', null), MimeType = brand('MimeType', null), MimeTypeArray = brand('MimeTypeArray', null);
+  const listOf = (Kind, items, named) => {
+    const list = Object.create(Kind.prototype);
+    items.forEach((item, index) => Object.defineProperty(list, index, { value: item, enumerable: true }));
+    for (const item of items) if (named(item)) Object.defineProperty(list, named(item), { value: item });
+    Object.defineProperties(list, {
+      length: { value: items.length }, item: { value: function item(index) { return items[index >>> 0] ?? null; } },
+      namedItem: { value: function namedItem(name) { return items.find((item) => named(item) === String(name)) ?? null; } },
+      [Symbol.iterator]: { value: function* values() { yield* items; } },
+    });
+    return list;
+  };
+  const pdfTypes = ['application/pdf', 'text/pdf'].map((type) => Object.assign(Object.create(MimeType.prototype), { type, suffixes: 'pdf', description: 'Portable Document Format' }));
+  const plugins = ['PDF Viewer', 'Chrome PDF Viewer', 'Chromium PDF Viewer', 'Microsoft Edge PDF Viewer', 'WebKit built-in PDF'].map((name) => {
+    const plugin = Object.assign(Object.create(Plugin.prototype), { name, filename: 'internal-pdf-viewer', description: 'Portable Document Format' });
+    pdfTypes.forEach((type, index) => Object.defineProperty(plugin, index, { value: type, enumerable: true }));
+    Object.defineProperty(plugin, 'length', { value: pdfTypes.length });
+    return plugin;
+  });
+  for (const type of pdfTypes) type.enabledPlugin = plugins[0];
+  const pluginList = listOf(PluginArray, plugins, (plugin) => plugin.name);
+  Object.defineProperty(pluginList, 'refresh', { value: function refresh() { } });
+  const typeList = listOf(MimeTypeArray, pdfTypes, (type) => type.type);
+  for (const [name, value] of Object.entries({ plugins: pluginList, mimeTypes: typeList, pdfViewerEnabled: true })) {
+    Object.defineProperty(Navigator.prototype, name, { get: () => value, configurable: true, enumerable: true });
+  }
+  Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { get: () => native.cores(), configurable: true, enumerable: true });
+  // Performance: the page's own timeline, beginning with how it was loaded.
+  const Performance = brand('Performance', performance, EventTarget);
+  const PerformanceEntry = brand('PerformanceEntry', null);
+  const PerformanceMark = brand('PerformanceMark', null, PerformanceEntry), PerformanceMeasure = brand('PerformanceMeasure', null, PerformanceEntry);
+  const PerformanceResourceTiming = brand('PerformanceResourceTiming', null, PerformanceEntry);
+  const PerformanceNavigationTiming = brand('PerformanceNavigationTiming', null, PerformanceResourceTiming);
+  brand('PerformancePaintTiming', null, PerformanceEntry);
+  const moments = { interactive: 0, loaded: 0, complete: 0 };
+  document.addEventListener('DOMContentLoaded', () => { moments.interactive = moments.loaded = native.now(); });
+  windowTarget.addEventListener('load', () => { moments.complete = native.now(); });
+  const entry = (Kind, fields) => { const made = Object.create(Kind.prototype); for (const [name, value] of Object.entries(fields)) Object.defineProperty(made, name, typeof value === 'function' ? { get: value, enumerable: true } : { value, enumerable: true }); made.toJSON = function toJSON() { return Object.fromEntries(Object.keys(fields).map((name) => [name, made[name]])); }; return made; };
+  const navigation = entry(PerformanceNavigationTiming, {
+    name: location.href, entryType: 'navigation', startTime: 0, initiatorType: 'navigation', nextHopProtocol: 'h2', type: 'navigate', redirectCount: 0,
+    workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: 0, domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0, secureConnectionStart: 0,
+    requestStart: 0, responseStart: 0, responseEnd: 0, transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, unloadEventStart: 0, unloadEventEnd: 0,
+    domInteractive: () => moments.interactive, domContentLoadedEventStart: () => moments.loaded, domContentLoadedEventEnd: () => moments.loaded,
+    domComplete: () => moments.complete, loadEventStart: () => moments.complete, loadEventEnd: () => moments.complete, duration: () => moments.complete,
+  });
+  const timeline = [navigation];
+  const kept = (type) => timeline.filter((made) => !type || made.entryType === type);
+  Object.assign(performance, {
+    getEntries: () => kept(), getEntriesByType: (type) => kept(String(type)), getEntriesByName: (name, type) => kept(type).filter((made) => made.name === String(name)),
+    mark: (name, options = {}) => { const made = entry(PerformanceMark, { name: String(name), entryType: 'mark', startTime: options.startTime ?? native.now(), duration: 0, detail: options.detail ?? null }); timeline.push(made); return made; },
+    measure: (name, start, end) => {
+      const at = (mark, fallback) => typeof mark === 'number' ? mark : (kept('mark').filter((made) => made.name === mark).pop()?.startTime ?? fallback);
+      const from = at(typeof start === 'object' && start ? start.start : start, 0), to = at(typeof start === 'object' && start ? start.end : end, native.now());
+      const made = entry(PerformanceMeasure, { name: String(name), entryType: 'measure', startTime: from, duration: to - from, detail: null }); timeline.push(made); return made;
+    },
+    clearMarks: (name) => { for (let i = timeline.length - 1; i >= 0; i--) if (timeline[i].entryType === 'mark' && (name === undefined || timeline[i].name === name)) timeline.splice(i, 1); },
+    clearMeasures: (name) => { for (let i = timeline.length - 1; i >= 0; i--) if (timeline[i].entryType === 'measure' && (name === undefined || timeline[i].name === name)) timeline.splice(i, 1); },
+    toJSON: () => ({ timeOrigin: performance.timeOrigin, timing: performance.timing, navigation: performance.navigation }),
+  });
+  if (!performance.navigation) performance.navigation = { type: 0, redirectCount: 0 };
+  // Reading files and other blobs, as pages did before blobs could read themselves.
+  class FileReader extends EventTarget {
+    constructor() { super(); this.readyState = 0; this.result = null; this.error = null; this._run = 0; for (const n of ['onloadstart', 'onprogress', 'onload', 'onabort', 'onerror', 'onloadend']) this[n] = null; }
+    _read(blob, how) {
+      if (this.readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError');
+      if (!(blob instanceof Blob)) throw new TypeError("Failed to execute 'read' on 'FileReader': parameter 1 is not of type 'Blob'.");
+      const run = ++this._run; this.readyState = 1; this.result = null; this.error = null;
+      const tell = (type) => { const event = new ProgressEvent(type, { lengthComputable: true, loaded: blob.size, total: blob.size }); this.dispatchEvent(event); if (typeof this['on' + type] === 'function') this['on' + type].call(this, event); };
+      addTimer(() => tell('loadstart'), 0, false, []);
+      blob.arrayBuffer().then((buffer) => {
+        if (run !== this._run) return;
+        const bytes = new Uint8Array(buffer);
+        this.result = how === 'buffer' ? buffer : how === 'text' ? new TextDecoder(this._encoding || 'utf-8').decode(bytes)
+          : how === 'binary' ? Array.from(bytes, (b) => String.fromCharCode(b)).join('')
+          : `data:${blob.type || 'application/octet-stream'};base64,${btoa(Array.from(bytes, (b) => String.fromCharCode(b)).join(''))}`;
+        this.readyState = 2; tell('progress'); tell('load'); tell('loadend');
+      }, (error) => { if (run !== this._run) return; this.readyState = 2; this.error = error; tell('error'); tell('loadend'); });
+    }
+    readAsArrayBuffer(blob) { this._read(blob, 'buffer'); }
+    readAsText(blob, encoding) { this._encoding = encoding; this._read(blob, 'text'); }
+    readAsDataURL(blob) { this._read(blob, 'url'); }
+    readAsBinaryString(blob) { this._read(blob, 'binary'); }
+    abort() { if (this.readyState !== 1) return; this._run++; this.readyState = 2; this.result = null; const event = new ProgressEvent('abort'); this.dispatchEvent(event); if (typeof this.onabort === 'function') this.onabort(event); }
+  }
+  Object.assign(FileReader, { EMPTY: 0, LOADING: 1, DONE: 2 });
+  define(global, 'FileReader', FileReader);
+  }
+
   // ---- Input ----
+  // What someone picks for a field: files, a date or a colour. Returns whether it is one that is picked for.
+  const picked = (field, value, many) => { if (many) { prop(field).files = value; native.setValue(field[ID], fileNames(value)); } else { field.value = value; } field.dispatchEvent(new Event('input', { bubbles: true, composed: true })); field.dispatchEvent(new Event('change', { bubbles: true })); };
+  const pick = (field) => {
+    if (field.localName !== 'input' || field.disabled || field.readOnly) return false;
+    const type = field.type;
+    if (type === 'file') {
+      const list = native.chooseFiles(field.accept || '', field.multiple, field.webkitdirectory) || [];
+      if (!list.length) { field.dispatchEvent(new Event('cancel', { bubbles: true })); return true; }
+      const files = []; for (let i = 0; i < list.length; i += 3) { const bytes = native.readChosen(i / 3); if (!bytes) continue; const name = list[i]; files.push(new File([bytes], name, { type: typeOfName(name), lastModified: +list[i + 1] })); }
+      picked(field, new FileList(files), true); return true;
+    }
+    if (/^(date|time|datetime-local|month|week)$/.test(type)) { const value = native.pickDate(type, field.value); if (value !== null && value !== undefined && value !== field.value) picked(field, value); return true; }
+    if (type === 'color') { const value = native.pickColor(field.value || '#000000'); if (value && value !== field.value) picked(field, value); return true; }
+    return false;
+  };
+  const fileNames = (list) => list.length > 1 ? list.length + ' files' : list.length ? list[0].name : '';
+  const typeOfName = (name) => ({ pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', txt: 'text/plain', md: 'text/markdown', markdown: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html', yaml: 'application/yaml', yml: 'application/yaml', mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', mp4: 'video/mp4', mov: 'video/quicktime', zip: 'application/zip', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' })[(name.split('.').pop() || '').toLowerCase()] || '';
+  // Saves what a link leads to, as its `download` attribute asks.
+  const download = (link) => {
+    const href = link.href, given = link.getAttribute('download'), name = given || decodeURIComponent((href.split(/[?#]/)[0].split('/').pop()) || '') || 'download';
+    const bytes = localBytes(href);
+    if (bytes) return native.download(name, bytes);
+    if (/^https?:/.test(href)) return native.download(given || '', href);
+    return false;
+  };
   const activateClick = (target, init) => {
     const box = target.closest('input[type=checkbox], input[type=radio]') && target.localName === 'input' ? target : null, before = box && box.checked;
     if (box && !box.disabled) Object.getOwnPropertyDescriptor(Input.prototype, 'checked').set.call(box, box.type === 'radio' ? true : !before);
@@ -1830,13 +2843,18 @@
     if (box) { if (!go) box.checked = before; else if (box.checked !== before) { box.dispatchEvent(new Event('input', { bubbles: true })); box.dispatchEvent(new Event('change', { bubbles: true })); } return false; }
     if (!go) return false;
     const menu = target.closest('select');
+    const chosen = menu && !menu.multiple && !menu.disabled ? native.chooseOption(menu[ID]) : undefined;
+    if (typeof chosen === 'number') { const i = chosen; if (i >= 0 && i !== menu.selectedIndex && menu.options[i] && !menu.options[i].disabled) { menu.selectedIndex = i; menu.dispatchEvent(new Event('input', { bubbles: true, composed: true })); menu.dispatchEvent(new Event('change', { bubbles: true })); } return false; }
     if (menu && !menu.multiple && !menu.disabled) { const options = menu.options; for (let n = 1; n <= options.length; n++) { const i = (menu.selectedIndex + n) % options.length; if (!options[i].disabled) { if (i !== menu.selectedIndex) { menu.selectedIndex = i; menu.dispatchEvent(new Event('input', { bubbles: true, composed: true })); menu.dispatchEvent(new Event('change', { bubbles: true })); } break; } } return false; }
     const label = target.closest('label'), control = label && label.control;
     if (control && !control.contains(target)) { control.focus(); if (/^(checkbox|radio)$/.test(control.type)) { activateClick(control, init); return false; } }
     const summary = target.closest('summary'); if (summary && summary.parentElement && summary.parentElement.localName === 'details') { const d = summary.parentElement; d.open = !d.open; d.dispatchEvent(new Event('toggle')); return false; }
     const button = target.closest('button, input[type=submit], input[type=image]');
     if (button && !button.disabled && button.form && button.type !== 'button') { if (button.type === 'reset') button.form.reset(); else button.form.requestSubmit(button); return false; }
+    const field = target.closest('input'); if (field && pick(field)) return false;
+    if (label && control && control.localName === 'input' && pick(control)) return false;
     let link = target.closest('a[href]');
+    if (link && link.hasAttribute('download')) { download(link); return false; }
     for (let root = target.getRootNode(); !link && root instanceof ShadowRoot; root = root.host.getRootNode()) link = root.host.closest('a[href]');
     if (link && link.getAttribute('href').startsWith('#')) { go2(link); return false; }
     if (link && /^javascript:/i.test(link.getAttribute('href'))) return false;
@@ -1845,21 +2863,43 @@
   const go2 = (link) => go(link.href);
   const interactive = (n) => { for (; n; ) { const found = n.closest('a[href], button, input, select, textarea, [tabindex], [contenteditable]'); if (found) return found; const root = n.getRootNode(); n = root instanceof ShadowRoot ? root.host : null; } return null; };
 
+  // What the pointer is over, and what it was pressed on.
+  let under = null, pressed = null;
+  const element_ = (id) => { let n = id === null || id < 0 ? null : wrap(id); if (n && n.nodeType !== 1) n = n.parentElement || (n.parentNode instanceof ShadowRoot ? n.parentNode.host : null); return n; };
+  const mouseInit = (clientX, clientY, extra) => { const [sx, sy] = native.scroll(); return { bubbles: true, cancelable: true, composed: true, clientX, clientY, screenX: clientX, screenY: clientY, pageX: clientX + sx, pageY: clientY + sy, view: global, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra }; };
+  const around = (n) => { const list = []; for (; n; n = n.parentElement || (n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null)) list.push(n); return list; };
+  const pointAt = (id, x, y, buttons) => {
+    const target = element_(id), before = under && under.isConnected ? under : null, init = mouseInit(x, y, { buttons });
+    const fire = (n, name, extra) => { n.dispatchEvent(new PointerEvent('pointer' + name, { ...init, ...extra })); n.dispatchEvent(new MouseEvent('mouse' + name, { ...init, ...extra })); };
+    if (target !== before) {
+      under = target; const was = around(before), is = around(target), quiet = { bubbles: false, cancelable: false };
+      if (before) { fire(before, 'out', { relatedTarget: target }); for (const n of was) if (!is.includes(n)) fire(n, 'leave', { ...quiet, relatedTarget: target }); }
+      if (target) { fire(target, 'over', { relatedTarget: before }); for (const n of is.reverse()) if (!was.includes(n)) fire(n, 'enter', { ...quiet, relatedTarget: before }); }
+    }
+    if (target && target.isConnected) fire(target, 'move', {});
+    return target;
+  };
+
   const hooks = {
     timers: (now) => runOneTimer(now),
     frame(now) {
       let worked = false;
+      for (const w of [...fontWaiters]) if (w.test()) { fontWaiters.delete(w); w.resolve(); worked = true; if (!fontWaiters.size) { const e = new Event('loadingdone'); e.fontfaces = []; fontSet.dispatchEvent(e); } }
       if (frames.size) { const due = frames; frames = new Map(); worked = true; for (const f of due.values()) try { f.call(global, now); } catch (e) { report(e); } }
       for (const observer of [...layoutObservers]) worked = observer._check() || worked;
       if (contexts.size) worked = showAll() || worked;
       return worked;
     },
-    fetched(id, status, url, headers, body) {
-      const waiting = fetches.get(id); if (!waiting) return; fetches.delete(id);
-      if (!status) { waiting.reject(new TypeError('Failed to fetch')); return; }
+    fetched(id, status, url, headers) {
+      const entry = fetches.get(id); if (!entry) return;
+      if (!status) { fetches.delete(id); entry.reject(new TypeError('Failed to fetch')); return; }
       const pairs = []; for (let i = 0; i < headers.length; i += 2) if (!/^set-cookie/.test(headers[i])) pairs.push([headers[i], headers[i + 1]]);
-      const response = new Response(null, { status, headers: pairs }); response._bytes = body; response.url = url; response.type = 'cors'; waiting.resolve(response);
+      const response = new Response(null, { status, headers: pairs }); response.url = url; response.type = 'cors';
+      if (!(entry.method === 'HEAD' || status === 204 || status === 205 || status === 304)) response._stream = new ReadableStream({ start(c) { entry.stream = c; }, cancel() { fetches.delete(id); native.fetchStop(id); } });
+      entry.resolve(response);
     },
+    fetchPart(id, bytes) { const entry = fetches.get(id); if (entry && entry.stream) entry.stream.enqueue(bytes); },
+    fetchEnd(id, fine) { const entry = fetches.get(id); fetches.delete(id); if (!entry || !entry.stream) return; if (fine) entry.stream.close(); else entry.stream.error(new TypeError('network error')); },
     pictured(id, own) { const node = wrap(id); if (node) { const p = prop(node); p.clean = own || !!p.cross; } },
     notify(id, type) { const node = wrap(id); if (node) { prop(node).loaded = type === 'load'; prop(node).failed = type === 'error'; node.dispatchEvent(new Event(type)); } },
     currentScript(id) { flushWritten(true); written = null; currentScript = id === null ? null : wrap(id); },
@@ -1882,34 +2922,92 @@
     stored(key, oldValue, newValue, url) { windowTarget.dispatchEvent(new StorageEvent('storage', { key, oldValue, newValue, url, storageArea: localArea })); },
     travel(delta) { if (!entries[position + delta]) return false; travel(delta); return true; },
     scrolled() { document.dispatchEvent(new Event('scroll', { bubbles: true })); },
+    elementScrolled(id) { const node = wrap(id); if (node) node.dispatchEvent(new Event('scroll')); },
     resized() {
       windowTarget.dispatchEvent(new Event('resize')); viewportEvents.dispatchEvent(new Event('resize'));
       for (const ref of queries) { const q = ref.deref(); if (!q) { queries.delete(ref); continue; } const now = q.matches; if (now !== q._last) { q._last = now; q.dispatchEvent(new MediaQueryListEvent('change', { media: q.media, matches: now })); } }
     },
-    click(id, clientX, clientY) {
-      let target = wrap(id); if (target && target.nodeType !== 1) target = target.parentElement; if (!target) return true;
-      const init = { bubbles: true, cancelable: true, composed: true, clientX, clientY, pageX: clientX, pageY: clientY + native.scroll()[1], view: global }, fire = (C, type, extra) => target.dispatchEvent(new C(type, { ...init, ...extra }));
-      fire(PointerEvent, 'pointerover'); fire(MouseEvent, 'mouseover'); fire(PointerEvent, 'pointermove'); fire(MouseEvent, 'mousemove');
-      fire(PointerEvent, 'pointerdown', { buttons: 1, pressure: 0.5 });
-      if (fire(MouseEvent, 'mousedown', { buttons: 1, detail: 1 })) moveFocus(interactive(target) || null);
-      fire(PointerEvent, 'pointerup'); fire(MouseEvent, 'mouseup', { detail: 1 });
-      return target.isConnected && !target.disabled ? activateClick(target, init) : false;
-    },
-    key(key) {
-      const target = document.deepActive() || document.body, codes = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ' ': 32, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39 }, code = codes[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-      const init = { key, code: key.length === 1 && /[a-z]/i.test(key) ? 'Key' + key.toUpperCase() : key, keyCode: code, which: code, bubbles: true, cancelable: true, composed: true };
-      const go = target.dispatchEvent(new KeyboardEvent('keydown', init)); target.dispatchEvent(new KeyboardEvent('keyup', init));
-      if (go && key === 'Enter' && target.localName === 'input' && target.form) { const button = [...target.form.elements].find((e) => e.localName === 'button' ? e.type === 'submit' : /^(submit|image)$/.test(e.type)); if (!button) target.form.requestSubmit(); else if (!button.disabled) activateClick(button, { bubbles: true, cancelable: true, composed: true }); return false; }
+    moved(id, clientX, clientY, buttons) { pointAt(id, clientX, clientY, buttons); },
+    press(id, clientX, clientY, detail, shiftKey) {
+      const target = pointAt(id, clientX, clientY, 1) || document.documentElement, init = mouseInit(clientX, clientY, { shiftKey }); pressed = target; if (!target) return true;
+      target.dispatchEvent(new PointerEvent('pointerdown', { ...init, buttons: 1, pressure: 0.5 }));
+      const go = target.isConnected ? target.dispatchEvent(new MouseEvent('mousedown', { ...init, buttons: 1, detail })) : true;
+      if (go) moveFocus(interactive(target) || null);
       return go;
     },
-    typed(id, text) {
-      const field = wrap(id); if (!field || field.disabled || field.readOnly) return;
+    release(id, clientX, clientY, detail) {
+      const target = element_(id) || document.documentElement, init = mouseInit(clientX, clientY, {}), from = pressed; pressed = null; if (!target) return false;
+      target.dispatchEvent(new PointerEvent('pointerup', init)); target.dispatchEvent(new MouseEvent('mouseup', { ...init, detail }));
+      // A click happens on what both the press and the release were in.
+      let both = from; while (both && both !== target && !both.contains(target)) both = both.parentElement;
+      if (!both || !both.isConnected || both.matches(':disabled')) return false;
+      const go = activateClick(both, { ...init, detail });
+      if (detail === 2 && both.isConnected) both.dispatchEvent(new MouseEvent('dblclick', { ...init, detail }));
+      return go;
+    },
+    click(id, clientX, clientY) { hooks.press(id, clientX, clientY, 1, false); return pressed ? hooks.release(id, clientX, clientY, 1) : true; },
+    heard(id, ...parts) { const speech = speeches.get(id); if (speech) speech._heard(...parts); },
+    message(data, origin, from) { const node = from >= 0 ? wrap(from) : null, source = node ? frameWindow(node) : parentWindow; windowTarget.dispatchEvent(new MessageEvent('message', { data: unpack(data), origin, source })); },
+    idbAsked(name) { for (const db of [...connections].filter((db) => db.name === name && !db._closed)) db.dispatchEvent(new IDBVersionChangeEvent('versionchange', { oldVersion: db.version, newVersion: null })); },
+    told(data, origin, from) { const known = from >= 0 ? openWindows.get(from) : opener; windowTarget.dispatchEvent(new MessageEvent('message', { data: unpack(data), origin, source: known ? known.self : null })); },
+    windowClosed(id) { const known = openWindows.get(id); if (known) { known.seen.closed = true; openWindows.delete(id); } },
+    pasted(id, text) { const waiting = pastes.get(id); pastes.delete(id); if (!waiting) return; if (text === null) waiting.reject(new DOMException('Reading the clipboard was not allowed.', 'NotAllowedError')); else waiting.resolve(text); },
+    copying,
+    pasting(text) { const data = new DataTransfer(); data.setData('text/plain', text); const target = document.deepActive() || document.body || document; return target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: data })); },
+    moveFocus(id) { moveFocus(element_(id)); },
+    selectStart(id) { const n = element_(id); return !n || n.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true, composed: true })); },
+    selected() { document.dispatchEvent(new Event('selectionchange')); const a = document.deepActive(); if (a) a.dispatchEvent(new Event('selectionchange', { bubbles: true })); },
+    key(key, held) {
+      const target = document.deepActive() || document.body, codes = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ' ': 32, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34 }, code = codes[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+      const init = { key, code: key.length === 1 && /[a-z]/i.test(key) ? 'Key' + key.toUpperCase() : key, keyCode: code, which: code, bubbles: true, cancelable: true, composed: true, shiftKey: !!(held & 1), ctrlKey: !!(held & 2), altKey: !!(held & 4), metaKey: !!(held & 8) };
+      const go = target.dispatchEvent(new KeyboardEvent('keydown', init)); target.dispatchEvent(new KeyboardEvent('keyup', init));
+      if (go && key === 'Enter' && target.localName === 'input' && target.form) { const button = [...target.form.elements].find((e) => e.localName === 'button' ? e.type === 'submit' : /^(submit|image)$/.test(e.type)); if (!button) target.form.requestSubmit(); else if (!button.disabled) activateClick(button, { bubbles: true, cancelable: true, composed: true }); return false; }
+      if (go && target !== document.body) {
+        const pressable = target.closest('button, summary, input[type=submit], input[type=button], input[type=reset], input[type=image], input[type=checkbox], input[type=radio]') === target;
+        if (key === 'Enter' && (pressable && !/^(checkbox|radio)$/.test(target.type) || target.matches('a[href]'))) { target.click(); return false; }
+        if (key === ' ' && pressable) { target.click(); return false; }
+        const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[key];
+        if (step && target.localName === 'select' && !target.multiple) { for (let i = target.selectedIndex + step; i >= 0 && i < target.options.length; i += step) if (!target.options[i].disabled) { target.selectedIndex = i; target.dispatchEvent(new Event('input', { bubbles: true, composed: true })); target.dispatchEvent(new Event('change', { bubbles: true })); break; } return false; }
+        if (key === ' ' && target.localName === 'select') { activateClick(target, {}); return false; }
+        if (step && target.matches('input[type=radio]') && target.name) { const all = [...(target.form || document).querySelectorAll(`input[type=radio][name="${CSS.escape(target.name)}"]`)].filter((r) => !r.disabled && r.form === target.form), next = all[(all.indexOf(target) + step + all.length) % all.length]; if (next && next !== target) { moveFocus(next); activateClick(next, {}); } return false; }
+      }
+      return go;
+    },
+    typed(id, text, inputType, data, start, end) {
+      const field = wrap(id); if (!field || field.matches(':disabled') || field.readOnly) return;
+      if (!field.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType, data }))) return;
       const proto = field.localName === 'textarea' ? TextArea.prototype : Input.prototype;
       // Past any wrapper a framework put on the instance, as real typing is.
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(field, text);
-      field.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+      if (start >= 0) native.select(id, start, end);
+      field.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType, data }));
+      hooks.selected();
     },
     evaluate(source) { try { return ['ok', format((0, eval)(source))]; } catch (e) { return ['error', e && e.stack || String(e)]; } },
   };
+  // ---- The browser's own functions ----
+  // Built into the browser, its functions say they are native, as every browser's do, rather
+  // than showing how this one happens to write them. Only what is here before pages run is.
+  {
+    const natives = new WeakSet(), seen = new WeakSet();
+    const visit = (object, depth) => {
+      if (object === null || (typeof object !== 'object' && typeof object !== 'function') || seen.has(object) || depth > 5) return;
+      seen.add(object);
+      for (const key of Reflect.ownKeys(object)) {
+        let found; try { found = Object.getOwnPropertyDescriptor(object, key); } catch (_) { continue; }
+        if (!found) continue;
+        for (const value of [found.value, found.get, found.set]) {
+          if (typeof value === 'function') { natives.add(value); visit(value, depth + 1); if (value.prototype) visit(value.prototype, depth + 1); }
+          else if (value && typeof value === 'object') visit(value, depth + 1);
+        }
+      }
+      visit(Object.getPrototypeOf(object), depth + 1);
+    };
+    visit(global, 0);
+    const source = Function.prototype.toString;
+    const toString = { toString() { return natives.has(this) ? `function ${String(this.name ?? '').replace(/^bound /, '')}() { [native code] }` : Reflect.apply(source, this, []); } }.toString;
+    natives.add(toString);
+    Object.defineProperty(Function.prototype, 'toString', { value: toString, writable: true, configurable: true, enumerable: false });
+  }
   return hooks;
 })

@@ -97,12 +97,12 @@ fn is_simple_header(name: &str, value: &str) -> bool {
 }
 
 /// Sends a request for a page, following redirects and applying the policy at every step.
-pub fn perform(
+pub fn perform<R: AsRef<Reply>>(
     page: &str,
     mut request: Request,
     mode: Mode,
-    send: &dyn Fn(&Request) -> Result<Reply, String>,
-) -> Result<Reply, String> {
+    send: &dyn Fn(&Request) -> Result<R, String>,
+) -> Result<R, String> {
     const MAX_REDIRECTS: usize = 10;
     const CONTROLLED: &[&str] = &[
         "origin",
@@ -161,18 +161,19 @@ pub fn perform(
             outgoing.headers.push(("Origin".to_owned(), from));
         }
         let reply = send(&outgoing)?;
-        if cross && mode == Mode::Cors && !allows(&reply, own.as_deref(), include) {
+        if cross && mode == Mode::Cors && !allows(reply.as_ref(), own.as_deref(), include) {
             return Err(format!("{}: not allowed across origins", request.url));
         }
-        let target = match reply.status {
-            301 | 302 | 303 | 307 | 308 => reply.header("location"),
+        let status = reply.as_ref().status;
+        let target = match status {
+            301 | 302 | 303 | 307 | 308 => reply.as_ref().header("location"),
             _ => None,
         };
         let Some(target) = target.and_then(|target| crate::url::resolve(&request.url, target))
         else {
             return Ok(reply);
         };
-        if reply.status == 303 || (reply.status < 303 && request.method == "POST") {
+        if status == 303 || (status < 303 && request.method == "POST") {
             request.method = "GET".to_owned();
             request.body = None;
             request
@@ -197,13 +198,13 @@ fn allows(reply: &Reply, own: Option<&str>, credentials: bool) -> bool {
     named && (!credentials || reply.header("access-control-allow-credentials") == Some("true"))
 }
 
-fn preflight(
+fn preflight<R: AsRef<Reply>>(
     from: &str,
     request: &Request,
     headers: &[String],
     simple_method: bool,
     credentials: bool,
-    send: &dyn Fn(&Request) -> Result<Reply, String>,
+    send: &dyn Fn(&Request) -> Result<R, String>,
 ) -> Result<(), String> {
     let mut ask = Request {
         method: "OPTIONS".to_owned(),
@@ -215,8 +216,8 @@ fn preflight(
                 request.method.clone(),
             ),
         ],
-        body: None,
         credentials: Credentials::Omit,
+        ..Request::default()
     };
     if !headers.is_empty() {
         ask.headers.push((
@@ -225,6 +226,7 @@ fn preflight(
         ));
     }
     let reply = send(&ask)?;
+    let reply = reply.as_ref();
     let listed = |name: &str, wanted: &str, wildcard: bool| {
         reply.header(name).is_some_and(|value| {
             value
@@ -234,7 +236,7 @@ fn preflight(
         })
     };
     let fine = (200..300).contains(&reply.status)
-        && allows(&reply, Some(from), credentials)
+        && allows(reply, Some(from), credentials)
         && (simple_method || listed("access-control-allow-methods", &request.method, true))
         && headers.iter().all(|name| {
             listed(

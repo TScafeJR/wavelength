@@ -1,9 +1,10 @@
 //! Cookies: what sites ask to be remembered and when it is sent back.
 //!
-//! They are kept in memory and end with the session. Only requests to the site
+//! Those that are to outlive the session can be kept on disk by the window. Only requests to the site
 //! of the page itself carry them, so one site cannot follow people across others.
 
-use std::time::{Duration, SystemTime};
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::policy::{host, origin};
 use crate::suffix;
@@ -34,6 +35,71 @@ struct Cookie {
     expires: Option<SystemTime>,
 }
 
+impl Cookie {
+    fn key(&self) -> Key {
+        (self.name.clone(), self.domain.clone(), self.path.clone())
+    }
+
+    /// Its fields, if it outlives the session.
+    fn write(&self) -> Option<Vec<String>> {
+        let expires = self.expires?.duration_since(UNIX_EPOCH).ok()?;
+        let flag = |on: bool| if on { "1" } else { "" }.to_owned();
+        let same_site = match self.same_site {
+            SameSite::Strict => "strict",
+            SameSite::Lax => "lax",
+            SameSite::None => "none",
+        };
+        Some(vec![
+            self.domain.clone(),
+            self.path.clone(),
+            self.name.clone(),
+            self.value.clone(),
+            expires.as_secs().to_string(),
+            flag(self.host_only),
+            flag(self.secure),
+            flag(self.http_only),
+            same_site.to_owned(),
+        ])
+    }
+
+    fn read(fields: &[String]) -> Option<Self> {
+        let [
+            domain,
+            path,
+            name,
+            value,
+            expires,
+            host_only,
+            secure,
+            http_only,
+            same_site,
+        ] = fields
+        else {
+            return None;
+        };
+        let expires = Duration::from_secs(expires.parse().ok()?);
+        let plain = |text: &String| !text.bytes().any(|b| b < b' ' && b != b'\t' || b == 0x7F);
+        if ![domain, path, name, value].into_iter().all(plain) || domain.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: name.clone(),
+            value: value.clone(),
+            domain: domain.clone(),
+            host_only: host_only == "1",
+            path: path.clone(),
+            secure: secure == "1",
+            http_only: http_only == "1",
+            same_site: match same_site.as_str() {
+                "strict" => SameSite::Strict,
+                "none" => SameSite::None,
+                _ => SameSite::Lax,
+            },
+            expires: Some(UNIX_EPOCH.checked_add(expires)?),
+        })
+    }
+}
+
 /// Where a request comes from, which decides what cookies go with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum From {
@@ -48,11 +114,16 @@ pub enum From {
     Script,
 }
 
+/// What sets a cookie apart: its name, domain and path.
+pub type Key = (String, String, String);
+
 /// The cookies of a session.
 #[derive(Debug, Default)]
 pub struct Cookies {
     /// Oldest first.
     list: Vec<Cookie>,
+    /// Those that were set or removed since they were last kept.
+    touched: HashSet<Key>,
 }
 
 impl Cookies {
@@ -76,8 +147,13 @@ impl Cookies {
             if (by_script && old.http_only) || (old.secure && !is_secure(url)) {
                 return;
             }
+            // Setting the same again, as many servers do with every reply, changes nothing.
+            if *old == cookie {
+                return;
+            }
             self.list.remove(index);
         }
+        self.touched.insert(cookie.key());
         if cookie.expires.is_some_and(|expires| expires <= now) {
             return;
         }
@@ -86,9 +162,50 @@ impl Cookies {
         if self.list.iter().filter(|cookie| mine(cookie)).count() >= MAX_PER_SITE
             && let Some(oldest) = self.list.iter().position(mine)
         {
-            self.list.remove(oldest);
+            let oldest = self.list.remove(oldest);
+            self.touched.insert(oldest.key());
         }
         self.list.push(cookie);
+    }
+
+    /// Whether any changed since they were last kept.
+    pub fn is_touched(&self) -> bool {
+        !self.touched.is_empty()
+    }
+
+    /// Takes in what is kept on disk, except where something changed here since.
+    pub fn adopt(&mut self, lines: &[Vec<String>], now: SystemTime) {
+        let touched = &self.touched;
+        self.list
+            .retain(|cookie| cookie.expires.is_none() || touched.contains(&cookie.key()));
+        for cookie in lines.iter().filter_map(|fields| Cookie::read(fields)) {
+            let key = cookie.key();
+            let known = self.list.iter().any(|other| other.key() == key);
+            let alive = cookie.expires.is_some_and(|expires| expires > now);
+            if alive && !known && !self.touched.contains(&key) {
+                self.list.push(cookie);
+            }
+        }
+    }
+
+    /// The fields of every cookie that outlives the session, to keep.
+    pub fn kept(&mut self, now: SystemTime) -> Vec<Vec<String>> {
+        self.touched.clear();
+        self.list
+            .retain(|cookie| cookie.expires.is_none_or(|expires| expires > now));
+        self.list.iter().filter_map(Cookie::write).collect()
+    }
+
+    /// The sites that have any.
+    pub fn sites(&self) -> HashSet<String> {
+        let sites = self.list.iter().map(|cookie| site(&cookie.domain));
+        sites.map(str::to_owned).collect()
+    }
+
+    /// Removes all of them.
+    pub fn clear(&mut self) {
+        let gone = self.list.drain(..).map(|cookie| cookie.key());
+        self.touched.extend(gone);
     }
 
     /// The value of the `Cookie` header for a request, or of `document.cookie`.

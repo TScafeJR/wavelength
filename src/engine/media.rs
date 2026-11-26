@@ -1,10 +1,10 @@
 //! Pictures as pages use them: photographs and drawings, at whatever size they are shown.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::layout::NaturalSize;
-use crate::image::Image;
+use crate::image::{Image, Movie};
 use crate::page::{Page, Viewport};
 
 /// A picture.
@@ -21,6 +21,16 @@ type Shown = ((u32, u32), Rc<Image>);
 enum Kind {
     Raster(Image),
     Vector(Box<Vector>),
+    Moving(Box<Moving>),
+}
+
+/// A picture that moves.
+#[derive(Debug)]
+struct Moving {
+    movie: RefCell<Movie>,
+    /// When it started, in milliseconds.
+    start: Cell<Option<f64>>,
+    frame: Cell<usize>,
 }
 
 /// A drawing in SVG.
@@ -41,9 +51,14 @@ const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
 impl Media {
     /// Decodes a picture file. One that nothing here understands is `None`.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let kind = match Image::decode(bytes) {
-            Ok(image) => Kind::Raster(image),
-            Err(_) => Kind::Vector(Box::new(Vector::parse(bytes)?)),
+        let kind = match (Movie::decode(bytes), Image::decode(bytes)) {
+            (Some(movie), Ok(_)) => Kind::Moving(Box::new(Moving {
+                movie: RefCell::new(movie),
+                start: Cell::new(None),
+                frame: Cell::new(0),
+            })),
+            (_, Ok(image)) => Kind::Raster(image),
+            (_, Err(_)) => Kind::Vector(Box::new(Vector::parse(bytes)?)),
         };
         Some(Self {
             kind,
@@ -51,11 +66,24 @@ impl Media {
         })
     }
 
+    /// A picture that has been decoded already.
+    pub fn raster(image: Image) -> Self {
+        Self {
+            kind: Kind::Raster(image),
+            shown: RefCell::default(),
+        }
+    }
+
     /// The natural width and height, where it has them, and their ratio.
     pub fn natural(&self) -> NaturalSize {
         match &self.kind {
             Kind::Raster(image) => {
                 let (width, height) = (image.width() as f32, image.height() as f32);
+                (Some(width), Some(height), Some(width / height.max(1.0)))
+            }
+            Kind::Moving(moving) => {
+                let (width, height) = moving.movie.borrow().size();
+                let (width, height) = (width as f32, height as f32);
                 (Some(width), Some(height), Some(width / height.max(1.0)))
             }
             Kind::Vector(vector) => (vector.width, vector.height, vector.ratio),
@@ -77,6 +105,22 @@ impl Media {
                 height.unwrap_or(DEFAULT_SIZE.1),
             ),
         }
+    }
+
+    /// Moves on to what is to be seen at a time, in milliseconds. Returns whether that is
+    /// something else than before.
+    pub fn animate(&self, now: f64) -> bool {
+        let Kind::Moving(moving) = &self.kind else {
+            return false;
+        };
+        let start = moving.start.get().unwrap_or(now);
+        moving.start.set(Some(start));
+        let frame = moving.movie.borrow().frame_at(now - start);
+        let changed = moving.frame.replace(frame) != frame;
+        if changed {
+            self.shown.borrow_mut().clear();
+        }
+        changed
     }
 
     /// The picture at its own size.
@@ -101,6 +145,10 @@ impl Media {
         let image = Rc::new(match &self.kind {
             Kind::Raster(image) => scaled(image, width, height),
             Kind::Vector(vector) => vector.draw(width, height),
+            Kind::Moving(moving) => {
+                let frame = moving.movie.borrow_mut().frame(moving.frame.get());
+                scaled(&frame, width, height)
+            }
         });
         if shown.len() >= MAX_SHOWN {
             shown.remove(0);
@@ -125,8 +173,25 @@ impl Vector {
         let start = text.find("<svg")?;
         let before = &text[..start];
         let prologue = before.trim_start_matches('\u{FEFF}').trim_start();
-        if !(prologue.is_empty() || prologue.starts_with('<')) {
-            return None;
+        // A page that has a drawing in it is not one.
+        let mut rest = prologue;
+        while !rest.is_empty() {
+            let end = match rest {
+                _ if rest.starts_with("<!--") => rest.find("-->")? + 3,
+                _ if rest.starts_with("<?") => rest.find("?>")? + 2,
+                _ if rest.get(..13)?.eq_ignore_ascii_case("<!doctype svg") => {
+                    // It may have declarations of its own in brackets.
+                    match (rest.find('['), rest.find('>')?) {
+                        (Some(open), close) if open < close => {
+                            let inner = rest.find(']')?;
+                            inner + rest[inner..].find('>')? + 1
+                        }
+                        (_, close) => close + 1,
+                    }
+                }
+                _ => return None,
+            };
+            rest = rest[end..].trim_start();
         }
         let html = format!(
             "<!doctype html><style>html,body{{margin:0;background:none}}\
@@ -329,7 +394,15 @@ mod tests {
         // Scaled as a whole, for want of a view box.
         assert_eq!(sized.at(80, 192).pixel(40, 70), Some([0, 0, 0, 255]));
         assert_eq!(sized.at(80, 192).pixel(40, 100), Some([0, 0, 0, 0]));
-        assert!(Media::decode(b"hello <svg>").is_none());
+        for other in [
+            "hello <svg>",
+            "<!doctype html><svg></svg>",
+            "<p><svg></svg>",
+            "<!--",
+        ] {
+            assert!(Media::decode(other.as_bytes()).is_none(), "{other}");
+        }
+        assert!(svg("<!-- a --><!DOCTYPE svg PUBLIC 'x' [<!ENTITY a 'b'>]><svg></svg>").is_ok());
         Ok(())
     }
 }

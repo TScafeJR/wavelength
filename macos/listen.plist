@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>local.wavelength.listen</string>
+  <key>CFBundleName</key>
+  <string>Wavelength</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Pages you allow can take what you say.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>What you say is turned into text for pages you allow.</string>
+</dict>
+</plist>

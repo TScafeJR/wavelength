@@ -27,12 +27,17 @@ struct Watchdog {
     changed: Condvar,
 }
 
+/// A page's context, and what its scripts act on.
+type Window = (v8::Global<v8::Context>, std::rc::Weak<Host>);
+
 struct Shared {
     isolate: RefCell<v8::OwnedIsolate>,
     watchdog: Arc<Watchdog>,
 }
 
 thread_local! {
+    /// The context of every page on this thread, with its host, by the page's number.
+    static WINDOWS: RefCell<HashMap<u64, Window>> = RefCell::default();
     // Leaked on purpose: an isolate must not be dropped while the thread is being torn down.
     static SHARED: &'static Shared = Box::leak(Box::new(start()));
 }
@@ -111,6 +116,13 @@ pub struct Engine {
     state: Rc<State>,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let number = self.state.host.number();
+        let _ = WINDOWS.try_with(|windows| windows.borrow_mut().remove(&number));
+    }
+}
+
 type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
 
 impl Engine {
@@ -127,7 +139,22 @@ impl Engine {
         let mut isolate = shared.isolate.borrow_mut();
         v8::scope!(let scope, &mut *isolate);
         let context = v8::Context::new(scope, v8::ContextOptions::default());
+        // Pages of one origin may reach into each other, and others are kept apart.
+        if let Some(realm) = state.host.realm() {
+            let token =
+                v8::String::new_from_utf8(scope, realm.as_bytes(), v8::NewStringType::Internalized);
+            if let Some(token) = token {
+                context.set_security_token(token.into());
+            }
+        }
         context.set_slot(Rc::clone(&state));
+        let global = v8::Global::new(scope, context);
+        WINDOWS.with(|windows| {
+            let weak = Rc::downgrade(&state.host);
+            windows
+                .borrow_mut()
+                .insert(state.host.number(), (global, weak))
+        });
         Self {
             context: v8::Global::new(scope, context),
             hooks: RefCell::new(None),
@@ -171,6 +198,10 @@ impl Engine {
                 if let (Some(key), Some(function)) = (v8::String::new(scope, name), function) {
                     native.set(scope, key.into(), function.into());
                 }
+            }
+            let window = v8::Function::new(scope, window_of);
+            if let (Some(key), Some(function)) = (v8::String::new(scope, "windowOf"), window) {
+                native.set(scope, key.into(), function.into());
             }
             let evaluate = v8::Function::new(scope, evaluate_script);
             if let (Some(key), Some(function)) = (v8::String::new(scope, "evaluate"), evaluate) {
@@ -573,6 +604,32 @@ fn call_native(
     match operation(&state.host, &Arguments(values)) {
         Some(value) => result.set(to_script(scope, &value)),
         None => result.set_null(),
+    }
+}
+
+/// The window of a related page of the same origin: `windowOf(relation)`.
+fn window_of(
+    scope: &mut v8::PinScope<'_, '_>,
+    arguments: v8::FunctionCallbackArguments,
+    mut result: v8::ReturnValue,
+) {
+    let Some(state) = state(scope) else {
+        return;
+    };
+    let relation = arguments.get(0).integer_value(scope).unwrap_or(i64::MIN);
+    let Some(page) = state.host.relative(relation) else {
+        return;
+    };
+    let found = WINDOWS.with(|windows| windows.borrow().get(&page).cloned());
+    let Some((context, host)) = found else {
+        return;
+    };
+    let akin = host
+        .upgrade()
+        .is_some_and(|other| state.host.is_akin(&other));
+    if akin {
+        let context = v8::Local::new(scope, context);
+        result.set(context.global(scope).into());
     }
 }
 

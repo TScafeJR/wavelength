@@ -29,17 +29,24 @@ pub mod autohint;
 pub mod brotli;
 #[cfg(feature = "window")]
 pub mod browse;
+mod cff;
 pub mod chrome;
 pub mod cookies;
 pub mod css;
 pub mod diff;
 pub mod dom;
+pub mod edit;
 pub mod engine;
 pub mod error;
 pub mod font;
 pub mod gridfit;
 pub mod html;
+pub mod idb;
 pub mod image;
+mod inflate;
+mod installed;
+#[cfg(feature = "window")]
+mod json;
 pub mod net;
 pub mod page;
 pub mod policy;
@@ -54,13 +61,38 @@ pub mod suffix;
 pub mod units;
 pub mod url;
 pub mod values;
+mod woff;
 pub mod woff2;
 
 pub use error::{Error, Result};
 pub use page::{Page, Viewport};
 #[cfg(feature = "window")]
+mod atlas;
+#[cfg(feature = "window")]
+mod bookmarks;
+#[cfg(all(feature = "window", feature = "js"))]
+mod dialogs;
+#[cfg(feature = "window")]
+mod disk;
+#[cfg(feature = "window")]
+mod favicon;
+#[cfg(feature = "window")]
+mod keep;
+#[cfg(feature = "window")]
 mod pages;
+#[cfg(feature = "window")]
+mod pdf;
+#[cfg(feature = "window")]
+mod prompt;
+#[cfg(feature = "window")]
+mod settings;
+#[cfg(feature = "window")]
+mod sites;
+#[cfg(feature = "window")]
+mod suggest;
 #[cfg(feature = "window")]
 mod toolbar;
 #[cfg(feature = "window")]
+mod trie;
+#[cfg(any(feature = "window", feature = "js"))]
 mod view;

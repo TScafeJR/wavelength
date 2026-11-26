@@ -9,7 +9,7 @@ mod block;
 mod flex;
 mod float;
 mod grid;
-mod inline;
+pub(crate) mod inline;
 mod positioned;
 pub(crate) mod replaced;
 mod table;
@@ -146,6 +146,8 @@ pub struct TextFragment {
     pub shaped: Rc<ShapedText>,
     /// The range of glyphs in `shaped` that are drawn.
     pub glyphs: (usize, usize),
+    /// Where the text that was shaped starts in the text of a form field.
+    pub offset: usize,
 }
 
 /// One node of the fragment tree.
@@ -302,9 +304,15 @@ impl Rect {
     }
 }
 
-/// The tree as it rests when the page is scrolled down by `scroll_y`: relative
-/// boxes shifted, sticky boxes stuck and fixed boxes kept in the viewport.
-pub fn place(root: &BoxFragment, viewport_height: u32, scroll_y: f32) -> BoxFragment {
+/// The tree as it rests when the page is scrolled down by `scroll_y` and boxes that scroll by
+/// themselves as far as `scrolls` says: relative boxes shifted, sticky boxes stuck, fixed
+/// boxes kept in the viewport and what is in a scrolled box moved up within it.
+pub fn place(
+    root: &BoxFragment,
+    viewport_height: u32,
+    scroll_y: f32,
+    scrolls: &HashMap<NodeId, f32>,
+) -> BoxFragment {
     let mut placed = root.clone();
     positioned::apply_offsets(
         &mut placed,
@@ -312,7 +320,71 @@ pub fn place(root: &BoxFragment, viewport_height: u32, scroll_y: f32) -> BoxFrag
         Lu::px(viewport_height as i32),
         Lu::from_f32(scroll_y),
     );
+    if !scrolls.is_empty() {
+        scroll_boxes(&mut placed, scrolls);
+    }
     placed
+}
+
+/// Moves what is in each scrolled box up by as far as it is scrolled.
+fn scroll_boxes(frag: &mut BoxFragment, scrolls: &HashMap<NodeId, f32>) {
+    let own = frag.content != Content::Anonymous && frag.style.overflow_y.clips();
+    if let Some(&top) = scrolls.get(&frag.node).filter(|_| own)
+        && top != 0.0
+    {
+        let by = Lu::from_f32(-top);
+        for child in &mut frag.children {
+            shift(child, by);
+        }
+    }
+    for child in &mut frag.children {
+        if let Fragment::Box(child) = child {
+            scroll_boxes(child, scrolls);
+        }
+    }
+}
+
+/// Moves a fragment and all that is in it down by `by`.
+fn shift(fragment: &mut Fragment, by: Lu) {
+    match fragment {
+        Fragment::Box(frag) => {
+            frag.rect.y += by;
+            for child in &mut frag.children {
+                shift(child, by);
+            }
+        }
+        Fragment::Text(text) => text.baseline += by,
+    }
+}
+
+/// How tall a box that clips what is in it shows, and how tall that is: what it can be
+/// scrolled through.
+pub fn scroll_room(root: &BoxFragment, node: NodeId) -> Option<(f32, f32)> {
+    let frag = super::field::find(root, node)?;
+    if !frag.style.overflow_y.clips() || frag.content == Content::InlineBox {
+        return None;
+    }
+    let top = frag.rect.y + frag.border.top;
+    let client = frag.rect.h - frag.border.top - frag.border.bottom;
+    let mut deepest = top;
+    lowest(frag, &mut deepest);
+    let total = (deepest + frag.padding.bottom - top).max(client);
+    Some((client.to_f32(), total.to_f32()))
+}
+
+/// The lowest edge of what is in a box, down to boxes that clip what is in them.
+fn lowest(frag: &BoxFragment, deepest: &mut Lu) {
+    for child in &frag.children {
+        match child {
+            Fragment::Box(child) => {
+                *deepest = (*deepest).max(child.rect.bottom());
+                if !child.style.overflow_y.clips() {
+                    lowest(child, deepest);
+                }
+            }
+            Fragment::Text(text) => *deepest = (*deepest).max(text.baseline + text.descent),
+        }
+    }
 }
 
 impl BoxFragment {
@@ -341,6 +413,18 @@ impl BoxFragment {
                 }
             }
         }
+    }
+
+    /// The content box of an element that is one box.
+    pub fn content_box(&self, node: NodeId) -> Option<Rect> {
+        let frag = super::field::find(self, node)?;
+        let rect = super::field::content(frag);
+        Some(Rect {
+            x: rect.x.to_f32(),
+            y: rect.y.to_f32(),
+            width: rect.w.to_f32(),
+            height: rect.h.to_f32(),
+        })
     }
 
     /// The border box of the fragments a node generated, joined into one rectangle.
@@ -381,37 +465,7 @@ impl BoxFragment {
 
     /// The node drawn at a point: the last-painted box or text run that contains it.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        if !self.style.visible {
-            return None;
-        }
-        let (px, py) = (Lu::from_f32(x), Lu::from_f32(y));
-        let inside =
-            |rect: &LRect| px >= rect.x && px < rect.right() && py >= rect.y && py < rect.bottom();
-        // Clipped content cannot be hit outside the box that clips it.
-        if (self.style.overflow_x.clips() || self.style.overflow_y.clips()) && !inside(&self.rect) {
-            return None;
-        }
-        for child in self.children.iter().rev() {
-            match child {
-                Fragment::Box(child) => {
-                    if let Some(node) = child.hit_test(x, y) {
-                        return Some(node);
-                    }
-                }
-                Fragment::Text(text) => {
-                    let rect = LRect {
-                        x: text.x,
-                        y: text.baseline - text.ascent,
-                        w: text.width,
-                        h: text.ascent + text.descent,
-                    };
-                    if inside(&rect) {
-                        return Some(text.node);
-                    }
-                }
-            }
-        }
-        inside(&self.rect).then_some(self.node)
+        super::hit::hit_test(self, (x, y))
     }
 }
 
@@ -580,6 +634,7 @@ impl<'a> Layout<'a> {
             "svg"
                 | "img"
                 | "canvas"
+                | "iframe"
                 | "input"
                 | "textarea"
                 | "select"
@@ -854,6 +909,7 @@ impl<'a> Layout<'a> {
                     }
                     _ if space.shrink
                         || self.is_replaced(node)
+                        || self.tag(node) == "button"
                         || matches!(style.display, Display::Table | Display::InlineTable) =>
                     {
                         fit()

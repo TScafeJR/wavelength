@@ -1,8 +1,10 @@
 //! What a session remembers for the sites it visits: cookies and storage.
 //!
-//! All of it is kept in memory. Nothing is written to disk, so it ends with the session.
+//! It is kept in memory. The window also keeps it on disk, for the next session: cookies that
+//! are meant to last, and `localStorage`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
@@ -82,7 +84,8 @@ struct Shared {
     changes: Vec<Change>,
     /// How many changes were made before the first one still remembered.
     forgotten: usize,
-    pages: u64,
+    /// The origins whose items changed since they were last kept.
+    touched: HashSet<String>,
 }
 
 /// What a session remembers, shared by all of its pages.
@@ -90,6 +93,18 @@ struct Shared {
 pub struct Profile {
     cookies: Mutex<Cookies>,
     storage: Mutex<Shared>,
+    /// Whether there may be something to keep.
+    changed: AtomicBool,
+    /// What `indexedDB` keeps.
+    databases: Mutex<crate::idb::Store>,
+    /// The pages that have each database open, and how often.
+    connected: Mutex<HashMap<(String, String), HashMap<u64, usize>>>,
+    /// The databases whose pages are asked to close them, by the pages that ask.
+    closing: Mutex<HashMap<(String, String), u64>>,
+    /// Whether each site may listen, as far as that was decided in this session.
+    listening: Mutex<HashMap<String, bool>>,
+    /// The same for reading the clipboard.
+    pasting: Mutex<HashMap<String, bool>>,
 }
 
 /// Storage that belongs to one tab: `sessionStorage`, by origin.
@@ -108,6 +123,26 @@ impl TabStorage {
 }
 
 impl Profile {
+    /// Whether a site may listen, if that has been decided.
+    pub fn may_listen(&self, origin: &str) -> Option<bool> {
+        lock(&self.listening).get(origin).copied()
+    }
+
+    /// Whether a site may read the clipboard, if that has been decided.
+    pub fn may_paste(&self, origin: &str) -> Option<bool> {
+        lock(&self.pasting).get(origin).copied()
+    }
+
+    /// Decides whether a site may read the clipboard.
+    pub fn let_paste(&self, origin: &str, allowed: bool) {
+        lock(&self.pasting).insert(origin.to_owned(), allowed);
+    }
+
+    /// Decides whether a site may listen.
+    pub fn let_listen(&self, origin: &str, allowed: bool) {
+        lock(&self.listening).insert(origin.to_owned(), allowed);
+    }
+
     /// Adds the cookies a request should carry. They replace any it had.
     pub fn attach(&self, request: &mut Request, from: From) {
         request
@@ -124,6 +159,7 @@ impl Profile {
         for (name, value) in &reply.headers {
             if name == "set-cookie" {
                 cookies.set(&reply.url, value, false, SystemTime::now());
+                self.changed.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -138,6 +174,7 @@ impl Profile {
     /// Sets a cookie as `document.cookie = …` does.
     pub fn set_script_cookie(&self, url: &str, text: &str) {
         lock(&self.cookies).set(url, text, true, SystemTime::now());
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     /// Where a request from a page counts as coming from. `None` means no cookies go with it.
@@ -145,11 +182,10 @@ impl Profile {
         same_site(page, target).then_some(From::SameSite)
     }
 
-    /// A number no other page of the session has.
+    /// A number no other page has, in this session or another.
     pub fn new_page(&self) -> u64 {
-        let mut shared = lock(&self.storage);
-        shared.pages += 1;
-        shared.pages
+        static PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        PAGES.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Reads one origin's `localStorage`.
@@ -190,6 +226,8 @@ impl Profile {
             (Some(key), None) => items.remove(key),
             (None, _) => items.clear(),
         }
+        shared.touched.insert(origin.to_owned());
+        self.changed.store(true, Ordering::Relaxed);
         shared.changes.push(Change {
             origin: origin.to_owned(),
             page,
@@ -203,6 +241,146 @@ impl Profile {
             shared.forgotten += 1;
         }
         true
+    }
+
+    /// Whether something changed since it was last asked.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether there is something that is not on disk yet.
+    pub fn is_touched(&self) -> bool {
+        lock(&self.cookies).is_touched() || !lock(&self.storage).touched.is_empty()
+    }
+
+    /// Takes in what is kept on disk, except where something changed here since: rows of a
+    /// cookie's fields, or of an origin, a key and a value.
+    pub fn adopt(&self, rows: &[Vec<String>]) {
+        let cookies = rows.iter().filter(|row| row.len() > 3);
+        let cookies: Vec<Vec<String>> = cookies.cloned().collect();
+        lock(&self.cookies).adopt(&cookies, SystemTime::now());
+        let mut shared = lock(&self.storage);
+        let touched = shared.touched.clone();
+        shared.items.retain(|origin, _| touched.contains(origin));
+        for row in rows {
+            if let [origin, key, value] = &row[..]
+                && !touched.contains(origin)
+            {
+                let items = shared.items.entry(origin.clone()).or_default();
+                items.set(key, value);
+            }
+        }
+    }
+
+    /// What is to be kept on disk, as [`Profile::adopt`] takes it in.
+    pub fn kept(&self) -> Vec<Vec<String>> {
+        let mut rows = lock(&self.cookies).kept(SystemTime::now());
+        let mut shared = lock(&self.storage);
+        shared.touched.clear();
+        let mut origins: Vec<_> = shared.items.iter().collect();
+        origins.sort_by_key(|(origin, _)| origin.as_str());
+        for (origin, items) in origins {
+            // Other pages have an origin of their own, which nothing can return to.
+            if origin.starts_with("http") {
+                let row = |(key, value): &(String, String)| {
+                    vec![origin.clone(), key.clone(), value.clone()]
+                };
+                rows.extend(items.0.iter().map(row));
+            }
+        }
+        rows
+    }
+
+    /// What `indexedDB` keeps.
+    pub fn databases(&self) -> MutexGuard<'_, crate::idb::Store> {
+        lock(&self.databases)
+    }
+
+    /// Notes that a page opened a database, or closed it.
+    pub fn connect(&self, database: (String, String), page: u64, opened: bool) {
+        let mut connected = lock(&self.connected);
+        let pages = connected.entry(database).or_default();
+        let count = pages.entry(page).or_default();
+        *count = if opened {
+            *count + 1
+        } else {
+            count.saturating_sub(1)
+        };
+        pages.retain(|_, count| *count > 0);
+    }
+
+    /// Forgets the databases a page had open, as it goes.
+    pub fn disconnect(&self, page: u64) {
+        let mut connected = lock(&self.connected);
+        for pages in connected.values_mut() {
+            pages.remove(&page);
+        }
+        lock(&self.closing).retain(|_, asking| *asking != page);
+    }
+
+    /// How often other pages have a database open.
+    pub fn others(&self, database: &(String, String), page: u64) -> usize {
+        let connected = lock(&self.connected);
+        let pages = connected.get(database);
+        let others = pages.into_iter().flatten().filter(|(own, _)| **own != page);
+        others.map(|(_, count)| count).sum()
+    }
+
+    /// Asks the other pages that have a database open to close it.
+    pub fn ask_to_close(&self, database: (String, String), page: u64) {
+        lock(&self.closing).insert(database, page);
+    }
+
+    /// The databases of an origin that a page is asked to close.
+    pub fn asked_to_close(&self, origin: &str, page: u64) -> Vec<String> {
+        let mut closing = lock(&self.closing);
+        let connected = lock(&self.connected);
+        let mine = |database: &(String, String)| {
+            connected
+                .get(database)
+                .is_some_and(|pages| pages.contains_key(&page))
+        };
+        let asked: Vec<(String, String)> = closing
+            .iter()
+            .filter(|((own, _), asking)| own == origin && **asking != page)
+            .map(|(database, _)| database.clone())
+            .filter(mine)
+            .collect();
+        // Once all have closed it, nobody waits any more.
+        closing.retain(|database, asking| {
+            connected
+                .get(database)
+                .is_some_and(|pages| pages.keys().any(|own| own != asking))
+        });
+        asked.into_iter().map(|(_, name)| name).collect()
+    }
+
+    /// Removes the cookies and what is stored of every site.
+    pub fn clear(&self) {
+        lock(&self.databases).clear();
+        lock(&self.cookies).clear();
+        let mut shared = lock(&self.storage);
+        let origins: Vec<String> = shared.items.drain().map(|(origin, _)| origin).collect();
+        shared.touched.extend(origins);
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    /// How many sites there is something kept of.
+    pub fn site_count(&self) -> usize {
+        let mut sites = lock(&self.cookies).sites();
+        let databases = lock(&self.databases).origins();
+        let hosts = databases
+            .iter()
+            .filter_map(|origin| crate::policy::host(origin));
+        sites.extend(hosts.map(|host| crate::cookies::site(&host).to_owned()));
+        let shared = lock(&self.storage);
+        let stored = shared.items.iter().filter(|(_, items)| !items.0.is_empty());
+        sites.extend(
+            stored
+                .filter_map(|(origin, _)| crate::policy::host(origin))
+                .map(|host| crate::cookies::site(&host).to_owned()),
+        );
+        sites.len()
     }
 
     /// How many changes there have been.

@@ -123,6 +123,11 @@ fn is_tag_name_end(c: char) -> bool {
     c.is_ascii_whitespace() || c == '/' || c == '>'
 }
 
+/// How deep elements are put inside each other in the body, which is as deep as Chrome does.
+const MAX_DEPTH: usize = 509;
+/// How many elements can be open at once, which is more than end up inside each other.
+const MAX_OPEN: usize = 2048;
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
@@ -179,7 +184,7 @@ impl<'a> Parser<'a> {
         self.skip_past("-->");
         if self.in_body {
             let text = self.input[start..end].to_owned();
-            self.doc.append(self.current(), NodeData::Comment(text));
+            self.doc.append(self.place(), NodeData::Comment(text));
         }
     }
 
@@ -194,7 +199,7 @@ impl<'a> Parser<'a> {
         self.skip_past(">");
         if self.in_body && !is_doctype && !rest.starts_with("</>") {
             self.doc
-                .append(self.current(), NodeData::Comment(inside.to_owned()));
+                .append(self.place(), NodeData::Comment(inside.to_owned()));
         }
     }
 
@@ -220,9 +225,19 @@ impl<'a> Parser<'a> {
         };
     }
 
-    /// The element new content is inserted into.
+    /// The innermost open element.
     fn current(&self) -> NodeId {
         self.open.last().copied().unwrap_or(self.body)
+    }
+
+    /// The element new content is inserted into: the innermost open one, or the one around it
+    /// where that is as deep as elements go.
+    fn place(&self) -> NodeId {
+        let current = self.current();
+        let around = self.doc.node(current).parent;
+        around
+            .filter(|_| self.open.len() > MAX_DEPTH)
+            .unwrap_or(current)
     }
 
     fn start_tag(&mut self) {
@@ -247,7 +262,7 @@ impl<'a> Parser<'a> {
         } else {
             self.in_body = true;
             self.close_implied(name);
-            self.current()
+            self.place()
         };
         let id = self.doc.append(parent, element(name, attributes));
         let escapable = ESCAPABLE_RAW_TEXT.contains(&name);
@@ -262,6 +277,10 @@ impl<'a> Parser<'a> {
                 self.doc.append(id, NodeData::Text(text));
             }
         } else if !VOID.contains(&name) && !(self.self_closing && self.is_foreign(name)) {
+            // Going through what is open has to stay quick.
+            if self.open.len() >= MAX_OPEN {
+                self.open.pop();
+            }
             self.open.push(id);
         }
     }
@@ -410,7 +429,7 @@ impl<'a> Parser<'a> {
             self.in_body = true;
         }
         let text = decode_entities(raw);
-        let parent = self.current();
+        let parent = self.place();
         let last = self.doc.node(parent).children.last().copied();
         if let Some(last) = last
             && self.doc.extend_text(last, &text)
@@ -633,6 +652,24 @@ mod tests {
             "é<",
         ] {
             parse(input);
+        }
+    }
+
+    #[test]
+    fn nesting_is_limited_and_nothing_is_lost() {
+        for tag in ["div", "b", "x"] {
+            let doc = parse(&format!("<{tag}>").repeat(MAX_OPEN + 500));
+            let depth = |mut id: NodeId| {
+                let mut depth = 0;
+                while let Some(parent) = doc.node(id).parent {
+                    (id, depth) = (parent, depth + 1);
+                }
+                depth
+            };
+            let deepest = doc.ids().map(depth).max();
+            assert_eq!(deepest, Some(MAX_DEPTH + 3), "{tag}");
+            let count = doc.ids().filter(|&id| doc.element(id).is_some()).count();
+            assert_eq!(count, MAX_OPEN + 503);
         }
     }
 }

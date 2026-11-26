@@ -1,7 +1,9 @@
 //! An RGBA bitmap that can be read from image files and written to PNG files.
 
 mod gif;
+mod ico;
 mod jpeg;
+mod movie;
 mod vp8;
 mod vp8_tables;
 mod vp8l;
@@ -12,6 +14,8 @@ use std::io::{BufRead, BufReader, BufWriter, Cursor, Seek};
 use std::path::Path;
 
 use crate::error::{Error, Result};
+
+pub use movie::Movie;
 
 /// An image with 8 bits per channel, stored row by row as RGBA.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +33,19 @@ impl Image {
             height,
             pixels: rgba.repeat(width as usize * height as usize),
         }
+    }
+
+    /// The top left part of the picture, clear where there is nothing of it.
+    pub fn cropped(&self, width: u32, height: u32) -> Self {
+        let mut out = Self::new(width, height, [0; 4]);
+        let columns = self.width.min(width) as usize * 4;
+        let rows = self.height.min(height) as usize;
+        for row in 0..rows {
+            let from = row * self.width as usize * 4;
+            let to = row * width as usize * 4;
+            out.pixels[to..to + columns].copy_from_slice(&self.pixels[from..from + columns]);
+        }
+        out
     }
 
     /// The width in pixels.
@@ -98,7 +115,7 @@ impl Image {
         )
     }
 
-    /// Decodes a PNG, JPEG, WebP or GIF file held in memory. Of one that moves, only the
+    /// Decodes a PNG, JPEG, WebP, GIF or icon file held in memory. Of one that moves, only the
     /// first picture.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let failed = |error: &str| Error::Image(format!("image data: {error}"));
@@ -120,6 +137,7 @@ impl Image {
                 b'P',
                 ..,
             ] => webp::decode(bytes).map_err(failed),
+            [0, 0, 1, 0, ..] => ico::decode(bytes).map_err(failed),
             _ => Self::read(Cursor::new(bytes), "image data"),
         }
     }
@@ -173,6 +191,21 @@ impl Image {
     }
 
     /// The raw pixels, row by row, four bytes each in RGBA order.
+    /// Copies `rows` rows of another picture as wide as this one, from its row `from` to this
+    /// one's row `to`.
+    pub fn copy_rows(&mut self, other: &Self, from: usize, to: usize, rows: usize) {
+        let stride = self.width as usize * 4;
+        if other.width != self.width || stride == 0 {
+            return;
+        }
+        let rows = rows
+            .min((other.pixels.len() / stride).saturating_sub(from))
+            .min((self.pixels.len() / stride).saturating_sub(to));
+        self.pixels[to * stride..(to + rows) * stride]
+            .copy_from_slice(&other.pixels[from * stride..(from + rows) * stride]);
+    }
+
+    /// The pixels, red, green, blue and alpha, row by row.
     pub fn data(&self) -> &[u8] {
         &self.pixels
     }

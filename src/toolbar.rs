@@ -1,6 +1,8 @@
 //! The browser's own interface: the tabs and the toolbar above the page. It is
 //! a small HTML document, laid out, drawn and hit-tested by the engine.
 
+use crate::dom::NodeId;
+use crate::edit::Selection;
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::page::{Page, Viewport};
@@ -9,6 +11,8 @@ use crate::session::escape;
 
 /// The height of the interface above the page, in CSS pixels.
 pub const HEIGHT: u32 = 92;
+/// How much higher it is with the bookmarks bar.
+pub const BAR: u32 = 32;
 /// How far the page is set in from the other sides of the window.
 pub const INSET: u32 = 8;
 /// The radius of the page's corners.
@@ -21,7 +25,7 @@ const SMALL_TAB: f32 = 110.0;
 
 const TOOLBAR_STYLE: &str = "
 html { background: var(--ground); }
-body { height: 92px; overflow: hidden; }
+body { overflow: hidden; }
 .tabs { display: flex; align-items: center; height: 44px; padding: 6px 8px 0; }
 .tab { position: relative; flex: none; display: flex; align-items: center; height: 32px; border-radius: 6px; padding: 0 6px 0 12px;
   font-size: 13px; line-height: 20px; color: var(--muted); }
@@ -31,6 +35,8 @@ body { height: 92px; overflow: hidden; }
 .small .tab .label { text-overflow: clip; }
 .small .tab .signal { left: 8px; }
 .tab .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab .icon { flex: none; width: 16px; height: 16px; margin-right: 8px; }
+.small .tab .icon { margin-right: 6px; }
 .tab .signal { position: absolute; left: 12px; bottom: -4px; }
 .close { flex: none; width: 20px; height: 20px; margin-left: 6px; padding: 4px; border-radius: 4px; color: var(--muted); display: none; }
 .on .close, .tab.hover .close { display: block; }
@@ -39,6 +45,9 @@ body { height: 92px; overflow: hidden; }
 .tool.hover { background: var(--active); }
 .tool.press { background: var(--press); }
 .tool.disabled { background: none; color: var(--control); }
+.tool.on { background: var(--active); }
+.tool { position: relative; }
+.count { position: absolute; top: 2px; right: 1px; min-width: 14px; height: 14px; padding: 0 3px; border-radius: 7px; background: var(--accent); color: var(--surface); font: 600 9.5px/14px 'IBM Plex Sans', system-ui, sans-serif; text-align: center; }
 .new { margin-left: 4px; color: var(--muted); }
 .bar { display: flex; align-items: center; height: 48px; padding: 0 8px; }
 .side { flex: none; width: 108px; display: flex; gap: 4px; }
@@ -51,12 +60,19 @@ body { height: 92px; overflow: hidden; }
 .kind { color: var(--muted); }
 .warn { font-size: 12px; color: var(--w3); white-space: nowrap; }
 .text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
-.editing .text { text-overflow: clip; }
-.editing .run { display: inline-block; }
 .text b { font-weight: 400; color: var(--text); }
-.chosen { background: var(--mark); color: var(--text); }
-.caret { display: inline-block; width: 1px; height: 17px; margin-left: 1px; vertical-align: -3px; background: var(--accent); }
-@media (max-width: 640px) { .end { width: 32px; } .took { display: none; } .middle { padding: 0 4px; } }
+input.text { appearance: none; outline: none; height: 28px; padding: 0; border: 0; background: none; font: inherit; color: var(--text);
+  caret-color: var(--accent); }
+input.text::placeholder { color: var(--muted); }
+.star { flex: none; width: 24px; height: 24px; padding: 4px; margin: 0 -5px 0 0; border-radius: 4px; color: var(--muted); }
+.star.hover { background: var(--active); color: var(--text); }
+.star.on { color: var(--w3); }
+.marks { display: flex; align-items: center; height: 32px; padding: 0 8px 4px; gap: 2px; font-size: 12.5px; line-height: 18px; color: var(--muted); }
+.kept { flex: 1; min-width: 0; height: 28px; display: flex; flex-wrap: wrap; gap: 0 2px; overflow: hidden; }
+.mark { flex: none; max-width: 176px; height: 28px; display: flex; align-items: center; gap: 7px; padding: 0 9px; border-radius: 6px; }
+.mark span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mark.hover { background: var(--active); color: var(--text); }
+@media (max-width: 640px) { .end { width: 68px; } .took { display: none; } .middle { padding: 0 4px; } }
 .took { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 ";
 
@@ -79,6 +95,14 @@ pub enum Action {
     Address,
     /// Opens the history.
     History,
+    /// Keeps the page, or no longer keeps it.
+    Star,
+    /// Opens a page that is kept.
+    Mark(usize),
+    /// Opens the list of pages that are kept.
+    Marks,
+    /// Shows or hides Atlas beside the page.
+    Atlas,
 }
 
 impl Action {
@@ -93,6 +117,10 @@ impl Action {
             "reload" => Self::Reload,
             "address" => Self::Address,
             "history" => Self::History,
+            "star" => Self::Star,
+            "mark" => Self::Mark(index.parse().ok()?),
+            "marks" => Self::Marks,
+            "atlas" => Self::Atlas,
             _ => return None,
         })
     }
@@ -104,6 +132,17 @@ pub struct Tab {
     /// Its title.
     pub title: String,
     /// How its page arrived.
+    pub signal: Signal,
+    /// The icon its site names itself by, once it has arrived.
+    pub icon: Option<std::rc::Rc<Image>>,
+}
+
+/// A page on the bookmarks bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mark {
+    /// What it is called.
+    pub title: String,
+    /// How it arrived the last time.
     pub signal: Signal,
 }
 
@@ -120,12 +159,18 @@ pub struct State {
     pub address: String,
     /// Whether the address is being typed.
     pub editing: bool,
-    /// Whether all of the address is selected.
-    pub selected: bool,
+    /// What is selected of it then.
+    pub selection: Selection,
     /// Whether there is a page to go back to.
     pub can_go_back: bool,
     /// Whether there is a page to go forward to.
     pub can_go_forward: bool,
+    /// Whether the page is kept, if it is one that can be.
+    pub star: Option<bool>,
+    /// The pages on the bookmarks bar, if it is shown.
+    pub marks: Option<Vec<Mark>>,
+    /// Whether Atlas is shown beside the page, and how much it knows of the page.
+    pub atlas: (bool, usize),
     /// What the mouse is over.
     pub hover: Option<Action>,
     /// Whether the mouse button is held down there.
@@ -137,6 +182,11 @@ pub struct Toolbar {
     page: Page,
     state: Option<State>,
     drawn: Option<(u32, Image)>,
+}
+
+/// The height of the interface, with or without the bookmarks bar.
+pub fn height(bar: bool) -> u32 {
+    if bar { HEIGHT + BAR } else { HEIGHT }
 }
 
 impl Toolbar {
@@ -163,37 +213,69 @@ impl Toolbar {
         if self.state.as_ref() == Some(&state) {
             return Ok(false);
         }
-        self.page.resize(Viewport {
-            width: state.width.max(1),
-            height: HEIGHT,
+        // While an address is typed, only its field changes.
+        let kept = self
+            .state
+            .take()
+            .filter(|before| before.editing && state.editing);
+        let same = kept.as_ref().is_some_and(|before| {
+            State {
+                address: state.address.clone(),
+                selection: state.selection,
+                ..before.clone()
+            } == state
         });
-        let body = body(&state);
-        let node = self.page.select("body")?.first().copied();
-        let node = node.ok_or_else(|| Error::Window("the interface has no body".to_owned()))?;
-        self.page.mutate(|doc| doc.set_inner_html(node, &body));
-        self.keep_end_in_view()?;
+        let scroll = kept
+            .and_then(|_| self.field())
+            .map(|field| self.page.field_scroll(field));
+        if !same {
+            self.page.resize(Viewport {
+                width: state.width.max(1),
+                height: height(state.marks.is_some()),
+            });
+            let body = body(&state);
+            let node = self.page.select("body")?.first().copied();
+            let node = node.ok_or_else(|| Error::Window("the interface has no body".to_owned()))?;
+            self.page.mutate(|doc| doc.set_inner_html(node, &body));
+        }
+        let field = self.field();
+        self.page.focus(field);
+        if let Some(field) = field {
+            self.page.show_caret();
+            self.page.set_value(field, state.address.clone());
+            self.page
+                .set_field_scroll(field, scroll.unwrap_or_default());
+            self.page.select_text(field, state.selection);
+        }
         self.state = Some(state);
         self.drawn = None;
         Ok(true)
     }
 
-    /// Slides an address that is too long to the left, so that the end being typed is seen.
-    fn keep_end_in_view(&mut self) -> Result<()> {
-        let (text, run) = (
-            self.page.select(".text")?.first().copied(),
-            self.page.select(".editing .run")?.first().copied(),
-        );
-        let (Some(text), Some(run)) = (text, run) else {
-            return Ok(());
-        };
-        let width = |node| self.page.bounds(node).map_or(0.0, |rect| rect.width);
-        let over = width(run) - width(text);
-        if over > 0.0 {
-            let style = format!("margin-left: -{}px", over.ceil());
-            self.page
-                .mutate(|doc| doc.set_attribute(run, "style", &style));
+    /// Lets the cursor blink. Returns whether the interface looks different.
+    pub fn animate(&mut self, now: f64) -> bool {
+        let changed = self.page.animate(now);
+        if changed {
+            self.drawn = None;
         }
-        Ok(())
+        changed
+    }
+
+    /// The field an address is typed into, while one is.
+    fn field(&self) -> Option<NodeId> {
+        self.page.select("input").ok()?.first().copied()
+    }
+
+    /// Where the address bar is: its left side, and its width.
+    pub fn address_place(&self) -> Option<(f32, f32)> {
+        let bar = self.page.select(".address").ok()?.first().copied()?;
+        let rect = self.page.bounds(bar)?;
+        Some((rect.x, rect.width))
+    }
+
+    /// The place in the address being typed that is nearest to a point.
+    pub fn address_offset(&self, x: f32, y: f32) -> Option<usize> {
+        Some(self.page.text_offset_at(self.field()?, x, y, 0.0))
     }
 
     /// The interface as a picture, with `scale` pixels to a CSS pixel.
@@ -202,11 +284,47 @@ impl Toolbar {
         if !current {
             self.drawn = None;
         }
-        let page = &self.page;
-        &self
-            .drawn
-            .get_or_insert_with(|| (scale, page.render_scaled(0.0, scale)))
-            .1
+        if self.drawn.is_none() {
+            let mut image = self.page.render_scaled(0.0, scale);
+            self.lay_icons(&mut image, scale);
+            self.drawn = Some((scale, image));
+        }
+        match &self.drawn {
+            Some((_, image)) => image,
+            None => unreachable!("drawn just above"),
+        }
+    }
+
+    /// Lays each tab's icon in the place kept for it.
+    fn lay_icons(&self, image: &mut Image, scale: u32) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        for (index, tab) in state.tabs.iter().enumerate() {
+            let Some(icon) = &tab.icon else {
+                continue;
+            };
+            let place = self.page.select(&format!("[data-icon='{index}']")).ok();
+            let Some(rect) = place.and_then(|nodes| self.page.bounds(*nodes.first()?)) else {
+                continue;
+            };
+            let side = 16 * scale;
+            let icon = match icon.width() == side {
+                true => std::borrow::Cow::Borrowed(icon.as_ref()),
+                false => std::borrow::Cow::Owned(crate::favicon::fit(icon, side)),
+            };
+            let (left, top) = (
+                (rect.x * scale as f32).round() as i64,
+                (rect.y * scale as f32).round() as i64,
+            );
+            for y in 0..side {
+                for x in 0..side {
+                    if let Some(rgba) = icon.pixel(x, y) {
+                        image.blend(left + i64::from(x), top + i64::from(y), rgba, 255);
+                    }
+                }
+            }
+        }
     }
 
     /// The colour around the page and of the page's edge.
@@ -253,7 +371,10 @@ fn icon(path: &str) -> String {
 const BACK: &str = "<path d='M13 8 H3 M7.5 3.5 L3 8 L7.5 12.5'/>";
 const FORWARD: &str = "<path d='M3 8 H13 M8.5 3.5 L13 8 L8.5 12.5'/>";
 const RELOAD: &str = "<path d='M13 8 A5 5 0 1 1 11.4 4.4 M13.2 2.2 V5.2 H10.2'/>";
+const PANEL: &str = "<rect x=2.25 y=3 width=11.5 height=10 rx=1.75 /><path d='M9.75 3 V13'/>";
 const CLOCK: &str = "<circle cx=8 cy=8 r=5.75 /><path d='M8 4.75 V8 L10.25 9.5'/>";
+const STAR: &str =
+    "M8 1.9 L9.9 5.8 L14.2 6.4 L11.1 9.4 L11.8 13.7 L8 11.7 L4.2 13.7 L4.9 9.4 L1.8 6.4 L6.1 5.8 Z";
 const PLUS: &str = "<path d='M8 3.5 V12.5 M3.5 8 H12.5'/>";
 const LOCK: &str =
     "<path d='M5 7 V5 A3 3 0 0 1 11 5 V7'/><rect x=3.25 y=7 width=9.5 height=6.5 rx=1.5 />";
@@ -294,8 +415,12 @@ fn body(state: &State) -> String {
         } else {
             String::new()
         };
+        let icon = match tab.icon {
+            Some(_) => format!("<span class=icon data-icon={index}></span>"),
+            None => String::new(),
+        };
         html.push_str(&format!(
-            "<div class='tab{}{}' style='width: {width}px' data-do=tab:{index}>\
+            "<div class='tab{}{}' style='width: {width}px' data-do=tab:{index}>{icon}\
              <span class=label>{}</span>\
              <span class='close{}' data-do=close:{index}>{CROSS}</span>{signal}</div>",
             if on { " on" } else { "" },
@@ -317,30 +442,49 @@ fn body(state: &State) -> String {
         mark(Action::NewTab),
         icon(PLUS)
     ));
+    let end = format!(
+        "<span class='tool{}{}' data-do=atlas>{}{}</span>{}",
+        mark(Action::Atlas),
+        if state.atlas.0 { " on" } else { "" },
+        icon(PANEL),
+        match state.atlas.1 {
+            0 => String::new(),
+            count => format!("<b class=count>{}</b>", count.min(99)),
+        },
+        tool(Action::History, "history", CLOCK, true)
+    );
     html.push_str(&format!(
         "<div class=bar><div class=side>{}{}{}</div><div class=middle>{}</div><div class='side end'>{}</div></div>",
         tool(Action::Back, "back", BACK, state.can_go_back),
         tool(Action::Forward, "forward", FORWARD, state.can_go_forward),
         tool(Action::Reload, "reload", RELOAD, true),
-        address(state, mark(Action::Address)),
-        tool(Action::History, "history", CLOCK, true),
+        address(state, mark(Action::Address), mark(Action::Star)),
+        end,
     ));
+    if let Some(marks) = &state.marks {
+        html.push_str("<div class=marks><div class=kept>");
+        for (index, kept) in marks.iter().enumerate() {
+            html.push_str(&format!(
+                "<span class='mark{}' data-do=mark:{index}>{}<span>{}</span></span>",
+                mark(Action::Mark(index)),
+                kept.signal.draw(18.0, 8.0),
+                escape(&kept.title)
+            ));
+        }
+        html.push_str(&format!(
+            "</div><span class='mark{}' data-do=marks>All bookmarks</span></div>",
+            mark(Action::Marks)
+        ));
+    }
     html
 }
 
-fn address(state: &State, mark: &str) -> String {
+fn address(state: &State, mark: &str, star_mark: &str) -> String {
     let typed = escape(&state.address);
     if state.editing {
-        let text = match (state.selected && !typed.is_empty(), typed.is_empty()) {
-            (true, _) => format!("<span class=run><b class=chosen>{typed}</b></span>"),
-            (_, true) => {
-                "<span class=run><span class=caret></span>&nbsp;Type an address</span>".to_owned()
-            }
-            _ => format!("<span class=run><b>{typed}</b><span class=caret></span></span>"),
-        };
-        return format!(
-            "<div class='address editing' data-do=address><span class=text>{text}</span></div>"
-        );
+        return "<div class='address editing' data-do=address>\
+             <input class=text placeholder='Type an address'></div>"
+            .to_owned();
     }
     let (scheme, rest) = typed.split_once("://").unwrap_or(("", &typed));
     let (host, path) = match rest.find(['/', '?', '#']) {
@@ -352,7 +496,10 @@ fn address(state: &State, mark: &str) -> String {
     let arrived = matches!(signal, Some(Signal::Took(_)));
     let kind = match scheme {
         "https" => format!("<span class=kind>{}</span>", icon(LOCK)),
-        "http" if arrived => "<span class=warn>Not secure</span>".to_owned(),
+        // What is on this computer does not travel.
+        "http" if arrived && !crate::policy::is_private(&state.address) => {
+            "<span class=warn>Not secure</span>".to_owned()
+        }
         "file" => format!("<span class=kind>{}</span>", icon(FILE)),
         _ => String::new(),
     };
@@ -369,8 +516,19 @@ fn address(state: &State, mark: &str) -> String {
         Some(Signal::Loading) => "<span class=took>Loading</span>".to_owned(),
         _ => String::new(),
     };
+    let star = match state.star {
+        Some(on) => format!(
+            "<span class='star{}{star_mark}' data-do=star>{}</span>",
+            if on { " on" } else { "" },
+            icon(&format!(
+                "<path d='{STAR}' fill={} />",
+                if on { "currentColor" } else { "none" }
+            ))
+        ),
+        None => String::new(),
+    };
     format!(
-        "<div class='address{mark}' data-do=address>{kind}<span class=text><span class=run>{text}</span></span>{took}</div>"
+        "<div class='address{mark}' data-do=address>{kind}<span class=text><span class=run>{text}</span></span>{took}{star}</div>"
     )
 }
 
@@ -386,18 +544,23 @@ mod tests {
                 Tab {
                     title: "One".to_owned(),
                     signal: Signal::Took(Duration::from_millis(300)),
+                    icon: None,
                 },
                 Tab {
                     title: "<b>Two".to_owned(),
                     signal: Signal::Own,
+                    icon: None,
                 },
             ],
             active: 0,
             address: "https://example.com/path?q=1".to_owned(),
             editing: false,
-            selected: false,
+            selection: Selection::default(),
             can_go_back: false,
             can_go_forward: false,
+            star: Some(false),
+            marks: None,
+            atlas: (false, 0),
             hover: None,
             pressed: false,
         }
@@ -418,6 +581,22 @@ mod tests {
         assert_eq!(at(450.0, 68.0), Some(Action::Address));
         assert_eq!(at(876.0, 68.0), Some(Action::History));
         assert_eq!(at(700.0, 22.0), None);
+        // The star is at the right end of the address, and the bar below it.
+        assert_eq!(at(753.0, 68.0), Some(Action::Star));
+        assert_eq!(at(60.0, 106.0), None);
+        let kept = |title: &str| Mark {
+            title: title.to_owned(),
+            signal: Signal::Own,
+        };
+        toolbar.show(State {
+            marks: Some(vec![kept("First"), kept("Second")]),
+            ..state()
+        })?;
+        assert_eq!(toolbar.image(1).height(), HEIGHT + BAR);
+        let at = |x, y| toolbar.action_at(x, y);
+        assert_eq!(at(40.0, 106.0), Some(Action::Mark(0)));
+        assert_eq!(at(110.0, 106.0), Some(Action::Mark(1)));
+        assert_eq!(at(850.0, 106.0), Some(Action::Marks));
         Ok(())
     }
 
@@ -448,19 +627,28 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_long_address_stays_in_view() -> Result<()> {
+    fn the_cursor_stays_in_view_and_can_be_placed() -> Result<()> {
         let mut toolbar = Toolbar::new(false);
-        toolbar.show(State {
-            address: "https://example.com/".repeat(20),
+        let long = "https://example.com/".repeat(20);
+        let typing = |selection| State {
+            address: long.clone(),
             editing: true,
+            selection,
             ..state()
-        })?;
-        let edge = |toolbar: &Toolbar, selector: &str| -> Result<f32> {
-            let node = toolbar.page.select(selector)?[0];
-            let rect = toolbar.page.bounds(node);
-            Ok(rect.map_or(0.0, |rect| rect.x + rect.width))
         };
-        assert!((edge(&toolbar, ".run")? - edge(&toolbar, ".text")?).abs() < 2.0);
+        toolbar.show(typing(Selection::at(long.len())))?;
+        let field = toolbar.field().ok_or(Error::Usage("no field".to_owned()))?;
+        let rect = toolbar.page.bounds(field);
+        let (left, right) = rect.map_or((0.0, 0.0), |r| (r.x, r.x + r.width));
+        assert!(toolbar.page.field_scroll(field).0 > 1000.0);
+        assert_eq!(toolbar.address_offset(right + 50.0, 68.0), Some(long.len()));
+        // Moving a little inside what is seen does not scroll.
+        let scroll = toolbar.page.field_scroll(field);
+        toolbar.show(typing(Selection::at(long.len() - 5)))?;
+        assert_eq!(toolbar.page.field_scroll(field), scroll);
+        toolbar.show(typing(Selection::at(0)))?;
+        assert_eq!(toolbar.page.field_scroll(field), (0.0, 0.0));
+        assert_eq!(toolbar.address_offset(left, 68.0), Some(0));
         Ok(())
     }
 
@@ -483,7 +671,7 @@ mod tests {
                 "selected",
                 State {
                     editing: true,
-                    selected: true,
+                    selection: Selection::all(&state().address),
                     ..state()
                 },
             ),
@@ -535,6 +723,29 @@ mod tests {
                 },
             ),
             ("many", many),
+            (
+                "kept",
+                State {
+                    star: Some(true),
+                    marks: Some(
+                        [
+                            "Hacker News",
+                            "Rust",
+                            "A page with a rather long title indeed",
+                            "Wikipedia",
+                        ]
+                        .iter()
+                        .enumerate()
+                        .map(|(index, title)| Mark {
+                            title: (*title).to_owned(),
+                            signal: Signal::Took(Duration::from_millis(300 + 900 * index as u64)),
+                        })
+                        .collect(),
+                    ),
+                    hover: Some(Action::Mark(1)),
+                    ..state()
+                },
+            ),
             (
                 "narrow",
                 State {

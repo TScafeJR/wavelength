@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use super::filter::FilterOp;
 use crate::values::{CssColor, LengthPct, Rgba, Token, Units, parse_color, split_commas, tokenize};
 
 /// How an element takes part in layout.
@@ -124,8 +125,13 @@ pub enum BorderStyle {
     Solid,
     Dashed,
     Dotted,
+    /// Two lines, the outer one darker on the top and left: `groove`, or `ridge` the other
+    /// way round.
+    Groove(bool),
     /// The thin rounded line form controls have by themselves.
     Control,
+    /// The ring that shows focus.
+    Auto,
 }
 
 /// The `text-align` property.
@@ -139,6 +145,8 @@ pub enum TextAlign {
     Justify,
     /// `-webkit-center`, which also centres block children.
     WebkitCenter,
+    /// In the middle unless the box around says otherwise, as in table headings.
+    Heading,
 }
 
 /// The `text-transform` property.
@@ -699,7 +707,13 @@ properties! {
     };
     "animation-iteration-count" => animation_infinite: bool = false, false, |t, _| Some(one(t)?.is_ident("infinite"));
     "animation-fill-mode" => animation_fills_forwards: bool = false, false, |t, _| keyword(t, &[("none", false), ("backwards", false), ("forwards", true), ("both", true)]);
+    "filter" => filters: Rc<Vec<FilterOp>> = Rc::new(Vec::new()), false, |t, cx| super::filter::parse(t, cx).map(Rc::new);
+    "backdrop-filter" => backdrop: Rc<Vec<FilterOp>> = Rc::new(Vec::new()), false, |t, cx| super::filter::parse(t, cx).map(Rc::new);
     "will-change" => will_change_stacking: bool = false, false, |t, _| Some(t.iter().any(|token| matches!(token.ident(), Some("transform" | "opacity" | "filter" | "top" | "left" | "bottom" | "right" | "z-index" | "translate" | "scale" | "rotate"))));
+    "pointer-events" => pointer_events: bool = true, true, |t, _| Some(!one(t)?.is_ident("none"));
+    "caret-color" => caret_color: CssColor = CssColor::Current(1.0), true, color;
+    "user-select" => selectable: bool = true, true, |t, _| Some(!one(t)?.is_ident("none"));
+    "cursor" => cursor: Pointer = Pointer::Auto, true, |t, _| pointer(t);
     "isolation" => isolate: bool = false, false, |t, _| keyword(t, &[("auto", false), ("isolate", true)]);
     "text-decoration-line" => decoration_line: DecorationLines = DecorationLines::default(), false, |t, _| {
         let has = |name: &str| t.iter().any(|token| token.is_ident(name));
@@ -720,6 +734,10 @@ properties! {
     "text-underline-offset" => underline_offset: Option<f32> = None, true, |t, cx| match one(t)? {
         token if token.is_ident("auto") => Some(None),
         token => cx.units.length(token).map(Some),
+    };
+    "-webkit-line-clamp" => line_clamp: Option<u32> = None, false, |t, cx| match one(t)? {
+        token if token.is_ident("none") => Some(None),
+        token => cx.units.number(token).filter(|n| *n >= 1.0).map(|n| Some(n as u32)),
     };
     "text-overflow" => text_overflow_ellipsis: bool = false, false, |t, _| keyword(t, &[("clip", false), ("ellipsis", true)]);
     "vertical-align" => vertical_align: VerticalAlign = VerticalAlign::Baseline, false, |t, cx| {
@@ -767,6 +785,8 @@ properties! {
     });
     "line-height" => line_height: LineHeight = LineHeight::Normal, true, line_height;
     "font-feature-settings" => font_features: Rc<Vec<([u8; 4], u32)>> = Rc::new(Vec::new()), true, font_features;
+    "font-optical-sizing" => optical_sizing: bool = true, true, |t, _| keyword(t, &[("auto", true), ("none", false)]);
+    "font-kerning" => kerning: bool = true, true, |t, _| keyword(t, &[("auto", true), ("normal", true), ("none", false)]);
     "font-variation-settings" => font_variations: Rc<Vec<([u8; 4], f32)>> = Rc::new(Vec::new()), true, |t, cx| {
         if t.len() == 1 && t[0].is_ident("normal") { return Some(Rc::new(Vec::new())); }
         let mut settings = Vec::new();
@@ -789,7 +809,7 @@ properties! {
     "text-align" => text_align: TextAlign = TextAlign::Start, true, |t, _| keyword(t, &[
         ("start", TextAlign::Start), ("left", TextAlign::Left), ("center", TextAlign::Center), ("right", TextAlign::Right),
         ("end", TextAlign::Right), ("justify", TextAlign::Justify), ("-webkit-center", TextAlign::WebkitCenter),
-        ("-moz-center", TextAlign::WebkitCenter), ("-webkit-match-parent", TextAlign::Start)]);
+        ("-moz-center", TextAlign::WebkitCenter), ("-wavelength-heading", TextAlign::Heading), ("-webkit-match-parent", TextAlign::Start)]);
     "text-transform" => text_transform: TextTransform = TextTransform::None, true, |t, _| keyword(t, &[
         ("none", TextTransform::None), ("uppercase", TextTransform::Uppercase),
         ("lowercase", TextTransform::Lowercase), ("capitalize", TextTransform::Capitalize)]);
@@ -870,7 +890,10 @@ impl ComputedStyle {
 
     /// Whether a box with this style is laid out exactly as with the other, differing at most in paint.
     pub fn same_layout(&self, other: &Self) -> bool {
-        if self.has_transform() != other.has_transform() {
+        if self.has_transform() != other.has_transform()
+            || self.filters.is_empty() != other.filters.is_empty()
+            || self.backdrop.is_empty() != other.backdrop.is_empty()
+        {
             return false;
         }
         // Everything that only paint reads is made equal, and the rest has to match.
@@ -901,6 +924,8 @@ impl ComputedStyle {
             box_shadow: Rc::clone(&self.box_shadow),
             outline_color: self.outline_color,
             opacity: self.opacity,
+            filters: Rc::clone(&self.filters),
+            backdrop: Rc::clone(&self.backdrop),
             visible: self.visible,
             transform: Rc::clone(&self.transform),
             translate: self.translate,
@@ -921,6 +946,17 @@ impl ComputedStyle {
             ..other.clone()
         };
         *self == repainted
+    }
+
+    /// Makes a box that shows only so many lines one that has lines.
+    pub fn clamp_lines(&mut self) {
+        if self.line_clamp.is_some() {
+            self.display = match self.display {
+                Display::Flex => Display::FlowRoot,
+                Display::InlineFlex => Display::InlineBlock,
+                other => other,
+            };
+        }
     }
 
     /// Works out which lines decorate the box's text, its own and those of the boxes it is in.
@@ -972,6 +1008,8 @@ impl ComputedStyle {
             || self.has_transform()
             || self.will_change_stacking
             || self.isolate
+            || !self.filters.is_empty()
+            || !self.backdrop.is_empty()
             || self.clip_inset.is_some()
             || !self.mask_image.is_empty()
             || self.container
@@ -1017,6 +1055,7 @@ fn display(tokens: &[Token], _: &Cx<'_>) -> Option<Display> {
             ("table-cell", Display::TableCell),
             ("table-caption", Display::TableCaption),
             ("-webkit-box", Display::Flex),
+            ("-webkit-inline-box", Display::InlineFlex),
         ],
     )
 }
@@ -1090,12 +1129,12 @@ fn border_style(tokens: &[Token], _: &Cx<'_>) -> Option<BorderStyle> {
             ("dashed", BorderStyle::Dashed),
             ("dotted", BorderStyle::Dotted),
             ("double", BorderStyle::Solid),
-            ("groove", BorderStyle::Solid),
-            ("ridge", BorderStyle::Solid),
+            ("groove", BorderStyle::Groove(false)),
+            ("ridge", BorderStyle::Groove(true)),
             ("-wavelength-control", BorderStyle::Control),
             ("inset", BorderStyle::Solid),
             ("outset", BorderStyle::Solid),
-            ("auto", BorderStyle::Solid),
+            ("auto", BorderStyle::Auto),
         ],
     )
 }
@@ -1859,6 +1898,54 @@ fn tag_of(text: &str) -> Option<[u8; 4]> {
 /// OpenType feature tags with their values.
 pub type FontFeatures = Vec<([u8; 4], u32)>;
 
+/// The shape of the mouse pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pointer {
+    /// Whatever suits what it is over.
+    #[default]
+    Auto,
+    /// An arrow.
+    Arrow,
+    /// A hand that points, as over links.
+    Hand,
+    /// A bar, as over text.
+    Text,
+    /// A cross.
+    Cross,
+    /// An open hand.
+    Grab,
+    /// A closed hand.
+    Grabbing,
+    /// Arrows to the left and right.
+    Sideways,
+    /// Arrows up and down.
+    Upright,
+    /// Arrows in all directions.
+    All,
+    /// None.
+    Hidden,
+}
+
+fn pointer(tokens: &[Token]) -> Option<Pointer> {
+    // Pictures come first, and what to show instead of them last.
+    Some(match tokens.last()?.ident()? {
+        "auto" => Pointer::Auto,
+        "pointer" => Pointer::Hand,
+        "text" | "vertical-text" => Pointer::Text,
+        "crosshair" | "cell" => Pointer::Cross,
+        "grab" | "-webkit-grab" => Pointer::Grab,
+        "grabbing" | "-webkit-grabbing" => Pointer::Grabbing,
+        "e-resize" | "w-resize" | "ew-resize" | "col-resize" => Pointer::Sideways,
+        "n-resize" | "s-resize" | "ns-resize" | "row-resize" => Pointer::Upright,
+        "move" | "all-scroll" | "ne-resize" | "nw-resize" | "se-resize" | "sw-resize"
+        | "nesw-resize" | "nwse-resize" => Pointer::All,
+        "none" => Pointer::Hidden,
+        "default" | "help" | "wait" | "progress" | "context-menu" | "alias" | "copy"
+        | "no-drop" | "not-allowed" | "zoom-in" | "zoom-out" => Pointer::Arrow,
+        _ => return None,
+    })
+}
+
 fn font_features(tokens: &[Token], cx: &Cx<'_>) -> Option<Rc<FontFeatures>> {
     if tokens.len() == 1 && tokens[0].is_ident("normal") {
         return Some(Rc::new(Vec::new()));
@@ -2472,6 +2559,11 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
                             "font-size",
                             "line-height",
                             "font-family",
+                            "font-kerning",
+                            "font-optical-sizing",
+                            "font-feature-settings",
+                            "font-variation-settings",
+                            "font-variant-numeric",
                         ] {
                             push(longhand, tokens);
                         }
@@ -2499,10 +2591,22 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
             push("font-size", std::slice::from_ref(*size_token));
             push("line-height", &line);
             push("font-family", &tokens[index.min(tokens.len())..]);
+            // What the shorthand cannot say goes back to how it starts out.
+            for longhand in [
+                "font-kerning",
+                "font-optical-sizing",
+                "font-feature-settings",
+                "font-variation-settings",
+                "font-variant-numeric",
+            ] {
+                push(longhand, &ident("initial"));
+            }
         }
+        "-webkit-user-select" => push("user-select", tokens),
         "-webkit-appearance" => push("appearance", tokens),
         "-webkit-transform" => push("transform", tokens),
         "-webkit-transform-origin" => push("transform-origin", tokens),
+        "line-clamp" => push("-webkit-line-clamp", tokens),
         "-webkit-box-shadow" => push("box-shadow", tokens),
         "-webkit-box-sizing" => push("box-sizing", tokens),
         "word-wrap" => push("overflow-wrap", tokens),

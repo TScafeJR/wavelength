@@ -1,5 +1,6 @@
 //! WebP files: what is in them and how it is put together.
 
+use super::movie::{Disposal, Frame, MAX_FRAMES, Reel, delay};
 use super::{Image, check_size, vp8, vp8l};
 
 type Outcome<T> = std::result::Result<T, &'static str>;
@@ -20,6 +21,60 @@ fn chunks(mut data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
 /// Decodes the picture of a WebP file, or the first of them.
 pub(super) fn decode(data: &[u8]) -> Outcome<Image> {
     picture(&data[12..])
+}
+
+/// Reads where the frames of an animated WebP file are and when they are shown.
+pub(super) fn reel(data: &[u8]) -> Outcome<Reel> {
+    let mut reel = Reel {
+        width: 0,
+        height: 0,
+        frames: Vec::new(),
+        plays: None,
+    };
+    let start = data.as_ptr() as usize;
+    for (name, body) in chunks(data.get(12..).ok_or("cut short")?) {
+        let number = |at: usize, length: usize| {
+            body.get(at..at + length).map_or(0, |bytes| {
+                bytes
+                    .iter()
+                    .rev()
+                    .fold(0, |value, &byte| value << 8 | usize::from(byte))
+            })
+        };
+        match name {
+            b"VP8X" => (reel.width, reel.height) = (number(4, 3) + 1, number(7, 3) + 1),
+            b"ANIM" => {
+                let plays = number(4, 2) as u32;
+                reel.plays = (plays > 0).then_some(plays);
+            }
+            b"ANMF" if reel.frames.len() < MAX_FRAMES && body.len() > 16 => {
+                let flags = body[15];
+                reel.frames.push(Frame {
+                    at: body.as_ptr() as usize - start,
+                    area: (
+                        number(0, 3) * 2,
+                        number(3, 3) * 2,
+                        number(6, 3) + 1,
+                        number(9, 3) + 1,
+                    ),
+                    delay: delay(number(12, 3) as u32),
+                    disposal: match flags & 1 {
+                        1 => Disposal::Clear,
+                        _ => Disposal::Keep,
+                    },
+                    blends: flags & 2 == 0,
+                    clear: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(reel)
+}
+
+/// Decodes one frame.
+pub(super) fn frame(data: &[u8], frame: &Frame) -> Outcome<Image> {
+    picture(data.get(frame.at + 16..).ok_or("cut short")?)
 }
 
 fn picture(data: &[u8]) -> Outcome<Image> {

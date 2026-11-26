@@ -2,28 +2,68 @@
 //! fallback, shaping and the metrics Chrome derives from a font.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
+use super::emoji::{self, Emoji, EmojiFont};
 use super::style::ComputedStyle;
 use crate::gridfit::GridFit;
 use crate::sfnt::{Face, FontFile, PathCommand};
 use crate::shape::{self, Feature};
-use crate::woff2;
+use crate::values::{Rgba, Token, split_commas, tokenize};
+use crate::{installed, woff, woff2};
 
-/// One `@font-face` rule with its font data.
-#[derive(Debug, Clone)]
-pub struct WebFont {
-    /// The family name, lowercased.
-    pub family: String,
-    /// The range of weights the face covers.
-    pub weight: (f32, f32),
-    /// Whether the face is italic.
-    pub italic: bool,
-    /// The code point ranges the face may be used for. Empty means all.
-    pub ranges: Vec<(u32, u32)>,
-    /// The font file, which may be WOFF2.
-    pub data: Rc<Vec<u8>>,
+/// Where an `@font-face` rule gets its font from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontSource {
+    /// A font that is installed, by its full or PostScript name.
+    Local(String),
+    /// An address.
+    Url(String),
+}
+
+/// What an `@font-face` rule changes about its font's metrics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Overrides {
+    /// What to multiply the size by.
+    pub size: f32,
+    /// The ascent, as a share of the size.
+    pub ascent: Option<f32>,
+    /// The descent.
+    pub descent: Option<f32>,
+    /// The line gap.
+    pub line_gap: Option<f32>,
+}
+
+impl Default for Overrides {
+    fn default() -> Self {
+        Self {
+            size: 1.0,
+            ascent: None,
+            descent: None,
+            line_gap: None,
+        }
+    }
+}
+
+/// The fonts that have arrived, by address. Ones that failed are `None`.
+pub type FontFiles = HashMap<String, Option<FontFile>>;
+
+/// Reads a font file of any kind that pages use.
+pub fn read_font(data: &[u8]) -> Option<FontFile> {
+    if woff2::is_woff2(data) {
+        FontFile::parse(woff2::decode(data)?, 0)
+    } else if woff::is_woff(data) {
+        FontFile::parse(woff::decode(data)?, 0)
+    } else {
+        FontFile::parse(data.to_vec(), 0)
+    }
+}
+
+/// A font that has not arrived yet.
+struct Awaited {
+    face: FontFace,
+    address: String,
 }
 
 struct Source {
@@ -37,6 +77,9 @@ struct Source {
     has_opsz: bool,
     /// Apple's tracking table: sizes in points and the tracking, in font units, at each.
     tracking: Vec<(f32, f32)>,
+    overrides: Overrides,
+    /// Whether it is an installed font rather than one that came with a page.
+    installed: bool,
 }
 
 /// Reads the horizontal, normal-track entries of a `trak` table.
@@ -96,7 +139,17 @@ fn tracking_at(table: &[(f32, f32)], size: f32) -> f32 {
 }
 
 /// The source, its weight and optical size, and what is made up for.
-type InstanceKey = (usize, i32, i32, bool, bool);
+type InstanceKey = (usize, i32, i32, bool, bool, Variations);
+
+/// Variation axes with their values, as bits.
+type Variations = Vec<([u8; 4], u32)>;
+
+fn variations(style: &ComputedStyle) -> Variations {
+    let settings = style.font_variations.iter();
+    settings
+        .map(|(tag, value)| (*tag, value.to_bits()))
+        .collect()
+}
 
 struct Instance {
     source: usize,
@@ -164,9 +217,15 @@ pub struct FontMetrics {
 /// The fonts available to one page.
 pub struct FontContext {
     sources: RefCell<Vec<Source>>,
+    /// Web fonts that have not arrived.
+    awaited: Vec<Awaited>,
+    /// The addresses of those that text has asked for.
+    wanted: RefCell<BTreeSet<String>>,
     instances: RefCell<Vec<Instance>>,
     instance_keys: RefCell<HashMap<InstanceKey, usize>>,
     system_loaded: RefCell<HashMap<String, Vec<usize>>>,
+    /// The source that has pictures for glyphs, and those pictures.
+    emoji: RefCell<Option<(usize, EmojiFont)>>,
     selection: RefCell<HashMap<SelectionKey, Option<usize>>>,
     shaped: RefCell<HashMap<ShapeKey, HashMap<String, Rc<ShapedText>>>>,
     shaped_count: std::cell::Cell<usize>,
@@ -174,7 +233,7 @@ pub struct FontContext {
 }
 
 /// Families, weight, slant, size and character.
-type SelectionKey = (Rc<Vec<String>>, i32, bool, i32, char);
+type SelectionKey = (Rc<Vec<String>>, i32, bool, i32, char, bool, Variations);
 
 /// Everything about a style that shaping depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -185,6 +244,9 @@ struct ShapeKey {
     numbers: [u32; 4],
     italic: bool,
     tabular: bool,
+    optical: bool,
+    kerning: bool,
+    variations: Variations,
 }
 
 /// How many shaped texts are kept before starting over.
@@ -391,43 +453,100 @@ const LAST_RESORT: &[&str] = &[
     "arial unicode ms",
 ];
 
+/// Characters that join others or choose between their forms, and draw nothing themselves.
+const FORMS: [char; 3] = ['\u{FE0E}', '\u{FE0F}', '\u{200D}'];
+
+/// How much thicker than drawn the system makes text of a colour: not at all when it is to be
+/// plain, and otherwise in four steps, more the lighter the colour is.
+pub fn smoothing(style: &ComputedStyle) -> u8 {
+    if style.font_smoothing_antialiased {
+        return 0;
+    }
+    let color = style.color;
+    let luma = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    1 + (luma * 255.0).round() as u8 / 64
+}
+
+/// The family emoji come from.
+const EMOJI: &str = "apple color emoji";
+
 /// The families whose ascent browsers on this system add to, to match what pages were made with.
 const RAISED: &[&str] = &["sans-serif", "helvetica", "serif", "times", "courier"];
 
 impl FontContext {
-    /// A context with the given web fonts. System fonts load when first asked for.
-    pub fn new(web_fonts: &[WebFont]) -> Self {
-        let mut sources = Vec::new();
-        for font in web_fonts {
-            let bytes = if woff2::is_woff2(&font.data) {
-                match woff2::decode(&font.data) {
-                    Some(decoded) => decoded,
-                    None => continue,
-                }
-            } else {
-                (*font.data).clone()
-            };
-            let Some(file) = FontFile::parse(bytes, 0) else {
-                continue;
-            };
-            sources.push(source(
-                file,
-                font.family.clone(),
-                Some(font.weight),
-                Some(font.italic),
-                font.ranges.clone(),
-            ));
+    /// A context with the given web fonts, as far as they have arrived. System fonts load when
+    /// first asked for.
+    pub fn new(faces: &[FontFace], files: &FontFiles) -> Self {
+        let (mut sources, mut awaited) = (Vec::new(), Vec::new());
+        for face in faces {
+            for place in &face.sources {
+                let file = match place {
+                    FontSource::Local(name) => installed::face(name),
+                    FontSource::Url(address) => match files.get(address) {
+                        Some(file) => file.clone(),
+                        None => {
+                            awaited.push(Awaited {
+                                face: face.clone(),
+                                address: address.clone(),
+                            });
+                            break;
+                        }
+                    },
+                };
+                // What does not work makes way for what comes after it.
+                let Some(file) = file else {
+                    continue;
+                };
+                let mut loaded = source(
+                    file,
+                    face.family.clone(),
+                    Some(face.weight),
+                    Some(face.italic),
+                    face.ranges.clone(),
+                );
+                loaded.overrides = face.overrides;
+                loaded.installed = matches!(place, FontSource::Local(_));
+                sources.push(loaded);
+                break;
+            }
         }
         Self {
             shaped: RefCell::default(),
             shaped_count: std::cell::Cell::new(0),
             web_count: sources.len(),
             sources: RefCell::new(sources),
+            awaited,
+            wanted: RefCell::default(),
             instances: RefCell::default(),
             instance_keys: RefCell::default(),
             system_loaded: RefCell::default(),
+            emoji: RefCell::default(),
             selection: RefCell::default(),
         }
+    }
+
+    /// The addresses of the fonts that text has asked for and that have not arrived.
+    pub fn wanted(&self) -> Vec<String> {
+        self.wanted.borrow().iter().cloned().collect()
+    }
+
+    /// Asks for the fonts some text would be set in.
+    pub fn want(&self, style: &ComputedStyle, text: &str) {
+        for c in text.chars() {
+            self.select(style, Some(c));
+        }
+    }
+
+    /// Whether the fonts of a family for a character have arrived, as far as there are any.
+    pub fn has(&self, style: &ComputedStyle, text: &str) -> bool {
+        text.chars().all(|c| {
+            style.font_family.iter().all(|family| {
+                !self
+                    .awaited
+                    .iter()
+                    .any(|font| font.face.family == *family && in_ranges(&font.face.ranges, c))
+            })
+        })
     }
 
     /// The sources of a system family, loading its files on first use.
@@ -436,6 +555,15 @@ impl FontContext {
             return found.clone();
         }
         let mut indexes = Vec::new();
+        if family == EMOJI
+            && let Some((pictures, font)) = emoji::open()
+            && let Some(file) = FontFile::parse(font, 0)
+        {
+            let mut sources = self.sources.borrow_mut();
+            indexes.push(sources.len());
+            *self.emoji.borrow_mut() = Some((sources.len(), pictures));
+            sources.push(source(file, family.to_owned(), None, None, Vec::new()));
+        }
         if let Some((_, paths)) = SYSTEM_FAMILIES
             .iter()
             .find(|(names, _)| names.contains(&family))
@@ -465,6 +593,13 @@ impl FontContext {
                 }
             }
         }
+        if indexes.is_empty() {
+            for file in installed::family(family) {
+                let mut sources = self.sources.borrow_mut();
+                indexes.push(sources.len());
+                sources.push(source(file, family.to_owned(), None, None, Vec::new()));
+            }
+        }
         self.system_loaded
             .borrow_mut()
             .insert(family.to_owned(), indexes.clone());
@@ -486,13 +621,7 @@ impl FontContext {
             .filter(|&index| {
                 let source = &sources[index];
                 c.is_none_or(|c| {
-                    let code = c as u32;
-                    let in_range = source.ranges.is_empty()
-                        || source
-                            .ranges
-                            .iter()
-                            .any(|&(low, high)| (low..=high).contains(&code));
-                    in_range && source.file.instance(&[]).glyph_id(c).is_some()
+                    in_ranges(&source.ranges, c) && source.file.instance(&[]).glyph_id(c).is_some()
                 })
             })
             .collect();
@@ -505,28 +634,39 @@ impl FontContext {
             matching if !matching.is_empty() => matching,
             _ => usable,
         };
-        // CSS weight matching: inside a range is exact; otherwise prefer the nearer side.
-        let distance = |source: &Source| {
-            let (low, high) = source.weight;
-            if (low..=high).contains(&weight) {
-                return 0.0;
-            }
-            let (below, above) = (weight - high, low - weight);
-            if below > 0.0 {
-                if weight > 500.0 {
-                    1000.0 + below
-                } else {
-                    below
-                }
-            } else if weight > 500.0 || (weight >= 400.0 && low <= 500.0) {
-                above
-            } else {
-                1000.0 + above
-            }
+        styled.into_iter().min_by(|&a, &b| {
+            let distance = |index: usize| distance(sources[index].weight, weight);
+            distance(a).total_cmp(&distance(b))
+        })
+    }
+
+    /// Asks for a font of a family that has not arrived, if it would be better than `found`.
+    fn await_better(&self, family: &str, style: &ComputedStyle, c: char, found: Option<usize>) {
+        let key = |italic: bool, weight: (f32, f32)| {
+            (italic != style.italic, distance(weight, style.font_weight))
         };
-        styled
-            .into_iter()
-            .min_by(|&a, &b| distance(&sources[a]).total_cmp(&distance(&sources[b])))
+        let fits = |font: &&Awaited| font.face.family == family && in_ranges(&font.face.ranges, c);
+        let better = |a: (bool, f32), b: (bool, f32)| {
+            let order = a.0.cmp(&b.0).then(a.1.total_cmp(&b.1));
+            order.is_lt()
+        };
+        let mut best: Option<(&Awaited, (bool, f32))> = None;
+        for font in self.awaited.iter().filter(fits) {
+            let key = key(font.face.italic, font.face.weight);
+            if best.is_none_or(|(_, seen)| better(key, seen)) {
+                best = Some((font, key));
+            }
+        }
+        let Some((font, awaited)) = best else {
+            return;
+        };
+        let have = found.map(|index| {
+            let source = &self.sources.borrow()[index];
+            key(source.italic, source.weight)
+        });
+        if have.is_none_or(|have| better(awaited, have)) {
+            self.wanted.borrow_mut().insert(font.address.clone());
+        }
     }
 
     fn family_sources(&self, family: &str) -> Vec<usize> {
@@ -536,7 +676,8 @@ impl FontContext {
                 .filter(|&index| sources[index].family == family)
                 .collect()
         };
-        if web.is_empty() {
+        let awaits = || self.awaited.iter().any(|font| font.face.family == family);
+        if web.is_empty() && !awaits() {
             self.system_family(family)
         } else {
             web
@@ -551,6 +692,8 @@ impl FontContext {
             style.italic,
             (style.font_size * 64.0) as i32,
             c.unwrap_or('\0'),
+            style.optical_sizing,
+            variations(style),
         );
         if let Some(found) = self.selection.borrow().get(&key) {
             return *found;
@@ -560,12 +703,17 @@ impl FontContext {
             .font_family
             .iter()
             .map(String::as_str)
+            .chain(c.filter(|&c| emoji::is_emoji(c)).map(|_| EMOJI))
             .chain(LAST_RESORT.iter().copied());
         for family in families {
             let candidates = self.family_sources(family);
-            if let Some(source) = self.best(&candidates, style.font_weight, style.italic, c) {
-                chosen =
-                    Some(self.instance(source, style.font_weight, style.font_size, style.italic));
+            let found = self.best(&candidates, style.font_weight, style.italic, c);
+            if !self.awaited.is_empty() {
+                // The first font is the one that has a space.
+                self.await_better(family, style, c.unwrap_or(' '), found);
+            }
+            if let Some(source) = found {
+                chosen = Some(self.instance(source, style));
                 break;
             }
         }
@@ -577,7 +725,17 @@ impl FontContext {
         chosen
     }
 
-    fn instance(&self, source_index: usize, weight: f32, size: f32, italic: bool) -> usize {
+    /// The font instance to draw `c` with as a picture, or as any other character if it is none.
+    fn select_emoji(&self, style: &ComputedStyle, c: char) -> Option<usize> {
+        let candidates = self.family_sources(EMOJI);
+        match self.best(&candidates, style.font_weight, style.italic, Some(c)) {
+            Some(source) if !c.is_ascii() => Some(self.instance(source, style)),
+            _ => self.select(style, Some(c)),
+        }
+    }
+
+    fn instance(&self, source_index: usize, style: &ComputedStyle) -> usize {
+        let (weight, size, italic) = (style.font_weight, style.font_size, style.italic);
         let sources = self.sources.borrow();
         let source = &sources[source_index];
         let wght = source.wght_axis.map(|(low, high)| {
@@ -587,7 +745,7 @@ impl FontContext {
                 range_high.min(high).max(range_low.max(low)),
             )
         });
-        let opsz = source.has_opsz.then_some(size);
+        let opsz = (source.has_opsz && style.optical_sizing).then_some(size);
         let bold = weight >= 600.0 && wght.unwrap_or(source.weight.1) < 600.0;
         let slanted = italic && !source.italic;
         let key = (
@@ -596,6 +754,7 @@ impl FontContext {
             opsz.map_or(-1, |o| (o * 16.0) as i32),
             bold,
             slanted,
+            variations(style),
         );
         if let Some(found) = self.instance_keys.borrow().get(&key) {
             return *found;
@@ -606,6 +765,11 @@ impl FontContext {
         }
         if let Some(opsz) = opsz {
             coords.push((*b"opsz", opsz));
+        }
+        // What is asked for by name goes before everything else.
+        for (tag, value) in style.font_variations.iter() {
+            coords.retain(|(known, _): &([u8; 4], f32)| known != tag);
+            coords.push((*tag, *value));
         }
         let face = source.file.instance(&coords);
         let mut instances = self.instances.borrow_mut();
@@ -629,16 +793,18 @@ impl FontContext {
         let instances = self.instances.borrow();
         let face = &instances[index].face;
         let raw = face.metrics();
-        let scale = style.font_size / f32::from(face.units_per_em().max(1));
+        let overrides = self.sources.borrow()[instances[index].source].overrides;
+        let size = style.font_size * overrides.size;
+        let scale = size / f32::from(face.units_per_em().max(1));
         // CoreText holds the ascent and descent as 16.16 fractions of the em, so
         // values that look like exact halves round either way.
         let em_fraction = |units: f32| {
             (f64::from(units) / f64::from(face.units_per_em().max(1)) * 65536.0).round() / 65536.0
         };
-        let rounded =
-            |units: f32| (em_fraction(units) * f64::from(style.font_size) + 0.5).floor() as f32;
-        let mut ascent = rounded(raw.hhea_ascender);
-        let descent = rounded(-raw.hhea_descender);
+        let rounded = |units: f32| (em_fraction(units) * f64::from(size) + 0.5).floor() as f32;
+        let given = |share: Option<f32>| share.map(|share| (share * size + 0.5).floor());
+        let mut ascent = given(overrides.ascent).unwrap_or(rounded(raw.hhea_ascender));
+        let descent = given(overrides.descent).unwrap_or(rounded(-raw.hhea_descender));
         let source = &self.sources.borrow()[instances[index].source];
         if cfg!(target_os = "macos")
             && instances[index].source >= self.web_count
@@ -646,23 +812,33 @@ impl FontContext {
         {
             ascent += ((ascent + descent) * 0.15 + 0.5).floor();
         }
-        let line_gap = raw.hhea_line_gap * scale;
+        let line_gap = match overrides.line_gap {
+            Some(share) => share * size,
+            None => raw.hhea_line_gap * scale,
+        };
         let advance_of = |c: char| face.glyph_id(c).map(|glyph| face.advance(glyph) * scale);
         let x_height = raw
             .x_height
             .filter(|height| *height > 0.0)
             .map_or(ascent * 0.56, |height| height * scale);
+        // What Chrome makes of fonts that say how wide their letters are, and of others.
+        let counted = raw.average_width > 0.0;
+        let average = match counted {
+            true => advance_of('x').map(|x| x.max(x.round())),
+            false => advance_of('0'),
+        };
+        let average = average.unwrap_or(style.font_size * 0.5);
         FontMetrics {
             ascent,
             descent,
             line_gap,
             line_spacing: ascent + descent + line_gap.round(),
             x_height,
-            average_char_width: match raw.average_width > 0.0 {
-                true => raw.average_width * scale,
-                false => advance_of('0').unwrap_or(style.font_size * 0.5),
+            average_char_width: average,
+            widest_char: match counted {
+                true => average.max((raw.hhea_ascender * scale).round()),
+                false => 0.0,
             },
-            widest_char: raw.widest * scale,
             underline_offset: -raw.underline_position * scale,
             underline_thickness: raw.underline_thickness * scale,
         }
@@ -684,6 +860,9 @@ impl FontContext {
             .map(f32::to_bits),
             italic: style.italic,
             tabular: style.tabular_nums,
+            optical: style.optical_sizing,
+            kerning: style.kerning,
+            variations: variations(style),
         };
         if let Some(found) = self.shaped.borrow().get(&key).and_then(|map| map.get(text)) {
             return Rc::clone(found);
@@ -714,6 +893,12 @@ impl FontContext {
                 features.push(Feature { tag, value: 0 });
             }
         }
+        if !style.kerning {
+            features.push(Feature {
+                tag: *b"kern",
+                value: 0,
+            });
+        }
         if style.tabular_nums {
             features.push(Feature {
                 tag: *b"tnum",
@@ -734,12 +919,37 @@ impl FontContext {
                 }
                 let instances = self.instances.borrow();
                 let face = &instances[font].face;
-                let scale = style.font_size / f32::from(face.units_per_em().max(1));
+                let adjust = self.sources.borrow()[instances[font].source].overrides.size;
+                let scale = style.font_size * adjust / f32::from(face.units_per_em().max(1));
                 let tracking = tracking_at(
                     &self.sources.borrow()[instances[font].source].tracking,
                     style.font_size,
                 ) * scale;
+                let pictures = self
+                    .emoji
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|(source, _)| *source == instances[font].source);
                 for shaped in shape::shape(face, &text[range.0..range.1], &features) {
+                    let at = shaped.cluster as usize + range.0;
+                    // These choose between forms of what comes before them.
+                    if text.get(at..).is_some_and(|rest| rest.starts_with(FORMS)) {
+                        continue;
+                    }
+                    if pictures {
+                        let advance = (emoji::shown_size(style.font_size) + 0.5).floor()
+                            + style.letter_spacing;
+                        glyphs.push(Glyph {
+                            font,
+                            id: shaped.glyph,
+                            x: *pen,
+                            y: 0.0,
+                            advance,
+                            cluster: at as u32,
+                        });
+                        *pen += advance;
+                        continue;
+                    }
                     // Chrome takes advances from the platform at full precision and adds what shaping changed.
                     let adjustment = shaped.x_advance - face.hb_advance(shaped.glyph);
                     let advance = (face.advance(shaped.glyph) + adjustment) * scale
@@ -757,7 +967,11 @@ impl FontContext {
                 }
             };
         for (offset, c) in text.char_indices() {
-            let font = self.select(style, Some(c));
+            let font = match text[offset + c.len_utf8()..].starts_with('\u{FE0F}') {
+                _ if FORMS.contains(&c) && run_font.is_some() => run_font,
+                true => self.select_emoji(style, c),
+                false => self.select(style, Some(c)),
+            };
             if font != run_font {
                 flush(run_font, (run_start, offset), &mut glyphs, &mut pen);
                 run_start = offset;
@@ -784,6 +998,16 @@ impl FontContext {
         }
     }
 
+    /// The picture of a glyph, if it is one that has a picture.
+    pub fn emoji(&self, font: usize, glyph: u16, size: f32) -> Option<Emoji> {
+        let emoji = self.emoji.borrow();
+        let (source, pictures) = emoji.as_ref()?;
+        let instances = self.instances.borrow();
+        (instances.get(font)?.source == *source)
+            .then(|| pictures.picture(glyph, size))
+            .flatten()
+    }
+
     /// A glyph's outline as path commands in font units, y up, with the font's units per em.
     pub fn outline(&self, font: usize, glyph: u16) -> (Vec<PathCommand>, f32) {
         let instances = self.instances.borrow();
@@ -796,10 +1020,64 @@ impl FontContext {
         }
     }
 
+    fn adjust(&self, instance: Option<&Instance>) -> f32 {
+        let sources = self.sources.borrow();
+        instance.map_or(1.0, |instance| sources[instance.source].overrides.size)
+    }
+
+    /// The layers a glyph of several colours is made of, from the bottom up: the glyph to fill
+    /// and the colour, which is the text's own where there is none.
+    pub fn layers(&self, font: usize, glyph: u16) -> Option<Vec<(u16, Option<Rgba>)>> {
+        let instances = self.instances.borrow();
+        let file = instances.get(font)?.face.file();
+        let (colr, cpal) = (file.table(b"COLR")?, file.table(b"CPAL")?);
+        let short = |table: &[u8], at: usize| -> Option<usize> {
+            let pair: [u8; 2] = table.get(at..at + 2)?.try_into().ok()?;
+            Some(u16::from_be_bytes(pair).into())
+        };
+        let long = |table: &[u8], at: usize| -> Option<usize> {
+            let four: [u8; 4] = table.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_be_bytes(four) as usize)
+        };
+        let (count, bases) = (short(colr, 2)?, long(colr, 4)?);
+        let layers = long(colr, 8)?;
+        let record = |index: usize| bases + index * 6;
+        let (mut low, mut high) = (0, count);
+        while low < high {
+            let middle = usize::midpoint(low, high);
+            match short(colr, record(middle))? < usize::from(glyph) {
+                true => low = middle + 1,
+                false => high = middle,
+            }
+        }
+        if low >= count || short(colr, record(low))? != usize::from(glyph) {
+            return None;
+        }
+        let (first, number) = (short(colr, record(low) + 2)?, short(colr, record(low) + 4)?);
+        let (colors, start) = (long(cpal, 8)?, short(cpal, 12)?);
+        (first..first + number)
+            .map(|layer| {
+                let part = short(colr, layers + layer * 4)? as u16;
+                let entry = short(colr, layers + layer * 4 + 2)?;
+                let color = match entry {
+                    0xFFFF => None,
+                    entry => {
+                        let at = colors + (start + entry) * 4;
+                        let [b, g, r, a]: [u8; 4] = cpal.get(at..at + 4)?.try_into().ok()?;
+                        let [r, g, b, a] = [r, g, b, a].map(|part| f32::from(part) / 255.0);
+                        Some(Rgba { r, g, b, a })
+                    }
+                };
+                Some((part, color))
+            })
+            .collect()
+    }
+
     /// A glyph's outline at `size` pixels per em, as path commands in pixels, y up, unfitted.
     pub fn outline_at(&self, font: usize, glyph: u16, size: f32) -> Vec<PathCommand> {
         let (commands, units) = self.outline(font, glyph);
-        let scale = size / units;
+        let instances = self.instances.borrow();
+        let scale = size * self.adjust(instances.get(font)) / units;
         commands
             .into_iter()
             .map(|command| match command {
@@ -816,29 +1094,46 @@ impl FontContext {
     /// A glyph's outline at `size` pixels per em, as path commands in pixels, y up.
     ///
     /// Web fonts get the vertical grid fitting Chrome's text shows at small whole sizes.
-    /// Fonts of the system get the strokes its own text has, unless they are to be plain.
-    pub fn glyph_path(&self, font: usize, glyph: u16, size: f32, plain: bool) -> Vec<PathCommand> {
+    /// Unless it is to be plain, text gets the thicker strokes the system gives it.
+    pub fn glyph_path(
+        &self,
+        font: usize,
+        glyph: u16,
+        size: f32,
+        smoothing: u8,
+    ) -> Vec<PathCommand> {
         let instances = self.instances.borrow();
         let Some(instance) = instances.get(font) else {
             return Vec::new();
         };
         let face = &instance.face;
-        let fit = (instance.source < self.web_count)
+        let size = size * self.adjust(Some(instance));
+        let installed = self.sources.borrow()[instance.source].installed;
+        let fit = (instance.source < self.web_count && !installed)
             .then(|| *instance.fit.get_or_init(|| GridFit::new(face)))
             .flatten();
         let made_up = instance.bold || instance.slanted;
-        if let Some(fit) = fit.filter(|_| !made_up) {
-            return fit.fitted_path(face, glyph, size);
-        }
-        let scale = size / f32::from(face.units_per_em().max(1));
-        let mut outline = face.outline(glyph);
-        for point in outline.contours.iter_mut().flatten() {
-            point.x *= scale;
-            point.y *= scale;
-        }
-        if cfg!(target_os = "macos") && !plain && instance.source >= self.web_count {
-            let amount = (0.0105 * size - 0.015).clamp(0.0, 0.575);
+        let mut outline = match fit.filter(|_| !made_up) {
+            Some(fit) => fit.fitted(face, glyph, size),
+            None => {
+                let scale = size / f32::from(face.units_per_em().max(1));
+                let mut outline = face.outline(glyph);
+                for point in outline.contours.iter_mut().flatten() {
+                    point.x *= scale;
+                    point.y *= scale;
+                }
+                outline
+            }
+        };
+        if cfg!(target_os = "macos") && smoothing > 0 {
+            // Measured from the system's text: strokes grow on both sides, and upwards only.
+            let small = ((size - 7.5) / 4.5).clamp(0.0, 1.0);
+            let light = 1.0 + 0.69 * f32::from(smoothing - 1);
+            let amount = (0.0103 * size).min(0.57) * small * light;
             outline.embolden(amount);
+            for point in outline.contours.iter_mut().flatten() {
+                point.y += amount / 2.0;
+            }
         }
         if instance.bold {
             // Between these sizes the share of the size that strokes grow by shrinks.
@@ -861,6 +1156,31 @@ impl FontContext {
             .get(font)
             .map(|instance| sources[instance.source].family.clone())
             .unwrap_or_default()
+    }
+}
+
+fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
+    let holds = |&(low, high): &(u32, u32)| (low..=high).contains(&(c as u32));
+    ranges.is_empty() || ranges.iter().any(holds)
+}
+
+/// How far a range of weights is from a wanted one. Inside is exact; otherwise the nearer side
+/// is better, as CSS has it.
+fn distance((low, high): (f32, f32), weight: f32) -> f32 {
+    if (low..=high).contains(&weight) {
+        return 0.0;
+    }
+    let (below, above) = (weight - high, low - weight);
+    if below > 0.0 {
+        if weight > 500.0 {
+            1000.0 + below
+        } else {
+            below
+        }
+    } else if weight > 500.0 || (weight >= 400.0 && low <= 500.0) {
+        above
+    } else {
+        1000.0 + above
     }
 }
 
@@ -888,6 +1208,8 @@ fn source(
         has_opsz: axes.iter().any(|axis| axis.tag == *b"opsz"),
         wght_axis,
         tracking: tracking_table(&file),
+        overrides: Overrides::default(),
+        installed: true,
         file,
     }
 }
@@ -903,21 +1225,10 @@ pub struct FontFace {
     pub italic: bool,
     /// The code point ranges the face may be used for. Empty means all.
     pub ranges: Vec<(u32, u32)>,
-    /// The first usable URL.
-    pub url: String,
-}
-
-impl FontFace {
-    /// The face with its font file.
-    pub fn loaded(self, data: Vec<u8>) -> WebFont {
-        WebFont {
-            family: self.family,
-            weight: self.weight,
-            italic: self.italic,
-            ranges: self.ranges,
-            data: Rc::new(data),
-        }
-    }
+    /// Where to look for it, in order.
+    pub sources: Vec<FontSource>,
+    /// What it changes about the font's metrics.
+    pub overrides: Overrides,
 }
 
 /// Reads the descriptors of an `@font-face` rule.
@@ -973,47 +1284,66 @@ pub fn parse_font_face(declarations: &[crate::css::Declaration]) -> Option<FontF
         };
         ranges.extend(parsed);
     }
-    // The first source whose format is not one the engine cannot read.
-    let tokens = crate::values::tokenize(get("src")?);
-    let mut url = None;
-    for part in crate::values::split_commas(&tokens) {
-        let mut candidate = None;
-        let mut supported = true;
-        for token in part {
-            if let crate::values::Token::Function(name, arguments) = token {
-                match (name.as_str(), arguments.first()) {
-                    ("url", Some(crate::values::Token::Str(target))) => {
-                        candidate = Some(target.clone())
-                    }
-                    (
-                        "format",
-                        Some(
-                            crate::values::Token::Str(format) | crate::values::Token::Ident(format),
-                        ),
-                    ) => {
-                        supported = matches!(
-                            format.as_str(),
-                            "woff2"
-                                | "truetype"
-                                | "opentype"
-                                | "woff2-variations"
-                                | "truetype-variations"
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if supported && candidate.is_some() {
-            url = candidate;
-            break;
-        }
-    }
+    let percent = |name: &str| -> Option<f32> {
+        let value = get(name)?.trim().strip_suffix('%')?;
+        Some(value.parse::<f32>().ok()?.max(0.0) / 100.0)
+    };
     Some(FontFace {
         family,
         weight,
         italic,
         ranges,
-        url: url?,
+        sources: font_sources(get("src")?),
+        overrides: Overrides {
+            size: percent("size-adjust").unwrap_or(1.0),
+            ascent: percent("ascent-override"),
+            descent: percent("descent-override"),
+            line_gap: percent("line-gap-override"),
+        },
     })
+}
+
+/// Reads the value of `src`, leaving out formats the engine cannot read.
+pub fn font_sources(src: &str) -> Vec<FontSource> {
+    const FORMATS: [&str; 8] = [
+        "woff2",
+        "woff",
+        "truetype",
+        "opentype",
+        "woff2-variations",
+        "woff-variations",
+        "truetype-variations",
+        "opentype-variations",
+    ];
+    let tokens = tokenize(src);
+    let mut sources = Vec::new();
+    for part in split_commas(&tokens) {
+        let (mut found, mut supported) = (None, true);
+        for token in part {
+            let Token::Function(name, arguments) = token else {
+                continue;
+            };
+            let words: Vec<&str> = arguments
+                .iter()
+                .filter_map(|argument| match argument {
+                    Token::Str(text) | Token::Ident(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            match (name.as_str(), words.first()) {
+                ("url", Some(target)) => found = Some(FontSource::Url((*target).to_owned())),
+                ("local", Some(_)) => found = Some(FontSource::Local(words.join(" "))),
+                ("format", Some(format)) => {
+                    supported = FORMATS.contains(&format.to_ascii_lowercase().as_str());
+                }
+                ("tech", Some(_)) => {
+                    let unknown = ["color-colrv1", "color-svg", "color-sbix", "color-cbdt"];
+                    supported &= !words.iter().any(|word| unknown.contains(word));
+                }
+                _ => {}
+            }
+        }
+        sources.extend(found.filter(|_| supported));
+    }
+    sources
 }

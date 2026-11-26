@@ -6,7 +6,11 @@ use std::rc::Rc;
 
 use super::canvas::Bitmap;
 use super::cascade::StyleTree;
+use super::emoji;
+use super::field::{self, Field, empty_line, is_text_field, shown_offset, shown_value};
+use super::filter;
 use super::layout::{BoxFragment, Content, Fragment, LRect, NaturalSize, TextFragment};
+use super::marking;
 use super::media::Media;
 use super::raster::{
     Brush, Canvas, FillRule, Mask, Path, Premul, Transform, fill, fill_glyph, fill_sampled,
@@ -14,10 +18,10 @@ use super::raster::{
 };
 use super::style::{
     BorderStyle, BoxArea, ComputedStyle, Decoration, DecorationStyle, Image as CssImage, ImageSize,
-    ObjectFit, Position, Repeat, TransformOp,
+    LineHeight, ObjectFit, Position, Repeat, TransformOp,
 };
-use super::text::FontContext;
-use crate::dom::{Document, NodeId};
+use super::text::{FontContext, Glyph, smoothing};
+use crate::dom::{Document, NodeData, NodeId};
 use crate::image::Image;
 use crate::sfnt::PathCommand;
 use crate::units::Lu;
@@ -42,10 +46,24 @@ pub struct Scene<'a> {
     pub values: &'a HashMap<NodeId, String>,
     /// Pictures styles ask for, by the address as it is written there.
     pub pictures: &'a HashMap<Rc<str>, Option<Rc<Media>>>,
+    /// What is kept about the fields people type into.
+    pub fields: &'a HashMap<NodeId, Field>,
+    /// What `iframe` elements show.
+    pub frames: &'a HashMap<NodeId, Rc<dyn Framed>>,
+    /// The part of each text node that is selected.
+    pub marked: HashMap<NodeId, (usize, usize)>,
+    /// The field that is being typed into, and whether its cursor is on.
+    pub typing: Option<(NodeId, bool)>,
     /// The root fragment, if the page generates any boxes.
     pub root: Option<&'a BoxFragment>,
     /// Coverage kept from earlier paintings with the same fonts.
     pub cache: &'a Cache,
+}
+
+/// A page that is shown inside another.
+pub trait Framed: std::fmt::Debug {
+    /// The page as a picture of a size in device pixels.
+    fn picture(&self, width: u32, height: u32) -> Rc<Image>;
 }
 
 /// The clip in force: a pixel rectangle and any rounded masks inside it.
@@ -73,6 +91,11 @@ pub struct Painter<'a> {
     transform: Transform,
     /// The element whose background was moved to the canvas.
     skip_background: Option<NodeId>,
+    /// What a `use` element that is being drawn passes on, after what its target has from where
+    /// it is.
+    pub(crate) used: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+    /// The size of the drawing being painted, in its own units.
+    pub(crate) drawing: (f32, f32),
 }
 
 /// Coverage that is worth keeping from one painting to the next.
@@ -118,7 +141,7 @@ pub fn paint(
     };
     let mut painter = Painter {
         scene,
-        canvas: Canvas::new(width, height),
+        canvas: Canvas::new(0, 0),
         clip: Clip {
             rect: (0, 0, width as i32, height as i32),
             masks: Vec::new(),
@@ -126,8 +149,14 @@ pub fn paint(
         transform: Transform::translate(0.0, offset)
             .then_inner(&Transform::scale(scale as f32, scale as f32)),
         skip_background: None,
+        used: None,
+        drawing: (0.0, 0.0),
     };
-    let mut canvas_color = Rgba::WHITE;
+    let mut canvas_color = if clear {
+        Rgba::TRANSPARENT
+    } else {
+        Rgba::WHITE
+    };
     if let Some(root) = scene.root {
         let body = root.children.iter().find_map(|child| match child {
             Fragment::Box(child)
@@ -153,9 +182,17 @@ pub fn paint(
             painter.skip_background = Some(source.node);
         }
     }
-    if !clear {
-        for color in [Rgba::WHITE, canvas_color] {
-            let everything = (0, 0, width as i32, height as i32);
+    let everything = (0, 0, width as i32, height as i32);
+    if !clear && canvas_color.a >= 1.0 {
+        // An opaque ground hides the white under it, so the canvas starts out as that colour.
+        let mut one = Canvas::new(1, 1);
+        one.blend_run(0, 1, 0, &Brush::new(Premul::from_rgba(canvas_color)));
+        painter.canvas = Canvas::filled(width, height, &one.data);
+        painter.canvas.touch(everything);
+    } else {
+        painter.canvas = Canvas::new(width, height);
+        let ground = (!clear).then_some(Rgba::WHITE);
+        for color in ground.into_iter().chain([canvas_color]) {
             painter.fill_pixels(everything, Premul::from_rgba(color));
         }
     }
@@ -166,9 +203,12 @@ pub fn paint(
         let pixels = straight(&painter.canvas.data);
         return Image::from_rgba(width as u32, height as u32, pixels);
     }
-    let mut image = Image::new(width as u32, height as u32, [255, 255, 255, 255]);
-    image.copy_rgba(&painter.canvas.data);
-    image
+    // The canvas becomes the picture as it is, opaque, rather than being copied into one.
+    let mut pixels = std::mem::take(&mut painter.canvas.data);
+    for alpha in pixels.iter_mut().skip(3).step_by(4) {
+        *alpha = 255;
+    }
+    Image::from_rgba(width as u32, height as u32, pixels)
 }
 
 fn as_f32(rect: (i32, i32, i32, i32)) -> (f32, f32, f32, f32) {
@@ -461,9 +501,18 @@ impl<'a> Painter<'a> {
 
     /// The corner radii of a box of the given size, scaled down together when they overlap.
     fn radii(style: &ComputedStyle, width: f32, height: f32) -> [(f32, f32); 4] {
-        let resolve = |(h, v): (LengthPct, LengthPct)| {
-            (h.resolve(width).max(0.0), v.resolve(height).max(0.0))
+        // `calc(infinity * 1px)`, as Tailwind writes a full rounding, is taken as the largest
+        // length there is, the way browsers do, so that scaling it down below still works.
+        const LARGEST: f32 = 1.0e7;
+        let finite = |length: f32| {
+            if length.is_nan() {
+                0.0
+            } else {
+                length.clamp(0.0, LARGEST)
+            }
         };
+        let resolve =
+            |(h, v): (LengthPct, LengthPct)| (finite(h.resolve(width)), finite(v.resolve(height)));
         let mut radii = [
             resolve(style.radius_top_left),
             resolve(style.radius_top_right),
@@ -506,7 +555,7 @@ impl<'a> Painter<'a> {
         ]
     }
 
-    fn is_deferred(frag: &BoxFragment) -> bool {
+    pub(crate) fn is_deferred(frag: &BoxFragment) -> bool {
         frag.style.position != Position::Static || frag.style.is_stacking_context()
     }
 
@@ -553,7 +602,7 @@ impl<'a> Painter<'a> {
     }
 
     /// The transform a box's own `transform`, `translate`, `rotate` and `scale` produce.
-    fn box_transform(frag: &BoxFragment) -> Option<Transform> {
+    pub(crate) fn box_transform(frag: &BoxFragment) -> Option<Transform> {
         let style = &frag.style;
         if !style.has_transform() {
             return None;
@@ -624,8 +673,12 @@ impl<'a> Painter<'a> {
             };
             self.push_clip(snap(rect), [(0.0, 0.0); 4])
         });
+        if !style.backdrop.is_empty() {
+            self.filter_backdrop(frag);
+        }
         // A translucent group is painted on its own surface and then blended as a whole.
-        let group = (style.opacity < 1.0).then(|| {
+        let grouped = style.opacity < 1.0 || !style.filters.is_empty();
+        let group = grouped.then(|| {
             let layer = Canvas::new(self.canvas.width, self.canvas.height);
             std::mem::replace(&mut self.canvas, layer)
         });
@@ -655,9 +708,11 @@ impl<'a> Painter<'a> {
         let clip = self.overflow_clip(frag);
         self.paint_blocks(frag);
         self.paint_foreground(frag);
+        self.paint_outlines(frag);
         if let Some(clip) = clip {
             self.clip = clip;
         }
+        self.paint_outline(frag);
         let rest: Vec<&Deferred<'a>> = deferred.iter().filter(|entry| entry.z >= 0).collect();
         paint_deferred(self, &rest);
         if let Some(saved) = masked {
@@ -666,7 +721,17 @@ impl<'a> Painter<'a> {
 
         if let Some(below) = group {
             let layer = std::mem::replace(&mut self.canvas, below);
-            let (bounds, drawn) = (self.bounds(), layer.touched);
+            let (bounds, mut drawn) = (self.bounds(), layer.touched);
+            let steps = &style.filters;
+            if !steps.is_empty() && drawn.0 < drawn.2 {
+                let reach = filter::reach(steps, self.unit());
+                drawn = (
+                    drawn.0 - reach,
+                    drawn.1 - reach,
+                    drawn.2 + reach,
+                    drawn.3 + reach,
+                );
+            }
             let rect = (
                 bounds.0.max(drawn.0),
                 bounds.1.max(drawn.1),
@@ -674,9 +739,17 @@ impl<'a> Painter<'a> {
                 bounds.3.min(drawn.3),
             );
             self.canvas.touch(rect);
+            let filtered = (!steps.is_empty() && rect.0 < rect.2 && rect.1 < rect.3)
+                .then(|| filter::apply(&layer, rect, steps, self.unit(), style.color));
+            let columns = rect.2.saturating_sub(rect.0).max(0) as usize;
             for y in rect.1..rect.3 {
                 for x in rect.0..rect.2 {
-                    let source = layer.pixel(x as usize, y as usize);
+                    let source = match &filtered {
+                        Some(pixels) => {
+                            pixels[(y - rect.1) as usize * columns + (x - rect.0) as usize]
+                        }
+                        None => layer.pixel(x as usize, y as usize),
+                    };
                     if source.a > 0.0 {
                         let coverage = style.opacity * self.clip_coverage(x, y);
                         self.canvas
@@ -689,6 +762,44 @@ impl<'a> Painter<'a> {
             self.clip = clip;
         }
         self.transform = saved_transform;
+    }
+
+    /// How many device pixels a CSS pixel takes here.
+    fn unit(&self) -> f32 {
+        let m = self.transform.m;
+        (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+    }
+
+    /// Changes what is already painted behind a box.
+    fn filter_backdrop(&mut self, frag: &BoxFragment) {
+        let area = snap(Self::box_area(frag, BoxArea::Border));
+        let (width, height) = ((area.2 - area.0) as f32, (area.3 - area.1) as f32);
+        let saved = self.push_clip(area, Self::radii(&frag.style, width, height));
+        let rect = self.bounds();
+        let steps = &frag.style.backdrop;
+        if rect.0 < rect.2 && rect.1 < rect.3 {
+            let reach = filter::reach(steps, self.unit());
+            let (width, height) = (self.canvas.width as i32, self.canvas.height as i32);
+            let around = (
+                (rect.0 - reach).max(0),
+                (rect.1 - reach).max(0),
+                (rect.2 + reach).min(width),
+                (rect.3 + reach).min(height),
+            );
+            let pixels = filter::apply(&self.canvas, around, steps, self.unit(), frag.style.color);
+            let columns = (around.2 - around.0) as usize;
+            for y in rect.1..rect.3 {
+                for x in rect.0..rect.2 {
+                    let pixel = pixels[(y - around.1) as usize * columns + (x - around.0) as usize];
+                    let coverage = self.clip_coverage(x, y);
+                    if pixel.a > 0.0 && coverage > 0.0 {
+                        self.canvas
+                            .blend(x as usize, y as usize, pixel.scaled(coverage));
+                    }
+                }
+            }
+        }
+        self.clip = saved;
     }
 
     /// Gathers the positioned boxes and stacking contexts under `frag`, with the clip each is under.
@@ -716,7 +827,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn is_atomic_inline(frag: &BoxFragment) -> bool {
+    pub(crate) fn is_atomic_inline(frag: &BoxFragment) -> bool {
         frag.content != Content::InlineBox && frag.style.display.is_inline_level()
     }
 
@@ -741,12 +852,85 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Draws the outlines of what is painted with a box.
+    fn paint_outlines(&mut self, frag: &'a BoxFragment) {
+        for child in &frag.children {
+            let Fragment::Box(child) = child else {
+                continue;
+            };
+            if Self::is_deferred(child) || Self::is_atomic_inline(child) {
+                continue;
+            }
+            let clip = self.overflow_clip(child);
+            self.paint_outlines(child);
+            if let Some(clip) = clip {
+                self.clip = clip;
+            }
+            self.paint_outline(child);
+        }
+    }
+
+    /// Draws the outline of a box, around it and anything else.
+    fn paint_outline(&mut self, frag: &BoxFragment) {
+        const RING: f32 = 2.0;
+        const RING_RADIUS: f32 = 3.0;
+        let style = &frag.style;
+        if style.outline_style == BorderStyle::None || !style.visible {
+            return;
+        }
+        let ring = style.outline_style == BorderStyle::Auto;
+        let outer = snap(frag.rect);
+        let (width, height) = ((outer.2 - outer.0) as f32, (outer.3 - outer.1) as f32);
+        // Around the system's own controls the ring is drawn over their border.
+        let own = style.border_top_style == BorderStyle::Control;
+        let (thickness, grow) = match (ring, own) {
+            (false, _) => (
+                style.outline_width.max(0.0),
+                style.outline_offset + style.outline_width,
+            ),
+            (true, true) => (RING, style.outline_offset),
+            (true, false) => (RING, style.outline_offset + 1.0),
+        };
+        let color = style.outline_color.resolve(style.color);
+        if thickness <= 0.0 || color.a <= 0.0 {
+            return;
+        }
+        let radii = Self::radii(style, width, height);
+        let rounded = radii.iter().any(|radius| radius.0 > 0.0);
+        let shape = |grow: f32| {
+            let (w, h) = (width + 2.0 * grow, height + 2.0 * grow);
+            let radii = radii.map(|(h, v)| match (rounded, ring) {
+                (true, _) if h > 0.0 && v > 0.0 => ((h + grow).max(0.0), (v + grow).max(0.0)),
+                (false, true) => {
+                    let inner = grow + thickness < RING + style.outline_offset + 2.0;
+                    let radius = if inner {
+                        RING_RADIUS
+                    } else {
+                        RING_RADIUS + 1.0
+                    };
+                    (radius, radius)
+                }
+                _ => (0.0, 0.0),
+            });
+            let (x, y) = (outer.0 as f32 - grow, outer.1 as f32 - grow);
+            (w > 0.0 && h > 0.0).then(|| Path::rounded_rect(x, y, w, h, radii))
+        };
+        let Some(mut path) = shape(grow) else {
+            return;
+        };
+        if let Some(inner) = shape(grow - thickness) {
+            path.segments.extend(inner.segments);
+        }
+        self.fill_path(&path, FillRule::EvenOdd, color, false);
+    }
+
     /// Paints text, inline boxes, atomic inlines and replaced content.
     fn paint_foreground(&mut self, frag: &'a BoxFragment) {
         match frag.content {
             Content::Svg => super::svg::paint_svg(self, frag),
             Content::Image => self.paint_image(frag),
             Content::Control => self.paint_control(frag),
+            Content::None if self.is_field(frag.node) => return self.paint_field(frag),
             _ => {}
         }
         for child in &frag.children {
@@ -779,7 +963,13 @@ impl<'a> Painter<'a> {
         if !style.visible {
             return;
         }
-        let outer = snap(frag.rect);
+        let mut outer = snap(frag.rect);
+        // A fieldset's border runs through the middle of its legend, and around it.
+        let legend = self.legend_of(frag);
+        if let Some(legend) = legend {
+            let lower = (snap(legend.rect).3 - snap(legend.rect).1 - frag.border.top.round()) / 2;
+            outer.1 += lower.max(0);
+        }
         let (width, height) = ((outer.2 - outer.0) as f32, (outer.3 - outer.1) as f32);
         if width <= 0.0 && height <= 0.0 {
             return;
@@ -925,7 +1115,46 @@ impl<'a> Painter<'a> {
             self.clip = saved;
         }
 
-        self.paint_borders(frag, outer, radii);
+        match legend {
+            Some(legend) => {
+                let layer = Canvas::new(self.canvas.width, self.canvas.height);
+                let below = std::mem::replace(&mut self.canvas, layer);
+                self.paint_borders(frag, outer, radii);
+                let layer = std::mem::replace(&mut self.canvas, below);
+                let gap = snap(legend.rect);
+                let rect = self.bounds();
+                let rect = (
+                    rect.0.max(layer.touched.0),
+                    rect.1.max(layer.touched.1),
+                    rect.2.min(layer.touched.2),
+                    rect.3.min(layer.touched.3),
+                );
+                self.canvas.touch(rect);
+                for y in rect.1..rect.3 {
+                    for x in rect.0..rect.2 {
+                        let hidden = (gap.0..gap.2).contains(&x) && (gap.1..gap.3).contains(&y);
+                        let pixel = layer.pixel(x as usize, y as usize);
+                        if !hidden && pixel.a > 0.0 {
+                            self.canvas.blend(x as usize, y as usize, pixel);
+                        }
+                    }
+                }
+            }
+            None => self.paint_borders(frag, outer, radii),
+        }
+    }
+
+    /// The legend of a fieldset, which sits in its border.
+    fn legend_of<'f>(&self, frag: &'f BoxFragment) -> Option<&'f BoxFragment> {
+        let doc = self.scene.doc;
+        let named = |id: NodeId, name: &str| doc.element(id).is_some_and(|e| e.name == name);
+        if !named(frag.node, "fieldset") || frag.border.top <= Lu::ZERO {
+            return None;
+        }
+        frag.children.iter().find_map(|child| match child {
+            Fragment::Box(child) if named(child.node, "legend") => Some(child),
+            _ => None,
+        })
     }
 
     /// Fills a shape blurred by a Gaussian of the CSS blur radius, optionally leaving a box untouched.
@@ -1045,9 +1274,45 @@ impl<'a> Painter<'a> {
             (outer.0, inner.1, inner.0, inner.3),
         ];
         for (index, rect) in sides.into_iter().enumerate() {
-            if widths[index] > 0 && styles[index] != BorderStyle::None {
-                self.fill_box(rect, [(0.0, 0.0); 4], colors[index]);
+            if widths[index] <= 0 || styles[index] == BorderStyle::None {
+                continue;
             }
+            let BorderStyle::Groove(ridge) = styles[index] else {
+                self.fill_box(rect, [(0.0, 0.0); 4], colors[index]);
+                continue;
+            };
+            // Each half its own shade, as Chrome draws them.
+            let color = colors[index];
+            let dark = Rgba {
+                r: color.r * 2.0 / 3.0,
+                g: color.g * 2.0 / 3.0,
+                b: color.b * 2.0 / 3.0,
+                ..color
+            };
+            let light = Rgba::WHITE;
+            let lit = (index == 0 || index == 3) == ridge;
+            let (outside, inside) = if lit { (light, dark) } else { (dark, light) };
+            let half = (widths[index] + 1) / 2;
+            let (out_rect, in_rect) = match index {
+                0 => (
+                    (rect.0, rect.1, rect.2, rect.1 + half),
+                    (rect.0 + half, rect.1 + half, rect.2 - half, rect.3),
+                ),
+                1 => (
+                    (rect.2 - half, rect.1, rect.2, rect.3),
+                    (rect.0, rect.1, rect.2 - half, rect.3),
+                ),
+                2 => (
+                    (rect.0, rect.3 - half, rect.2, rect.3),
+                    (rect.0 + half, rect.1, rect.2 - half, rect.3 - half),
+                ),
+                _ => (
+                    (rect.0, rect.1, rect.0 + half, rect.3),
+                    (rect.0 + half, rect.1, rect.2, rect.3),
+                ),
+            };
+            self.fill_box(out_rect, [(0.0, 0.0); 4], outside);
+            self.fill_box(in_rect, [(0.0, 0.0); 4], inside);
         }
         if let Some(saved) = saved {
             self.clip = saved;
@@ -1309,6 +1574,148 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Whether an element is a field people type into.
+    fn is_field(&self, node: NodeId) -> bool {
+        // Those that are picked for show their text the same way.
+        const PICKED: [&str; 6] = ["file", "date", "time", "datetime-local", "month", "week"];
+        self.scene.doc.element(node).is_some_and(|element| {
+            let kind = element.attribute("type").unwrap_or_default();
+            let picked =
+                element.name == "input" && PICKED.iter().any(|p| kind.eq_ignore_ascii_case(p));
+            is_text_field(element) || picked
+        })
+    }
+
+    /// Draws the text of a field, what is selected of it and the cursor.
+    /// Draws what a field has besides its text: the button of a file field, and the picture of
+    /// a calendar or a clock in one for a date or a time.
+    fn paint_field_parts(&mut self, frag: &BoxFragment, kind: &str, content: LRect) {
+        let (left, top) = (px(content.x), px(content.y));
+        let (right, height) = (px(content.right()), px(content.h));
+        let disabled = crate::css::is_disabled(self.scene.doc, frag.node);
+        let ink = if disabled {
+            Rgba {
+                a: 0.4,
+                ..frag.style.color
+            }
+        } else {
+            frag.style.color
+        };
+        match kind {
+            "file" => {
+                let button = super::layout::replaced::FILE_BUTTON.len();
+                let end = field::caret(frag, true, button, (0.0, 0.0)).0;
+                let rect = (left, top, end - left, height);
+                let outline = Path::rounded_rect(rect.0, rect.1, rect.2, rect.3, [(3.0, 3.0); 4]);
+                let inner = Path::rounded_rect(
+                    rect.0 + 1.0,
+                    rect.1 + 1.0,
+                    rect.2 - 2.0,
+                    rect.3 - 2.0,
+                    [(2.0, 2.0); 4],
+                );
+                let edge = Rgba::from_u8(118, 118, 118, if disabled { 77 } else { 255 });
+                self.fill_path(&outline, FillRule::NonZero, edge, false);
+                let face = Rgba::from_u8(239, 239, 239, if disabled { 77 } else { 255 });
+                self.fill_path(&inner, FillRule::NonZero, face, false);
+            }
+            "date" | "datetime-local" | "month" | "week" | "time" => {
+                let (x, y) = (right - 15.0, top + (height - 12.0) / 2.0);
+                let mut path = Path::new();
+                if kind == "time" {
+                    let ring = Path::rounded_rect(x, y, 12.0, 12.0, [(6.0, 6.0); 4]);
+                    let hole = Path::rounded_rect(x + 1.2, y + 1.2, 9.6, 9.6, [(4.8, 4.8); 4]);
+                    path.segments.extend(ring.segments);
+                    path.segments.extend(hole.segments);
+                    path.segments
+                        .extend(Path::rect(x + 5.4, y + 2.6, 1.2, 4.0).segments);
+                    path.segments
+                        .extend(Path::rect(x + 5.4, y + 5.4, 3.2, 1.2).segments);
+                } else {
+                    let frame = Path::rounded_rect(x, y, 12.0, 12.0, [(1.5, 1.5); 4]);
+                    let hole = Path::rect(x + 1.2, y + 3.5, 9.6, 7.3);
+                    path.segments.extend(frame.segments);
+                    path.segments.extend(hole.segments);
+                    for (dx, dy) in [(2.6, 5.2), (5.2, 5.2), (7.8, 5.2), (2.6, 7.8), (5.2, 7.8)] {
+                        path.segments
+                            .extend(Path::rect(x + dx, y + dy, 1.6, 1.6).segments);
+                    }
+                }
+                self.fill_path(&path, FillRule::EvenOdd, ink, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn paint_field(&mut self, frag: &BoxFragment) {
+        let ink = frag.style.color;
+        let light_ink = 0.2126 * ink.r + 0.7152 * ink.g + 0.0722 * ink.b > 0.5;
+        let (r, g, b) = match light_ink {
+            true => (0.16, 0.33, 0.56),
+            false => (0.70, 0.84, 1.0),
+        };
+        let marked = Rgba { r, g, b, a: 1.0 };
+        if !frag.style.visible {
+            return;
+        }
+        let kind = self
+            .scene
+            .doc
+            .element(frag.node)
+            .and_then(|e| e.attribute("type"));
+        let kind = kind.unwrap_or_default().to_ascii_lowercase();
+        let content = field::content(frag);
+        self.paint_field_parts(frag, &kind, content);
+        let kept = self.scene.fields.get(&frag.node).copied();
+        let kept = kept.unwrap_or_default();
+        let padding = Self::box_area(frag, BoxArea::Padding);
+        let (left, right) = (px(content.x), px(content.right()));
+        let (top, bottom) = (px(padding.y), px(padding.bottom()));
+        // The cursor may stand just past the end.
+        let rect = (
+            left.floor() as i32 - 1,
+            top.floor() as i32,
+            right.ceil() as i32 + 1,
+            bottom.ceil() as i32,
+        );
+        let saved = self.push_clip(rect, [(0.0, 0.0); 4]);
+        let place = self.transform;
+        let (dx, dy) = (kept.scroll.0.round(), kept.scroll.1.round());
+        if (dx, dy) != (0.0, 0.0) {
+            self.transform = place.then_inner(&Transform::translate(-dx, -dy));
+        }
+        let typing = self.scene.typing.filter(|&(node, _)| node == frag.node);
+        let value = shown_value(self.scene.doc, self.scene.values, frag.node);
+        let selection = kept.selection.within(&value);
+        let (start, end) = selection.range();
+        if typing.is_some() && start < end {
+            let place = |offset: usize| shown_offset(self.scene.doc, frag.node, &value, offset);
+            for (x, y, w, h) in field::selected(frag, place(start), place(end)) {
+                let path = Path::rect(x, y, w, h);
+                self.fill_path(&path, FillRule::NonZero, marked, false);
+            }
+        }
+        for line in field::lines(frag) {
+            self.paint_text(line);
+        }
+        if typing.is_some_and(|(_, on)| on) && start == end {
+            let (x, y, h) = self.caret_of(frag, &value, selection.head);
+            // At the right edge the cursor is the last thing that fits.
+            let x = x.round().min(right + dx - 1.0).max(left);
+            let color = frag.style.caret_color.resolve(frag.style.color);
+            let path = Path::rect(x, y.round(), 1.0, h.round());
+            self.fill_path(&path, FillRule::NonZero, color, false);
+        }
+        self.transform = place;
+        self.clip = saved;
+    }
+
+    fn caret_of(&self, frag: &BoxFragment, value: &str, offset: usize) -> (f32, f32, f32) {
+        let offset = shown_offset(self.scene.doc, frag.node, value, offset);
+        let empty = empty_line(self.scene.doc, self.scene.fonts, frag);
+        field::caret(frag, !value.is_empty(), offset, empty)
+    }
+
     /// Draws the form controls that are no text.
     fn paint_control(&mut self, frag: &BoxFragment) {
         const GREY: Rgba = Rgba {
@@ -1322,7 +1729,7 @@ impl<'a> Painter<'a> {
         };
         let style = &frag.style;
         let attribute = |name: &str| element.attribute(name);
-        let disabled = attribute("disabled").is_some();
+        let disabled = crate::css::is_disabled(self.scene.doc, frag.node);
         let accent = match style.accent_color {
             _ if disabled => Rgba { a: 0.4, ..GREY },
             Some(color) => color.resolve(style.color),
@@ -1380,6 +1787,26 @@ impl<'a> Painter<'a> {
                 );
                 shape(&rounded(left, middle - 4.0, knob - left, 8.0, 4.0), accent);
                 shape(&rounded(knob - 8.0, middle - 8.0, 16.0, 16.0, 8.0), accent);
+            }
+            ("input", "color") => {
+                let value = scene.values.get(&frag.node).map(String::as_str);
+                let value = value.or_else(|| attribute("value")).unwrap_or("#000000");
+                let hex = value.trim().trim_start_matches('#');
+                let part = |at: usize| {
+                    let part = hex
+                        .get(at..at + 2)
+                        .and_then(|p| u8::from_str_radix(p, 16).ok());
+                    part.unwrap_or(0)
+                };
+                let swatch = Rgba::from_u8(part(0), part(2), part(4), 255);
+                shape(
+                    &rounded(left + 2.0, top + 2.0, width - 4.0, height - 4.0, 0.0),
+                    GREY,
+                );
+                shape(
+                    &rounded(left + 3.0, top + 3.0, width - 6.0, height - 6.0, 0.0),
+                    swatch,
+                );
             }
             ("progress" | "meter", _) => {
                 let (low, high) = (number("min").unwrap_or(0.0), number("max").unwrap_or(1.0));
@@ -1457,6 +1884,12 @@ impl<'a> Painter<'a> {
     fn paint_image(&mut self, frag: &BoxFragment) {
         if let Some(bitmap) = self.scene.canvases.get(&frag.node) {
             self.paint_bitmap(frag, bitmap);
+            return;
+        }
+        if let Some(framed) = self.scene.frames.get(&frag.node) {
+            let content = Self::box_area(frag, BoxArea::Content);
+            let area = as_f32(snap(content));
+            self.draw_picture(area, &|width, height| framed.picture(width, height));
             return;
         }
         let Some(media) = self.scene.images.get(&frag.node) else {
@@ -1818,13 +2251,13 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn glyph_mask(&self, font: usize, glyph: u16, size: f32, phase: u8, plain: bool) -> Rc<Mask> {
-        let key = (font, glyph, size.to_bits(), phase | u8::from(plain) << 2);
+    fn glyph_mask(&self, font: usize, glyph: u16, size: f32, phase: u8, smoothing: u8) -> Rc<Mask> {
+        let key = (font, glyph, size.to_bits(), phase | smoothing << 2);
         let glyphs = &self.scene.cache.glyphs;
         if let Some(found) = glyphs.borrow().get(&key) {
             return Rc::clone(found);
         }
-        let path = self.glyph_path(font, glyph, size, (f32::from(phase) / 4.0, 0.0), plain);
+        let path = self.glyph_path(font, glyph, size, (f32::from(phase) / 4.0, 0.0), smoothing);
         let mask = Rc::new(fill_glyph(&path));
         let mut glyphs = glyphs.borrow_mut();
         if glyphs.len() >= MAX_GLYPHS {
@@ -1840,10 +2273,10 @@ impl<'a> Painter<'a> {
         glyph: u16,
         size: f32,
         (x, y): (f32, f32),
-        plain: bool,
+        smoothing: u8,
     ) -> Path {
         let mut path = Path::new();
-        for command in self.scene.fonts.glyph_path(font, glyph, size, plain) {
+        for command in self.scene.fonts.glyph_path(font, glyph, size, smoothing) {
             match command {
                 PathCommand::MoveTo(px, py) => path.move_to(x + px, y - py),
                 PathCommand::LineTo(px, py) => path.line_to(x + px, y - py),
@@ -1869,6 +2302,8 @@ impl<'a> Painter<'a> {
             return;
         };
         let color = Premul::from_rgba(style.color);
+        self.paint_marked(text);
+        let smoothing = smoothing(style);
         let origin_x = px(text.x) - first.x;
         let baseline = px(text.baseline);
         let scale = self.transform.whole_scale();
@@ -1880,6 +2315,9 @@ impl<'a> Painter<'a> {
             let reach = (size * 4.0) as i32 + 1;
             let visible = line_y + reach >= self.clip.rect.1 && line_y - reach <= self.clip.rect.3;
             for glyph in glyphs.iter().filter(|_| visible) {
+                if self.paint_emoji(glyph, text.shaped.size, (origin_x, baseline)) {
+                    continue;
+                }
                 // Glyphs sit on a quarter-pixel grid horizontally and whole pixels vertically.
                 let x = (origin_x + glyph.x) * scale + tx;
                 let quarter = (x * 4.0 + 0.5).floor();
@@ -1887,24 +2325,29 @@ impl<'a> Painter<'a> {
                     (quarter / 4.0).floor() as i32,
                     (quarter as i64).rem_euclid(4) as u8,
                 );
-                let mask = self.glyph_mask(
-                    glyph.font,
-                    glyph.id,
-                    size,
-                    phase,
-                    style.font_smoothing_antialiased,
-                );
                 let raised = (glyph.y * scale).round() as i32;
+                if let Some(layers) = self.scene.fonts.layers(glyph.font, glyph.id) {
+                    for (part, own) in layers {
+                        let mask = self.glyph_mask(glyph.font, part, size, phase, 0);
+                        let color = own.map_or(color, Premul::from_rgba);
+                        self.fill_mask_at(&mask, whole, line_y - raised, color);
+                    }
+                    continue;
+                }
+                let mask = self.glyph_mask(glyph.font, glyph.id, size, phase, smoothing);
                 self.fill_mask_at(&mask, whole, line_y - raised, color);
             }
         } else {
             for glyph in glyphs {
+                if self.paint_emoji(glyph, text.shaped.size, (origin_x, baseline)) {
+                    continue;
+                }
                 let path = self.glyph_path(
                     glyph.font,
                     glyph.id,
                     text.shaped.size,
                     (origin_x + glyph.x, baseline - glyph.y),
-                    style.font_smoothing_antialiased,
+                    smoothing,
                 );
                 self.fill_path(&path, FillRule::NonZero, style.color, false);
             }
@@ -1912,6 +2355,57 @@ impl<'a> Painter<'a> {
         for decoration in style.decorations.iter() {
             self.paint_decoration(text, decoration);
         }
+    }
+
+    /// Draws the ground under the part of a piece of text that is selected.
+    fn paint_marked(&mut self, text: &TextFragment) {
+        // The system's light blue, so thin that what is below still shows.
+        const MARK: Rgba = Rgba {
+            r: 128.0 / 255.0,
+            g: 188.0 / 255.0,
+            b: 254.0 / 255.0,
+            a: 0.6,
+        };
+        let Some(&range) = self.scene.marked.get(&text.node) else {
+            return;
+        };
+        let NodeData::Text(raw) = &self.scene.doc.node(text.node).data else {
+            return;
+        };
+        if !text.style.selectable {
+            return;
+        }
+        if let Some((left, right)) = marking::extent(raw, text, range) {
+            let metrics = self.scene.fonts.metrics(&text.style);
+            let height = px(text.ascent + text.descent);
+            let line = match text.style.line_height {
+                LineHeight::Normal => metrics.line_spacing,
+                LineHeight::Number(factor) => factor * text.style.font_size,
+                LineHeight::Px(value) => value,
+            };
+            let top = px(text.baseline - text.ascent) - ((line - height) / 2.0).max(0.0);
+            let x = px(text.x);
+            let (from, to) = ((x + left).round(), (x + right).round());
+            let path = Path::rect(from, top.round(), to - from, line.max(height).round());
+            self.fill_path(&path, FillRule::NonZero, MARK, false);
+        }
+    }
+
+    /// Draws a glyph that is a picture. Returns whether it was one.
+    fn paint_emoji(&mut self, glyph: &Glyph, size: f32, (x, baseline): (f32, f32)) -> bool {
+        let shown = emoji::shown_size(size);
+        let device = shown * self.transform.mean_scale();
+        let Some(emoji) = self.scene.fonts.emoji(glyph.font, glyph.id, device) else {
+            return false;
+        };
+        let scale = emoji.unit * shown;
+        let (width, height) = emoji.picture.size();
+        let left = x + glyph.x + emoji.left * scale;
+        // Those that stand out do so above and below.
+        let bottom = baseline - glyph.y + size * 0.125 + (shown - size) / 2.0;
+        let rect = (left, bottom - height * scale, left + width * scale, bottom);
+        self.draw_picture(rect, &|w, h| emoji.picture.at(w, h));
+        true
     }
 
     fn paint_decoration(&mut self, text: &TextFragment, decoration: &Decoration) {

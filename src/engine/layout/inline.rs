@@ -35,6 +35,8 @@ enum Item {
         shaped: Rc<ShapedText>,
         segments: Vec<Segment>,
         metrics: FontMetrics,
+        /// Where it starts in the text of the node.
+        start: usize,
     },
     Open {
         node: NodeId,
@@ -108,6 +110,48 @@ struct Snapshot {
     cursor: (usize, usize),
     pieces: usize,
     last: Option<Piece>,
+}
+
+/// Where the byte at `shown` of a run of text as it is drawn is in the text of its node, of
+/// which the run starts at `start`.
+pub(crate) fn raw_offset(raw: &str, start: usize, style: &ComputedStyle, shown: usize) -> usize {
+    let white_space = style.white_space();
+    let mut left = shown;
+    let mut after_space = false;
+    let tail = raw.get(start..).unwrap_or_default();
+    for (at, c) in tail.char_indices() {
+        let width = if white_space.collapse && is_collapsible_space(c) {
+            match std::mem::replace(&mut after_space, true) {
+                true => 0,
+                false => 1,
+            }
+        } else if c == '\r' {
+            0
+        } else {
+            after_space = false;
+            match style.text_transform {
+                _ if c == '\t' || c == '\n' => 1,
+                TextTransform::Uppercase => c.to_uppercase().map(char::len_utf8).sum(),
+                TextTransform::Lowercase => c.to_lowercase().map(char::len_utf8).sum(),
+                _ => c.len_utf8(),
+            }
+        };
+        if left < width || left == 0 && width > 0 {
+            return start + at;
+        }
+        left -= width;
+    }
+    start + tail.len()
+}
+
+/// A text in the letters its style asks for.
+pub(crate) fn transformed(text: &str, style: &ComputedStyle) -> String {
+    match style.text_transform {
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::Capitalize => capitalize(text),
+        TextTransform::None => text.to_owned(),
+    }
 }
 
 fn is_collapsible_space(c: char) -> bool {
@@ -216,16 +260,12 @@ impl Layout<'_> {
     ) {
         let white_space = style.white_space();
         let mut pending = String::new();
-        let flush = |text: &mut String, items: &mut Vec<Item>| {
+        let mut start = 0;
+        let flush = |text: &mut String, start: usize, items: &mut Vec<Item>| {
             if text.is_empty() {
                 return;
             }
-            let transformed = match style.text_transform {
-                TextTransform::Uppercase => text.to_uppercase(),
-                TextTransform::Lowercase => text.to_lowercase(),
-                TextTransform::Capitalize => capitalize(text),
-                TextTransform::None => std::mem::take(text),
-            };
+            let transformed = transformed(text, style);
             text.clear();
             let shaped = self.fonts.shape(style, &transformed);
             let segments = segments(
@@ -240,11 +280,15 @@ impl Layout<'_> {
                 shaped,
                 segments,
                 metrics: self.fonts.metrics(style),
+                start,
             });
         };
-        for c in raw.chars() {
+        for (at, c) in raw.char_indices() {
+            if pending.is_empty() {
+                start = at;
+            }
             if c == '\n' && white_space.preserve_newlines {
-                flush(&mut pending, items);
+                flush(&mut pending, start, items);
                 items.push(Item::Break);
                 *after_space = true;
             } else if white_space.collapse && is_collapsible_space(c) {
@@ -257,7 +301,7 @@ impl Layout<'_> {
                 *after_space = false;
             }
         }
-        flush(&mut pending, items);
+        flush(&mut pending, start, items);
     }
 
     /// Breaks the items into lines no wider than `avail` where possible.
@@ -790,15 +834,24 @@ impl Layout<'_> {
         if floating {
             self.lines_among_floats(&mut run, frag, &mut y, &mut result);
         } else {
+            let limit = block_style.line_clamp.map_or(usize::MAX, |n| n as usize);
+            let cut = lines.len() > limit;
+            lines.truncate(limit);
+            let mut last_line = first_child;
             for (index, line) in lines.iter().enumerate() {
+                last_line = frag.children.len();
                 let end = index + 1 == lines.len();
                 let room = (Lu::ZERO, content_w);
                 self.add_line(&mut run, line, end, room, frag, &mut y, &mut result);
             }
+            if cut {
+                let room = origin.0 + content_w;
+                self.ellipsize(frag, &block_style, room, Some(last_line));
+            }
         }
         lift_pending(frag, first_child);
         if block_style.text_overflow_ellipsis && block_style.overflow_x.clips() {
-            self.ellipsize(frag, &block_style, origin.0 + content_w);
+            self.ellipsize(frag, &block_style, origin.0 + content_w, None);
         }
         result.height = y;
         result
@@ -1289,6 +1342,7 @@ impl Layout<'_> {
                         style,
                         shaped,
                         metrics,
+                        start,
                         ..
                     } = &items[*item]
                     else {
@@ -1296,11 +1350,21 @@ impl Layout<'_> {
                     };
                     let hangs = Some(index) == last_text && !content_after;
                     let (end, used) = if hangs { *trim } else { (glyphs.1, *width) };
+                    let (items_shaped, first_glyph) = (shaped, glyphs.0);
                     let (shaped, glyphs, end, used) = match reshaped.as_ref().filter(|_| hangs) {
                         Some(reshaped) => (reshaped, (0, 0), reshaped.glyphs.len(), reshaped.width),
                         None => (shaped, *glyphs, end, used),
                     };
                     let advance = Lu::from_f32_ceil(used);
+                    // Text that was shaped again starts somewhere inside the rest.
+                    let offset = match (&reshaped, hangs, &self.doc.node(*node).data) {
+                        (Some(_), true, NodeData::Text(raw)) => {
+                            let first = items_shaped.glyphs.get(first_glyph);
+                            let inside = first.map_or(0, |glyph| glyph.cluster as usize);
+                            raw_offset(raw, *start, style, inside)
+                        }
+                        _ => *start,
+                    };
                     if end > glyphs.0 {
                         let shift = stack[stack.len() - 1].shift;
                         let fragment = Fragment::Text(TextFragment {
@@ -1313,6 +1377,7 @@ impl Layout<'_> {
                             descent: Lu::from_f32(metrics.descent),
                             shaped: Rc::clone(shaped),
                             glyphs: (glyphs.0, end),
+                            offset,
                         });
                         if let Some(top) = stack.last_mut() {
                             top.children.push(fragment);
@@ -1381,14 +1446,20 @@ impl Layout<'_> {
     }
 
     /// Cuts text that overflows a clipped, unwrapped line and ends it with an ellipsis.
-    fn ellipsize(&self, frag: &mut BoxFragment, style: &Rc<ComputedStyle>, right: Lu) {
+    fn ellipsize(
+        &self,
+        frag: &mut BoxFragment,
+        style: &Rc<ComputedStyle>,
+        right: Lu,
+        ends: Option<usize>,
+    ) {
         let overflowing = frag.children.iter().any(|child| match child {
             Fragment::Text(text) => text.x + text.width > right,
             Fragment::Box(inner) => {
                 inner.content == Content::InlineBox && inner.rect.right() > right
             }
         });
-        if !overflowing {
+        if !overflowing && ends.is_none() {
             return;
         }
         let ellipsis = self.fonts.shape(style, "\u{2026}");
@@ -1397,13 +1468,55 @@ impl Layout<'_> {
         let metrics = self.fonts.metrics(style);
         let mut cut: Option<(usize, Lu, Lu)> = None;
         for (index, child) in frag.children.iter_mut().enumerate() {
-            let Fragment::Text(text) = child else {
-                continue;
-            };
-            if text.x + text.width <= limit {
+            let on_last = ends.is_some_and(|start| index >= start);
+            if ends.is_some() && !on_last {
                 continue;
             }
-            // Keep the glyphs that end before the ellipsis starts.
+            // Where more lines follow, the last one ends with dots even if they fit.
+            let end = last_text(child).filter(|_| on_last);
+            cut = end.map(|(x, baseline)| (index, x, baseline)).or(cut);
+            if let Some((x, baseline)) = cut_text(child, limit) {
+                cut = Some((index, x, baseline));
+                break;
+            }
+        }
+        if let Some((index, x, baseline)) = cut {
+            frag.children.truncate(index + 1);
+            frag.children.push(Fragment::Text(TextFragment {
+                node: frag.node,
+                style: Rc::clone(style),
+                x,
+                baseline,
+                width: ellipsis_w,
+                ascent: Lu::from_f32(metrics.ascent),
+                descent: Lu::from_f32(metrics.descent),
+                glyphs: (0, ellipsis.glyphs.len()),
+                offset: 0,
+                shaped: ellipsis,
+            }));
+        }
+    }
+}
+
+/// Where the last text of an inline fragment ends, and its baseline.
+fn last_text(fragment: &Fragment) -> Option<(Lu, Lu)> {
+    match fragment {
+        Fragment::Text(text) => Some((text.x + text.width, text.baseline)),
+        Fragment::Box(inner) if inner.content == Content::InlineBox => {
+            inner.children.iter().rev().find_map(last_text)
+        }
+        Fragment::Box(_) => None,
+    }
+}
+
+/// Keeps the glyphs of an inline fragment that end before `limit`, if some do not. Returns where
+/// they end, and their baseline.
+fn cut_text(fragment: &mut Fragment, limit: Lu) -> Option<(Lu, Lu)> {
+    match fragment {
+        Fragment::Text(text) => {
+            if text.x + text.width <= limit {
+                return None;
+            }
             let start = text.shaped.glyphs[text.glyphs.0].x;
             let mut end = text.glyphs.0;
             let mut used = 0.0;
@@ -1417,23 +1530,18 @@ impl Layout<'_> {
             }
             text.glyphs.1 = end;
             text.width = Lu::from_f32_ceil(used);
-            cut = Some((index, text.x + text.width, text.baseline));
-            break;
+            Some((text.x + text.width, text.baseline))
         }
-        if let Some((index, x, baseline)) = cut {
-            frag.children.truncate(index + 1);
-            frag.children.push(Fragment::Text(TextFragment {
-                node: frag.node,
-                style: Rc::clone(style),
-                x,
-                baseline,
-                width: ellipsis_w,
-                ascent: Lu::from_f32(metrics.ascent),
-                descent: Lu::from_f32(metrics.descent),
-                glyphs: (0, ellipsis.glyphs.len()),
-                shaped: ellipsis,
-            }));
+        Fragment::Box(inner) if inner.content == Content::InlineBox => {
+            let children = inner.children.iter_mut().enumerate();
+            let (index, cut) = children
+                .filter_map(|(index, child)| Some((index, cut_text(child, limit)?)))
+                .next()?;
+            inner.children.truncate(index + 1);
+            inner.rect.w = (cut.0 - inner.rect.x).max(Lu::ZERO);
+            Some(cut)
         }
+        Fragment::Box(_) => None,
     }
 }
 

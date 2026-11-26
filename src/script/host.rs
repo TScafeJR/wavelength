@@ -5,19 +5,27 @@
 //! calls back into one.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::socket::{self, Socket};
+use super::speech::{Speech, Wish};
 use crate::css::Media;
 use crate::dom::{NodeData, NodeId};
+use crate::edit::Selection;
 use crate::engine::canvas;
+use crate::engine::marking::TextPoint;
+use crate::engine::paint::Framed;
 use crate::engine::raster::{FillRule, Path, Transform};
 use crate::engine::style::{ComputedStyle, Display, LineHeight, Overflow, Position, TextAlign};
-use crate::net::{self, Credentials, Reply, Request};
+use crate::engine::text::read_font;
+use crate::image::Image;
+use crate::net::{self, Credentials, Opened, Reply, Request, Stop};
 use crate::page::Page;
 use crate::policy::{self, Mode};
 use crate::profile::{Profile, TabStorage};
@@ -25,7 +33,7 @@ use crate::url;
 use crate::values::Rgba;
 
 /// How requests are sent, so that tests can stay off the network.
-pub type Transport = Arc<dyn Fn(&Request) -> Result<Reply, String> + Send + Sync>;
+pub type Transport = Arc<dyn Fn(&Request) -> Result<Opened, String> + Send + Sync>;
 
 /// An argument or result of a native operation.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,6 +67,22 @@ pub enum Purpose {
     Script(NodeId),
     /// A picture the styles ask for, by its address as it is written there.
     Style(String),
+    /// A font the page's text asks for.
+    Font,
+    /// A stylesheet that others import.
+    Import,
+    /// The page in an `iframe` element.
+    Frame(NodeId),
+}
+
+/// What becomes of requests.
+pub enum News {
+    /// One has finished, or for `fetch()`, its reply has begun.
+    Finished(Finished),
+    /// A part of the body for `fetch()` has arrived.
+    Part(u32, Vec<u8>),
+    /// The body for `fetch()` is over, or has broken off.
+    End(u32, Result<(), String>),
 }
 
 /// A request that has finished.
@@ -69,8 +93,6 @@ pub struct Finished {
     pub url: String,
     /// The reply, or why there is none.
     pub result: Result<Reply, String>,
-    /// Fonts a stylesheet needs, fetched along with it.
-    pub extra: Vec<(String, Vec<u8>)>,
 }
 
 /// What a page is given by the session and the tab it is opened in.
@@ -82,6 +104,103 @@ pub struct Context {
     pub profile: Arc<Profile>,
     /// What the tab remembers.
     pub tab: Arc<TabStorage>,
+    /// The program that listens, where pages may.
+    pub listener: Option<PathBuf>,
+    /// The addresses of the pages around this one, the nearest first.
+    pub around: Vec<String>,
+    /// Whether the page's scripts do not run.
+    pub inert: bool,
+    /// Whether the page may open something in the place of those around it.
+    pub may_leave: bool,
+    /// Whether another page opened the window this one is in.
+    pub opened: bool,
+    /// What asks people things for the page.
+    pub asker: Option<Rc<dyn Asker>>,
+}
+
+/// Whom a message goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// The page around.
+    Parent,
+    /// The outermost page.
+    Top,
+    /// The page in an `iframe` element.
+    Frame(NodeId),
+}
+
+/// Asks people things on behalf of pages, as the browser around them does.
+pub trait Asker {
+    /// Whether the page with a number is the one people look at, which may ask.
+    fn shows(&self, page: u64) -> bool;
+    /// Says something.
+    fn alert(&self, site: &str, text: &str);
+    /// Asks a question that is answered with yes or no.
+    fn confirm(&self, site: &str, text: &str) -> bool;
+    /// Asks for a line of text, or nothing.
+    fn prompt(&self, site: &str, text: &str, default: &str) -> Option<String>;
+    /// Asks for files, of the types `accept` names, or a folder.
+    fn files(&self, accept: &[String], many: bool, folder: bool) -> Vec<PathBuf>;
+    /// Asks which entry of a menu is meant: each with whether it can be chosen.
+    fn choose(&self, entries: &[(String, bool)], current: Option<usize>) -> Option<usize>;
+    /// Asks for a date or a time, as the type of an `input` element says, written as its value.
+    fn date(&self, kind: &str, value: &str) -> Option<String>;
+    /// Asks for a colour, written as `#rrggbb`.
+    fn color(&self, value: &str) -> Option<String>;
+}
+
+/// What a page wants to save in the downloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Saving {
+    /// What it has.
+    Bytes(Vec<u8>),
+    /// What is at an address.
+    Address(String),
+}
+
+/// Something a page wants of the browser around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Errand {
+    /// A window, by the number the page gave it. Without one the page keeps no hold of it.
+    Open(Option<u32>, String),
+    /// Another address in a window it opened.
+    Go(u32, String),
+    /// A window it opened is to be seen.
+    Focus(u32),
+    /// A window it opened is to close, or the page's own.
+    Close(Option<u32>),
+    /// A message to a window it opened, or to the one that opened it.
+    Say(Option<u32>, Saying),
+    /// Text for the clipboard.
+    Copy(String),
+    /// The text on the clipboard, for a request with a number.
+    Paste(u32),
+    /// Something to keep in the downloads, with the name it is to have.
+    Save(String, Saving),
+}
+
+/// A message between windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saying {
+    /// What it says, as the platform writes it down.
+    pub data: String,
+    /// The origin it is meant for, or `*`.
+    pub origin: String,
+    /// The origin it is from.
+    pub sender: String,
+}
+
+/// A message from a page to one around it or in it.
+#[derive(Debug, Clone)]
+pub struct Message {
+    /// Whom it goes to.
+    pub to: Target,
+    /// What it says, as the platform writes it down.
+    pub data: String,
+    /// The origin it is meant for, or `*`.
+    pub origin: String,
+    /// The origin it is from.
+    pub sender: String,
 }
 
 impl Context {
@@ -100,14 +219,20 @@ impl Context {
                 if with_cookies {
                     cookies.attach(&mut request, crate::cookies::From::SameSite);
                 }
-                let reply = net::send(&request).map_err(|error| error.to_string())?;
+                let opened = net::open(&request).map_err(|error| error.to_string())?;
                 if with_cookies {
-                    cookies.keep(&reply);
+                    cookies.keep(&opened.reply);
                 }
-                Ok(reply)
+                Ok(opened)
             }),
             profile,
             tab,
+            listener: None,
+            around: Vec::new(),
+            inert: false,
+            may_leave: true,
+            opened: false,
+            asker: None,
         }
     }
 }
@@ -122,6 +247,26 @@ impl Default for Context {
 pub struct Host {
     /// The page.
     pub page: RefCell<Page>,
+    /// What the page wants opened in the place of those around it.
+    outward: RefCell<Option<Request>>,
+    /// Messages to the pages around this one and in it.
+    outbox: RefCell<Vec<Message>>,
+    /// What the page wants of the browser.
+    errands: RefCell<Vec<Errand>>,
+    /// The pages this one knows of and how: frames by their element, and windows by number.
+    relatives: RefCell<HashMap<i64, u64>>,
+    /// The transactions on databases that are under way.
+    transactions: RefCell<HashSet<u64>>,
+    /// The files someone chose for the page.
+    chosen: RefCell<Vec<PathBuf>>,
+    /// How many dialogs came hard on each other, and when the last one closed.
+    dialogs: Cell<(u32, Option<Instant>)>,
+    /// The page as last drawn for the page around it.
+    shown: RefCell<Option<Shown>>,
+    /// What listens for the page.
+    pub speech: Speech,
+    /// The fonts and imported stylesheets that have been asked for.
+    pub fonts: RefCell<HashSet<String>>,
     /// How far the page is scrolled.
     pub scroll: Cell<(f32, f32)>,
     /// Console output, oldest first.
@@ -139,13 +284,17 @@ pub struct Host {
     socket_sender: Sender<(u32, socket::Event)>,
     /// Where news of sockets arrives.
     pub socket_receiver: Receiver<(u32, socket::Event)>,
-    sender: Sender<Finished>,
-    /// Where finished requests arrive.
-    pub receiver: Receiver<Finished>,
+    sender: Sender<News>,
+    /// Where news of requests arrives.
+    pub receiver: Receiver<News>,
+    /// What ends each `fetch()` that is under way, and whether the page is busy with it.
+    fetches: RefCell<HashMap<u32, (Stop, bool)>>,
     started: Instant,
 }
 
 const MAX_CONSOLE: usize = 500;
+/// How much one `fetch()` may bring, in bytes.
+const MAX_FETCH: usize = 512 * 1024 * 1024;
 
 impl Host {
     /// Wraps a page.
@@ -154,10 +303,21 @@ impl Host {
         let (socket_sender, socket_receiver) = channel();
         Self {
             page: RefCell::new(page),
+            outward: RefCell::default(),
+            outbox: RefCell::default(),
+            errands: RefCell::default(),
+            chosen: RefCell::default(),
+            transactions: RefCell::default(),
+            relatives: RefCell::default(),
+            dialogs: Cell::new((0, None)),
+            shown: RefCell::default(),
+            speech: Speech::new(context.listener.clone()),
+            fonts: RefCell::default(),
             scroll: Cell::new((0.0, 0.0)),
             console: RefCell::default(),
             navigation: RefCell::default(),
             in_flight: Cell::new(0),
+            fetches: RefCell::default(),
             number: context.profile.new_page(),
             heard: Cell::new(context.profile.change_count()),
             context,
@@ -196,20 +356,7 @@ impl Host {
 
     /// Loads several things at once, in the order asked.
     pub fn load_all(&self, targets: &[String], mode: Mode) -> Vec<Result<Reply, String>> {
-        let page = self.url();
-        std::thread::scope(|scope| {
-            let running: Vec<_> = targets
-                .iter()
-                .map(|target| {
-                    let (page, transport) = (&page, &self.context.transport);
-                    scope.spawn(move || load(page, get(target), mode, transport))
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|thread| thread.join().unwrap_or_else(|_| Err("failed".to_owned())))
-                .collect()
-        })
+        load_for(&self.url(), targets, mode, &self.context.transport)
     }
 
     /// Makes a request and waits for the answer.
@@ -235,6 +382,239 @@ impl Host {
         }
     }
 
+    /// The addresses of this page and those around it, the nearest first.
+    pub fn around(&self) -> Vec<String> {
+        let mut around = vec![self.url()];
+        around.extend(self.context.around.iter().cloned());
+        around
+    }
+
+    /// Whether the page is shown inside another.
+    pub fn is_framed(&self) -> bool {
+        !self.context.around.is_empty()
+    }
+
+    /// Whether the page's scripts do not run.
+    pub fn is_inert(&self) -> bool {
+        self.context.inert
+    }
+
+    /// What a page in a frame at an address is given.
+    pub fn context_within(&self, address: &str, scripts: bool, same_origin: bool) -> Context {
+        let mut context = self.context.clone();
+        // Other sites do not get to see what is remembered of them here.
+        if !same_origin || !crate::cookies::same_site(&self.url(), address) {
+            context.transport = super::frames::anonymous(&self.context);
+            context.profile = Arc::default();
+            context.tab = Arc::default();
+        }
+        context.listener = None;
+        context.opened = false;
+        context.around = self.around();
+        context.inert |= !scripts;
+        context
+    }
+
+    /// Asks for an address to be opened in the place of the pages around, if that may be.
+    pub fn leave(&self, request: Request) {
+        if self.context.may_leave && request.url.starts_with("http") {
+            self.outward.replace(Some(request));
+        }
+    }
+
+    /// What the page wants opened in the place of those around it.
+    pub fn take_outward(&self) -> Option<Request> {
+        self.outward.borrow_mut().take()
+    }
+
+    /// Sends a message.
+    pub fn send(&self, message: Message) {
+        const MOST: usize = 10_000;
+        let mut outbox = self.outbox.borrow_mut();
+        if outbox.len() < MOST {
+            outbox.push(message);
+        }
+    }
+
+    /// Takes the messages to some targets.
+    pub fn take_messages(&self, wanted: impl Fn(&Target) -> bool) -> Vec<Message> {
+        let mut outbox = self.outbox.borrow_mut();
+        let (taken, kept) = outbox.drain(..).partition(|message| wanted(&message.to));
+        *outbox = kept;
+        taken
+    }
+
+    /// Asks something of the browser.
+    pub fn ask(&self, errand: Errand) {
+        const MOST: usize = 1000;
+        let mut errands = self.errands.borrow_mut();
+        if errands.len() < MOST {
+            errands.push(errand);
+        }
+    }
+
+    /// What the page wants of the browser.
+    pub fn take_errands(&self) -> Vec<Errand> {
+        self.errands.take()
+    }
+
+    /// What may ask people something for the page now: only for the page that is seen, and
+    /// right after a click where `active`.
+    fn asker(&self, active: bool) -> Option<Rc<dyn Asker>> {
+        let asker = self.context.asker.as_ref()?;
+        let fine = asker.shows(self.number) && (!active || self.speech.is_active());
+        fine.then(|| Rc::clone(asker))
+    }
+
+    /// Shows a dialog: `alert`, `confirm` or `prompt`. A page that shows one after another
+    /// at once has them answered for it, as if they were closed.
+    fn dialog(&self, kind: &str, text: &str, default: &str) -> Value {
+        const HASTY: Duration = Duration::from_millis(500);
+        const MOST: u32 = 3;
+        let refused = match kind {
+            "confirm" => Value::Bool(false),
+            _ => Value::Null,
+        };
+        let (hasty, last) = self.dialogs.get();
+        // A page in another site's page may not interrupt.
+        let around = self.around();
+        let foreign = around
+            .iter()
+            .any(|page| policy::origin(page) != policy::origin(&around[0]));
+        let Some(asker) = self.asker(false).filter(|_| hasty < MOST && !foreign) else {
+            return refused;
+        };
+        let site = self.site().unwrap_or_else(|| self.url());
+        let answer = match kind {
+            "alert" => {
+                asker.alert(&site, text);
+                Value::Null
+            }
+            "confirm" => Value::Bool(asker.confirm(&site, text)),
+            _ => asker
+                .prompt(&site, text, default)
+                .map_or(Value::Null, Value::Text),
+        };
+        let soon = last.is_some_and(|last| last.elapsed() < HASTY);
+        self.dialogs
+            .set((if soon { hasty + 1 } else { 0 }, Some(Instant::now())));
+        answer
+    }
+
+    /// The number of the page, which no other page of the session has.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Notes another page this one is related to: a frame by its element's number, the page
+    /// that opened this one as -1, the one around it as -2, the outermost as -3, and a window
+    /// it opened as -1000 less its number.
+    pub fn know(&self, relation: i64, page: Option<u64>) {
+        let mut relatives = self.relatives.borrow_mut();
+        match page {
+            Some(page) => relatives.insert(relation, page),
+            None => relatives.remove(&relation),
+        };
+    }
+
+    /// The page this one is related to in a way.
+    pub fn relative(&self, relation: i64) -> Option<u64> {
+        self.relatives.borrow().get(&relation).copied()
+    }
+
+    /// Whether another page is of the same origin, in the same session, so that each may
+    /// reach into the other.
+    pub fn is_akin(&self, other: &Host) -> bool {
+        let origin = policy::origin(&self.url());
+        origin.is_some()
+            && origin == policy::origin(&other.url())
+            && Arc::ptr_eq(&self.context.profile, &other.context.profile)
+    }
+
+    /// What tells apart the pages that may reach into each other.
+    pub fn realm(&self) -> Option<String> {
+        let origin = policy::origin(&self.url())?;
+        Some(format!("{origin} {:p}", Arc::as_ptr(&self.context.profile)))
+    }
+
+    /// What the page's `indexedDB` is under: its origin, and a database.
+    fn database(&self, name: &str) -> (String, String) {
+        (self.storage_key(), name.to_owned())
+    }
+
+    /// Notes a transaction the page began, or that it is over. Those under way end with the page.
+    fn note_transaction(&self, transaction: u64, open: bool) {
+        let mut open_ones = self.transactions.borrow_mut();
+        match open {
+            true => open_ones.insert(transaction),
+            false => open_ones.remove(&transaction),
+        };
+    }
+
+    /// The transaction an operation names, if it is one of the page's.
+    fn transaction(&self, arguments: &Arguments) -> Option<u64> {
+        let transaction = arguments.number(0) as u64;
+        let own = self.transactions.borrow().contains(&transaction);
+        own.then_some(transaction)
+    }
+
+    /// The databases other pages ask this one to close.
+    pub fn asked_to_close(&self) -> Vec<String> {
+        let profile = &self.context.profile;
+        profile.asked_to_close(&self.storage_key(), self.number)
+    }
+
+    /// The text that is selected, unless it is secret.
+    fn selected_text(&self) -> Option<String> {
+        let page = self.page.borrow();
+        if page.has_marked() {
+            return Some(page.marked_text());
+        }
+        let field = page.focused().filter(|&field| page.is_text_field(field))?;
+        let text = page.value(field);
+        let (start, end) = page.selection(field).within(&text).range();
+        (!page.is_secret(field) && start < end).then(|| text[start..end].to_owned())
+    }
+
+    /// The site the page is of, for what people decide about it.
+    pub fn site(&self) -> Option<String> {
+        policy::origin(&self.url())
+    }
+
+    /// Takes what someone decided about the page listening.
+    pub fn let_listen(&self, allowed: bool) {
+        if let Some(site) = self.site() {
+            self.context.profile.let_listen(&site, allowed);
+        }
+        self.speech.answer(allowed);
+    }
+
+    /// Starts loading the fonts the page's text asks for, and stylesheets that others import.
+    pub fn load_fonts(&self) {
+        let (fonts, imports) = {
+            let page = self.page.borrow();
+            (page.wanted_fonts(), page.wanted_imports())
+        };
+        let mut started = self.fonts.borrow_mut();
+        let mut here = Vec::new();
+        for (purpose, addresses) in [(Purpose::Font, fonts), (Purpose::Import, imports)] {
+            for address in addresses {
+                if !started.insert(address.clone()) {
+                    continue;
+                }
+                match url::data(&address) {
+                    Some(data) if purpose == Purpose::Font => here.push((address, Some(data))),
+                    Some(data) => {
+                        let css = String::from_utf8_lossy(&data).into_owned();
+                        self.page.borrow_mut().add_import(&address, &css, &address);
+                    }
+                    None => self.start(purpose.clone(), get(&address), Mode::Resource),
+                }
+            }
+        }
+        self.page.borrow_mut().add_fonts(here);
+    }
+
     /// Starts a request on a thread of its own.
     pub fn start(&self, purpose: Purpose, request: Request, mode: Mode) {
         self.in_flight.set(self.in_flight.get() + 1);
@@ -246,23 +626,92 @@ impl Host {
         std::thread::spawn(move || {
             let url = request.url.clone();
             let result = load(&page, request, mode, &transport);
-            let mut extra = Vec::new();
-            if let (Purpose::Stylesheet(_), Ok(reply)) = (&purpose, &result) {
-                let css = String::from_utf8_lossy(&reply.body);
-                for target in Page::font_urls(&css, &reply.url) {
-                    if let Ok(font) = load(&page, get(&target), Mode::Resource, &transport) {
-                        extra.push((target, font.body));
-                    }
-                }
-            }
             // The page may be gone by now, and then nobody is listening.
-            let _ = sender.send(Finished {
+            let _ = sender.send(News::Finished(Finished {
                 purpose,
                 url,
                 result,
-                extra,
-            });
+            }));
         });
+    }
+
+    /// Starts a request for `fetch()`, whose reply is handed over as it arrives. The page is not
+    /// `busy` with one that may never end.
+    fn fetch(&self, id: u32, mut request: Request, busy: bool) {
+        request.streams = true;
+        let stop = request.stop.clone();
+        self.fetches.borrow_mut().insert(id, (stop, busy));
+        self.in_flight.set(self.in_flight.get() + usize::from(busy));
+        let (page, transport, sender) = (
+            self.url(),
+            Arc::clone(&self.context.transport),
+            self.sender.clone(),
+        );
+        std::thread::spawn(move || {
+            let url = request.url.clone();
+            let stop = request.stop.clone();
+            let opened = policy::perform(&page, request, Mode::Cors, &|request| match stop
+                .is_stopped()
+            {
+                true => Err("stopped".to_owned()),
+                false => transport(request),
+            });
+            let (head, body) = match opened {
+                Ok(mut opened) => {
+                    let body = std::mem::take(&mut opened.reply.body);
+                    let head = opened.reply.clone();
+                    opened.reply.body = body;
+                    (Ok(head), Some(opened))
+                }
+                Err(error) => (Err(error), None),
+            };
+            let purpose = Purpose::Fetch(id);
+            let _ = sender.send(News::Finished(Finished {
+                purpose,
+                url,
+                result: head,
+            }));
+            if let Some(body) = body {
+                let mut room = MAX_FETCH;
+                let result = body.read(|part| {
+                    let fits = part.len() <= room;
+                    room = room.saturating_sub(part.len());
+                    fits && sender.send(News::Part(id, part)).is_ok()
+                });
+                let _ = sender.send(News::End(id, result));
+            }
+        });
+    }
+
+    /// Whether a `fetch()` is still wanted.
+    pub fn is_fetching(&self, id: u32) -> bool {
+        self.fetches.borrow().contains_key(&id)
+    }
+
+    /// The page goes away, and what it was still waiting for goes with it.
+    pub fn leave_off(&self) {
+        for (_, (stop, _)) in self.fetches.borrow_mut().drain() {
+            stop.stop();
+        }
+        self.sockets.borrow_mut().clear();
+        self.speech.hush();
+        let profile = &self.context.profile;
+        let mut store = profile.databases();
+        for transaction in self.transactions.borrow_mut().drain() {
+            store.abort(transaction);
+        }
+        drop(store);
+        profile.disconnect(self.number);
+    }
+
+    /// A `fetch()` is over, or no longer wanted.
+    pub fn end_fetch(&self, id: u32) {
+        let ended = self.fetches.borrow_mut().remove(&id);
+        if let Some((stop, busy)) = ended {
+            stop.stop();
+            let left = self.in_flight.get().saturating_sub(usize::from(busy));
+            self.in_flight.set(left);
+        }
     }
 
     /// What this page's storage is kept under. A page without an origin has its own.
@@ -358,13 +807,76 @@ fn load(page: &str, request: Request, mode: Mode, transport: &Transport) -> Resu
             body: file.body,
         });
     }
-    policy::perform(page, request, mode, &|request| transport(request))
+    policy::perform(page, request, mode, &|request| transport(request)).map(Opened::whole)
+}
+
+/// Loads several things for a page at once, in the order asked.
+pub(super) fn load_for(
+    page: &str,
+    targets: &[String],
+    mode: Mode,
+    transport: &Transport,
+) -> Vec<Result<Reply, String>> {
+    std::thread::scope(|scope| {
+        let running: Vec<_> = targets
+            .iter()
+            .map(|target| scope.spawn(move || load(page, get(target), mode, transport)))
+            .collect();
+        running
+            .into_iter()
+            .map(|thread| thread.join().unwrap_or_else(|_| Err("failed".to_owned())))
+            .collect()
+    })
+}
+
+/// A picture of a page, with its revision and scroll position then.
+type Shown = (u64, f32, Rc<Image>);
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Host({})", self.url())
+    }
+}
+
+impl Framed for Host {
+    fn picture(&self, width: u32, height: u32) -> Rc<Image> {
+        let Ok(mut page) = self.page.try_borrow_mut() else {
+            return Rc::new(Image::new(width.max(1), height.max(1), [0; 4]));
+        };
+        page.update();
+        let state = (page.revision(), self.scroll.get().1);
+        let mut shown = self.shown.borrow_mut();
+        let fits = |(revision, scroll, image): &Shown| {
+            (*revision, *scroll) == state && (image.width(), image.height()) == (width, height)
+        };
+        if let Some(known) = shown.as_ref().filter(|known| fits(known)) {
+            return Rc::clone(&known.2);
+        }
+        let own = page.viewport().width.max(1) as f32;
+        let scale = (width as f32 / own).round().clamp(1.0, 4.0) as u32;
+        let drawn = page.render_within(state.1, scale);
+        // What does not fit is left out or left clear.
+        let image = match (drawn.width(), drawn.height()) == (width, height) {
+            true => drawn,
+            false => drawn.cropped(width.max(1), height.max(1)),
+        };
+        let image = Rc::new(image);
+        *shown = Some((state.0, state.1, Rc::clone(&image)));
+        image
+    }
 }
 
 /// The arguments of one call.
 pub struct Arguments(pub Vec<Value>);
 
 impl Arguments {
+    fn bytes(&self, index: usize) -> &[u8] {
+        match self.0.get(index) {
+            Some(Value::Bytes(bytes)) => bytes,
+            _ => &[],
+        }
+    }
+
     fn text(&self, index: usize) -> &str {
         match self.0.get(index) {
             Some(Value::Text(text)) => text,
@@ -402,6 +914,7 @@ impl Arguments {
                 "include" => Credentials::Include,
                 _ => Credentials::SameOrigin,
             },
+            ..Request::default()
         }
     }
 
@@ -781,6 +1294,51 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
             f64::from(viewport.height),
         ]))
     }),
+    ("elementScroll", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let node = a.node(0, &page)?;
+        let (top, client, total) = page.element_scroll(node)?;
+        Some(Value::Numbers(vec![
+            f64::from(top),
+            f64::from(client),
+            f64::from(total),
+        ]))
+    }),
+    ("setElementScroll", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let node = a.node(0, &page)?;
+        let top = page.scroll_element(node, a.number(1) as f32);
+        Some(Value::Number(f64::from(top)))
+    }),
+    ("display", |h, _| {
+        // Without a window, as when a page is drawn to a file, the screen is the viewport.
+        let viewport = h.page.borrow().viewport();
+        let shown = super::display().unwrap_or(super::Display {
+            screen: (viewport.width, viewport.height),
+            available: (0, 0, viewport.width, viewport.height),
+            window: (0, 0, viewport.width, viewport.height),
+            scale: 1,
+        });
+        let (left, top, width, height) = shown.available;
+        let (x, y, outer_width, outer_height) = shown.window;
+        Some(Value::Numbers(vec![
+            f64::from(shown.screen.0),
+            f64::from(shown.screen.1),
+            f64::from(left),
+            f64::from(top),
+            f64::from(width),
+            f64::from(height),
+            f64::from(x),
+            f64::from(y),
+            f64::from(outer_width),
+            f64::from(outer_height),
+            f64::from(shown.scale.max(1)),
+        ]))
+    }),
+    ("cores", |_, _| {
+        let cores = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        Some(Value::Number(cores as f64))
+    }),
     ("contentHeight", |h, _| {
         let mut page = h.page.borrow_mut();
         page.update();
@@ -816,6 +1374,36 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         page.set_value(node, a.text(1).to_owned());
         None
     }),
+    ("selection", |h, a| {
+        on_node(h, a, |page, node| {
+            let value = page.value(node);
+            let selection = page.selection(node);
+            let (start, end) = selection.range();
+            let backwards = f64::from(u8::from(selection.head < selection.anchor));
+            let units = |offset: usize| value[..offset].encode_utf16().count() as f64;
+            Some(Value::Numbers(vec![units(start), units(end), backwards]))
+        })
+    }),
+    ("select", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let node = a.node(0, &page)?;
+        let value = page.value(node);
+        let bytes = |units: f64| {
+            let mut left = units.max(0.0) as usize;
+            let place = value.char_indices().find(|(_, c)| {
+                let over = left == 0;
+                left = left.saturating_sub(c.len_utf16());
+                over
+            });
+            place.map_or(value.len(), |(at, _)| at)
+        };
+        let selection = Selection {
+            anchor: bytes(a.number(1)),
+            head: bytes(a.number(2)),
+        };
+        page.select_text(node, selection);
+        None
+    }),
     ("focus", |h, a| {
         let mut page = h.page.borrow_mut();
         let node = a.node(0, &page);
@@ -831,7 +1419,27 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
     }),
     ("now", |h, _| Some(Value::Number(h.now()))),
     ("userAgent", |_, _| {
-        Some(Value::Text(net::USER_AGENT.to_owned()))
+        Some(Value::Text(net::user_agent().to_owned()))
+    }),
+    ("brands", |_, _| Some(Value::Text(net::brands()))),
+    ("platform", |_, _| {
+        Some(Value::Text(net::platform().to_owned()))
+    }),
+    ("arch", |_, _| {
+        Some(Value::Text(std::env::consts::ARCH.to_owned()))
+    }),
+    ("osVersion", |_, _| {
+        // The release of the system, as Chrome gives it: on a Mac, from what it says it is.
+        let release = std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output();
+        let release = release
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok());
+        let release = release
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        Some(Value::Text(release.unwrap_or_else(|| "0.0.0".to_owned())))
     }),
     ("random", |_, a| {
         let mut bytes = vec![0; (a.number(0) as usize).min(65_536)];
@@ -869,10 +1477,14 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         url::resolve(a.text(0), a.text(1)).map(Value::Text)
     }),
     ("fetch", |h, a| {
-        h.start(Purpose::Fetch(a.number(0) as u32), a.request(1), Mode::Cors);
+        h.fetch(a.number(0) as u32, a.request(1), !a.flag(6));
         None
     }),
     // Waits for the answer: the length of its description, that description line by line, and the body.
+    ("fetchStop", |h, a| {
+        h.end_fetch(a.number(0) as u32);
+        None
+    }),
     ("requestNow", |h, a| {
         let reply = match h.load_now(a.request(1)) {
             Ok(reply) => reply,
@@ -1088,6 +1700,379 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         };
         Some(Value::Text(source.to_owned()))
     }),
+    ("marked", |h, _| {
+        let page = h.page.borrow();
+        let units = |point: TextPoint| match &page.document().node(point.node).data {
+            NodeData::Text(text) => text[..point.offset].encode_utf16().count(),
+            _ => 0,
+        };
+        let (from, to) = page.marked()?;
+        let list = [from, to].map(|point| [point.node.index(), units(point)]);
+        Some(Value::Numbers(
+            list.concat().into_iter().map(|n| n as f64).collect(),
+        ))
+    }),
+    ("mark", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let point = |index: usize| {
+            let node = a.node(index, &page)?;
+            let NodeData::Text(text) = &page.document().node(node).data else {
+                return None;
+            };
+            let mut left = a.number(index + 1).max(0.0) as usize;
+            let place = text.char_indices().find(|(_, c)| {
+                let over = left == 0;
+                left = left.saturating_sub(c.len_utf16());
+                over
+            });
+            let offset = place.map_or(text.len(), |(at, _)| at);
+            Some(TextPoint { node, offset })
+        };
+        let range = point(0).zip(point(2));
+        page.mark(range);
+        None
+    }),
+    ("markedText", |h, _| {
+        let mut page = h.page.borrow_mut();
+        page.update();
+        Some(Value::Text(page.marked_text()))
+    }),
+    ("leave", |h, a| {
+        h.leave(get(a.text(0)));
+        None
+    }),
+    ("isFramed", |h, _| Some(Value::Bool(h.is_framed()))),
+    ("frameOrigin", |h, _| {
+        let around = h.around();
+        let list = around.iter().skip(1);
+        let list = list.map(|page| policy::origin(page).unwrap_or_else(|| "null".to_owned()));
+        Some(Value::Texts(list.collect()))
+    }),
+    ("postMessage", |h, a| {
+        let to = match a.text(0) {
+            "parent" => Target::Parent,
+            "top" => Target::Top,
+            _ => Target::Frame(a.node(1, &h.page.borrow())?),
+        };
+        h.send(Message {
+            to,
+            data: a.text(2).to_owned(),
+            origin: a.text(3).to_owned(),
+            sender: h.site().unwrap_or_else(|| "null".to_owned()),
+        });
+        None
+    }),
+    ("openWindow", |h, a| {
+        let address = a.text(1);
+        let fine = policy::origin(address).is_some() || address == "about:blank";
+        // One window for every click, or key.
+        if !fine || !h.speech.use_click() {
+            return Some(Value::Bool(false));
+        }
+        // Windows that pages in others open are on their own.
+        let number = (a.flag(2) && !h.is_framed()).then(|| a.number(0) as u32);
+        h.ask(Errand::Open(number, address.to_owned()));
+        Some(Value::Bool(true))
+    }),
+    ("windowGo", |h, a| {
+        if policy::origin(a.text(1)).is_some() {
+            h.ask(Errand::Go(a.number(0) as u32, a.text(1).to_owned()));
+        }
+        None
+    }),
+    ("windowFocus", |h, a| {
+        if h.speech.is_active() {
+            h.ask(Errand::Focus(a.number(0) as u32));
+        }
+        None
+    }),
+    ("windowClose", |h, a| {
+        let number = a.number(0);
+        h.ask(Errand::Close((number >= 0.0).then_some(number as u32)));
+        None
+    }),
+    ("windowSay", |h, a| {
+        let number = a.number(0);
+        let saying = Saying {
+            data: a.text(1).to_owned(),
+            origin: a.text(2).to_owned(),
+            sender: h.site().unwrap_or_else(|| "null".to_owned()),
+        };
+        let to = (number >= 0.0).then_some(number as u32);
+        h.ask(Errand::Say(to, saying));
+        None
+    }),
+    ("wasOpened", |h, _| Some(Value::Bool(h.context.opened))),
+    ("isActive", |h, _| Some(Value::Bool(h.speech.is_active()))),
+    ("copy", |h, a| {
+        let active = h.speech.is_active();
+        if active {
+            h.ask(Errand::Copy(a.text(0).to_owned()));
+        }
+        Some(Value::Bool(active))
+    }),
+    ("paste", |h, a| {
+        let active = h.speech.is_active() && !h.is_framed();
+        if active {
+            h.ask(Errand::Paste(a.number(0) as u32));
+        }
+        Some(Value::Bool(active))
+    }),
+    ("selectedText", |h, _| h.selected_text().map(Value::Text)),
+    ("idbDatabases", |h, _| {
+        let found = h.context.profile.databases().databases(&h.storage_key());
+        Some(Value::Texts(
+            found
+                .into_iter()
+                .flat_map(|(name, meta)| [name, meta])
+                .collect(),
+        ))
+    }),
+    ("idbMeta", |h, a| {
+        let (origin, name) = h.database(a.text(0));
+        h.context
+            .profile
+            .databases()
+            .meta(&origin, &name)
+            .map(Value::Text)
+    }),
+    ("idbDelete", |h, a| {
+        let (origin, name) = h.database(a.text(0));
+        h.context.profile.databases().delete(&origin, &name);
+        None
+    }),
+    ("idbBegin", |h, a| {
+        let (origin, name) = h.database(a.text(0));
+        let transaction = h.context.profile.databases().begin(&origin, &name);
+        h.note_transaction(transaction, true);
+        Some(Value::Number(transaction as f64))
+    }),
+    ("idbMetaIn", |h, a| {
+        let transaction = h.transaction(a)?;
+        h.context
+            .profile
+            .databases()
+            .meta_in(transaction)
+            .map(Value::Text)
+    }),
+    ("idbSetMeta", |h, a| {
+        let transaction = h.transaction(a)?;
+        h.context
+            .profile
+            .databases()
+            .set_meta(transaction, a.text(1));
+        None
+    }),
+    ("idbCommit", |h, a| {
+        let transaction = h.transaction(a)?;
+        h.context.profile.databases().commit(transaction);
+        h.note_transaction(transaction, false);
+        None
+    }),
+    ("idbAbort", |h, a| {
+        let transaction = h.transaction(a)?;
+        h.context.profile.databases().abort(transaction);
+        h.note_transaction(transaction, false);
+        None
+    }),
+    ("idbGet", |h, a| {
+        let transaction = h.transaction(a)?;
+        let store = h.context.profile.databases();
+        store
+            .get(transaction, a.text(1), a.text(2))
+            .map(Value::Text)
+    }),
+    ("idbPut", |h, a| {
+        let transaction = h.transaction(a)?;
+        let value = match a.0.get(3) {
+            Some(Value::Text(value)) => Some(value.as_str()),
+            _ => None,
+        };
+        let mut store = h.context.profile.databases();
+        store.put(transaction, a.text(1), a.text(2), value);
+        None
+    }),
+    ("idbEmpty", |h, a| {
+        let transaction = h.transaction(a)?;
+        h.context.profile.databases().empty(transaction, a.text(1));
+        None
+    }),
+    ("idbScan", |h, a| {
+        let transaction = h.transaction(a)?;
+        let end = |index: usize, open: usize| match a.0.get(index) {
+            Some(Value::Text(key)) => Some((key.clone(), a.flag(open))),
+            _ => None,
+        };
+        let range = crate::idb::Range {
+            low: end(2, 4),
+            high: end(3, 5),
+        };
+        let most = a.number(7).clamp(1.0, 1e9) as usize;
+        let store = h.context.profile.databases();
+        let found = store.scan(transaction, a.text(1), &range, a.flag(6), most);
+        let found = found.into_iter().flat_map(|(key, value)| [key, value]);
+        Some(Value::Texts(found.collect()))
+    }),
+    ("idbConnect", |h, a| {
+        let opened = a.number(1) > 0.0;
+        h.context
+            .profile
+            .connect(h.database(a.text(0)), h.number, opened);
+        None
+    }),
+    ("idbOthers", |h, a| {
+        let others = h.context.profile.others(&h.database(a.text(0)), h.number);
+        Some(Value::Number(others as f64))
+    }),
+    ("idbAskClose", |h, a| {
+        h.context
+            .profile
+            .ask_to_close(h.database(a.text(0)), h.number);
+        None
+    }),
+    ("dialog", |h, a| {
+        Some(h.dialog(a.text(0), a.text(1), a.text(2)))
+    }),
+    ("chooseFiles", |h, a| {
+        let asker = h.asker(true)?;
+        let accept: Vec<String> = a
+            .text(0)
+            .split(',')
+            .map(|kind| kind.trim().to_owned())
+            .collect();
+        let files = asker.files(&accept, a.flag(1), a.flag(2));
+        let mut list = Vec::new();
+        for path in &files {
+            let about = std::fs::metadata(path).ok();
+            let changed = about.as_ref().and_then(|about| about.modified().ok());
+            let since = changed.and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok());
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            list.push(name.unwrap_or_default());
+            list.push(since.map_or(0, |since| since.as_millis()).to_string());
+            list.push(about.map_or(0, |about| about.len()).to_string());
+        }
+        *h.chosen.borrow_mut() = files;
+        Some(Value::Texts(list))
+    }),
+    ("readChosen", |h, a| {
+        const MOST: u64 = 512 * 1024 * 1024;
+        let chosen = h.chosen.borrow();
+        let path = chosen.get(a.number(0) as usize)?;
+        let small = std::fs::metadata(path).is_ok_and(|about| about.len() <= MOST);
+        let bytes = std::fs::read(path).ok().filter(|_| small)?;
+        Some(Value::Bytes(bytes))
+    }),
+    ("chooseOption", |h, a| {
+        let node = a.node(0, &h.page.borrow())?;
+        let asker = h.asker(true)?;
+        let (entries, current) = h.page.borrow().menu(node);
+        let chosen = asker.choose(&entries, current);
+        Some(Value::Number(chosen.map_or(-1.0, |chosen| chosen as f64)))
+    }),
+    ("pickDate", |h, a| {
+        let asker = h.asker(true)?;
+        asker.date(a.text(0), a.text(1)).map(Value::Text)
+    }),
+    ("pickColor", |h, a| {
+        let asker = h.asker(true)?;
+        asker.color(a.text(0)).map(Value::Text)
+    }),
+    ("download", |h, a| {
+        // Saving takes a click, a while ago at most.
+        if !h.speech.was_active() {
+            return Some(Value::Bool(false));
+        }
+        let name = a.text(0).to_owned();
+        let saving = match a.0.get(1) {
+            Some(Value::Bytes(bytes)) => Saving::Bytes(bytes.clone()),
+            _ if policy::origin(a.text(1)).is_some() => Saving::Address(a.text(1).to_owned()),
+            _ => return Some(Value::Bool(false)),
+        };
+        h.ask(Errand::Save(name, saving));
+        Some(Value::Bool(true))
+    }),
+    ("speechAvailable", |h, _| {
+        Some(Value::Bool(h.speech.is_available()))
+    }),
+    ("speechStart", |h, a| {
+        let wish = Wish {
+            id: a.number(0) as u32,
+            language: a.text(1).to_owned(),
+            continuous: a.number(2) != 0.0,
+            interim: a.number(3) != 0.0,
+        };
+        let site = h.site();
+        let allowed = site
+            .as_ref()
+            .and_then(|site| h.context.profile.may_listen(site));
+        let own = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
+        let secure = site.is_some_and(|site| {
+            let ours = |own: &&str| site == **own || site.starts_with(&format!("{own}:"));
+            site.starts_with("https://") || own.iter().any(ours)
+        });
+        h.speech.start(wish, allowed, secure);
+        None
+    }),
+    ("speechStop", |h, a| {
+        h.speech.stop(Some(a.number(0) as u32));
+        None
+    }),
+    ("speechAbort", |h, a| {
+        h.speech.abort(a.number(0) as u32);
+        None
+    }),
+    ("addFont", |h, a| {
+        let data = a.bytes(2);
+        let mut page = h.page.borrow_mut();
+        let known = page.add_script_font(a.number(0) as u32, a.text(1), data);
+        Some(Value::Bool(known))
+    }),
+    ("readFont", |_, a| {
+        Some(Value::Bool(read_font(a.bytes(0)).is_some()))
+    }),
+    ("removeFont", |h, a| {
+        h.page.borrow_mut().remove_script_font(a.number(0) as u32);
+        None
+    }),
+    ("hasLocalFont", |_, a| {
+        Some(Value::Bool(crate::installed::face(a.text(0)).is_some()))
+    }),
+    ("fontFaces", |h, _| {
+        let page = h.page.borrow();
+        let faces = page.faces().flat_map(|(face, arrived)| {
+            let (low, high) = face.weight;
+            [
+                face.family.clone(),
+                match low == high {
+                    true => low.to_string(),
+                    false => format!("{low} {high}"),
+                },
+                if face.italic { "italic" } else { "normal" }.to_owned(),
+                if arrived { "loaded" } else { "unloaded" }.to_owned(),
+            ]
+        });
+        Some(Value::Texts(faces.collect()))
+    }),
+    ("wantFonts", |h, a| {
+        let ready = h.page.borrow().want_fonts(a.text(0), a.text(1));
+        h.load_fonts();
+        Some(Value::Bool(ready))
+    }),
+    ("fontsBusy", |h, _| {
+        let mut page = h.page.borrow_mut();
+        page.update();
+        let busy = !page.wanted_fonts().is_empty() || !page.wanted_imports().is_empty();
+        Some(Value::Bool(busy))
+    }),
+    ("elementAt", |h, a| {
+        let mut page = h.page.borrow_mut();
+        page.update();
+        let (x, y) = (a.number(0) as f32, a.number(1) as f32);
+        let found = page.hit_test_at(x, y, h.scroll.get().1)?;
+        Some(Value::Number(found.index() as f64))
+    }),
     ("pictureSource", |h, a| {
         let page = h.page.borrow();
         let node = a.node(0, &page)?;
@@ -1134,6 +2119,22 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         let mut page = h.page.borrow_mut();
         let node = a.node(0, &page)?;
         id(page.document_mut().template_content(node))
+    }),
+    ("sheetText", |h, a| {
+        on_node(h, a, |page, node| page.sheet_text(node).map(Value::Text))
+    }),
+    ("setSheet", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let node = a.node(0, &page)?;
+        page.document_mut().change_sheet(node, a.text(1).to_owned());
+        None
+    }),
+    ("appendSheet", |h, a| {
+        let mut page = h.page.borrow_mut();
+        let node = a.node(0, &page)?;
+        let own = page.sheet_text(node)?;
+        page.document_mut().append_to_sheet(node, &own, a.text(1));
+        None
     }),
     ("adopt", |h, a| {
         let mut page = h.page.borrow_mut();
@@ -1292,10 +2293,13 @@ fn color(color: Rgba) -> String {
     if a == 255 {
         format!("rgb({r}, {g}, {b})")
     } else {
-        format!(
-            "rgba({r}, {g}, {b}, {})",
-            (color.a * 1000.0).round() / 1000.0
-        )
+        // As few digits as tell it apart.
+        let short = (color.a * 100.0).round() / 100.0;
+        let alpha = match (short * 255.0).round() as u8 == a {
+            true => short,
+            false => (color.a * 1000.0).round() / 1000.0,
+        };
+        format!("rgba({r}, {g}, {b}, {alpha})")
     }
 }
 
@@ -1364,7 +2368,7 @@ fn computed(style: &ComputedStyle, name: &str, size: Option<(f32, f32)>) -> Opti
         "text-align" => match style.text_align {
             TextAlign::Start => "start",
             TextAlign::Left => "left",
-            TextAlign::Center => "center",
+            TextAlign::Heading | TextAlign::Center => "center",
             TextAlign::Right => "right",
             TextAlign::Justify => "justify",
             TextAlign::WebkitCenter => "-webkit-center",

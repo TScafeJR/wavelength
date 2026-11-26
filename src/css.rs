@@ -2,13 +2,27 @@
 //!
 //! Selectors cover type, universal, class, id and attribute selectors, the
 //! four combinators, and the structural pseudo-classes. Pseudo-classes that
-//! depend on interaction, such as `:hover`, and all pseudo-elements parse but
+//! depend on what the engine does not keep track of, such as `:visited`, parse but
 //! never match, so the rest of a rule that mentions them still applies.
 
-use crate::dom::{Document, NodeData, NodeId};
+use crate::dom::{Document, Element, Entered, NodeData, NodeId, State};
 
 /// Selector specificity as (ids, classes, type names). Tuples compare in that order.
 pub type Specificity = (u32, u32, u32);
+
+thread_local! {
+    /// Whether what is drawn on this thread is for someone who prefers dark colours.
+    static PREFERS_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Does `work` with what is drawn told whether dark colours are preferred. Pages are drawn
+/// light; the browser's own pictures, such as sites' icons, follow its theme.
+pub fn preferring_dark<T>(dark: bool, work: impl FnOnce() -> T) -> T {
+    let before = PREFERS_DARK.replace(dark);
+    let done = work();
+    PREFERS_DARK.set(before);
+    done
+}
 
 /// The device a stylesheet is being read for, which decides its media queries.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,6 +190,12 @@ enum Pseudo {
     Checked,
     Disabled,
     Enabled,
+    /// `:read-only`, or `:read-write` if it is not set.
+    ReadOnly(bool),
+    /// `:required`, or `:optional` if it is not set.
+    Required(bool),
+    /// `:has()`: what is to be found from the element on, and how.
+    Has(Vec<(Combinator, Selector)>),
     /// `:placeholder-shown`.
     PlaceholderShown,
     /// `:open`.
@@ -196,7 +216,9 @@ enum Pseudo {
     Not(Vec<Selector>),
     /// `:is()` and `:where()`. The flag says whether it counts towards specificity.
     Is(Vec<Selector>, bool),
-    /// Something real browsers understand that never matches here, such as `:hover`.
+    /// What people are doing with the element, such as `:hover`.
+    State(State),
+    /// Something real browsers understand that never matches here, such as `:visited`.
     Never,
     /// A pseudo-element, which is recorded on the selector and does not restrict the element.
     Always,
@@ -234,7 +256,168 @@ pub fn absolute_urls(css: &str, base: &str) -> String {
         rest = next;
     }
     out.push_str(rest);
+    absolute_imports(&out, base)
+}
+
+/// Makes the addresses of imports that are plain strings absolute.
+fn absolute_imports(css: &str, base: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(at) = rest.find("@import") {
+        let (before, after) = rest.split_at(at + 7);
+        out.push_str(before);
+        let inner = after.trim_start();
+        rest = after;
+        let Some(quote) = inner.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            continue;
+        };
+        let Some(end) = inner[1..].find(quote) else {
+            continue;
+        };
+        if let Some(absolute) = crate::url::resolve(base, &inner[1..=end]) {
+            out.push_str(&format!(" \"{absolute}\""));
+            rest = &inner[end + 2..];
+        }
+    }
+    out.push_str(rest);
     out
+}
+
+/// Sheets that others import, by address.
+pub type Imports = std::collections::HashMap<String, String>;
+
+/// Imports nested deeper than this are left out.
+const MAX_IMPORTS: u32 = 8;
+
+/// Puts imported stylesheets in the place of the `@import` rules that name them. Addresses of
+/// those that have not arrived are added to `missing`. Returns `None` if there is nothing to do.
+pub fn expand_imports(
+    source: &str,
+    base: Option<&str>,
+    imports: &Imports,
+    missing: &mut Vec<String>,
+) -> Option<String> {
+    if !source.contains("@import") && !source.contains("@IMPORT") {
+        return None;
+    }
+    let mut out = String::new();
+    expand_into(&mut out, source, base, imports, missing, 0);
+    Some(out)
+}
+
+fn expand_into(
+    out: &mut String,
+    source: &str,
+    base: Option<&str>,
+    imports: &Imports,
+    missing: &mut Vec<String>,
+    depth: u32,
+) {
+    let source = strip_comments(source);
+    let mut rest = source.trim_start();
+    // Imports come first, after nothing but statements about encoding and layers.
+    while let Some(end) =
+        find_top_level(rest, &['{', ';']).filter(|&at| rest[at..].starts_with(';'))
+    {
+        let statement = rest[..end].trim();
+        let Some(name) = statement.get(..7) else {
+            break;
+        };
+        if name.eq_ignore_ascii_case("@import") {
+            if let Some(import) = parse_import(&statement[7..]) {
+                let address = match base {
+                    Some(base) => crate::url::resolve(base, &import.address),
+                    None => Some(import.address.clone()),
+                };
+                let found = address.as_ref().and_then(|address| imports.get(address));
+                match (found, address) {
+                    (Some(text), Some(address)) if depth < MAX_IMPORTS => {
+                        out.push_str(&import.open);
+                        expand_into(out, text, Some(&address), imports, missing, depth + 1);
+                        out.push_str(&"}".repeat(import.open.matches('{').count()));
+                    }
+                    (None, Some(address)) if !missing.contains(&address) => missing.push(address),
+                    _ => {}
+                }
+            }
+        } else if statement.starts_with("@layer") {
+            out.push_str(&rest[..=end]);
+        } else if !statement.starts_with("@charset") {
+            break;
+        }
+        rest = rest[end + 1..].trim_start();
+    }
+    out.push_str(rest);
+}
+
+struct Import {
+    address: String,
+    /// The rules to wrap it in.
+    open: String,
+}
+
+fn parse_import(text: &str) -> Option<Import> {
+    let text = text.trim();
+    let quoted = |text: &str| -> Option<(String, usize)> {
+        let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let end = text[1..].find(quote)? + 1;
+        Some((text[1..end].to_owned(), end + 1))
+    };
+    let (address, mut rest) = match text
+        .get(..4)
+        .filter(|head| head.eq_ignore_ascii_case("url("))
+    {
+        Some(_) => {
+            let inner = text[4..].trim_start();
+            let skipped = text.len() - inner.len();
+            match quoted(inner) {
+                Some((address, end)) => {
+                    let close = text[skipped + end..].find(')')?;
+                    (address, &text[skipped + end + close + 1..])
+                }
+                None => {
+                    let close = text.find(')')?;
+                    (text[skipped..close].trim().to_owned(), &text[close + 1..])
+                }
+            }
+        }
+        None => {
+            let (address, end) = quoted(text)?;
+            (address, &text[end..])
+        }
+    };
+    let mut open = String::new();
+    loop {
+        rest = rest.trim_start();
+        let lower = rest.to_ascii_lowercase();
+        let argument = |head: usize| {
+            let close = find_top_level(&rest[head..], &[')'])? + head;
+            Some((&rest[head..close], &rest[close + 1..]))
+        };
+        if lower.starts_with("layer(") {
+            let (name, after) = argument(6)?;
+            open.push_str(&format!("@layer {name}{{"));
+            rest = after;
+        } else if lower == "layer" || lower.starts_with("layer ") {
+            open.push_str("@layer{");
+            rest = &rest[5..];
+        } else if lower.starts_with("supports(") {
+            let (condition, after) = argument(9)?;
+            let condition = condition.trim();
+            let wrap = condition.starts_with('(') || condition.starts_with("not");
+            open.push_str(&match wrap {
+                true => format!("@supports {condition}{{"),
+                false => format!("@supports ({condition}){{"),
+            });
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        open.push_str(&format!("@media {rest}{{"));
+    }
+    Some(Import { address, open })
 }
 
 /// Parses a stylesheet. Rules that cannot be understood are skipped.
@@ -296,34 +479,12 @@ fn parse_rules(source: &str, scope: &Scope, sheet: &mut Stylesheet) {
                 .find(|c: char| c.is_whitespace() || c == '(')
                 .unwrap_or(at_rule.len());
             let (name, condition) = (&at_rule[..split], at_rule[split..].trim());
-            match name.to_ascii_lowercase().as_str() {
-                "media" if scope.media.matches(condition) => parse_rules(block, scope, sheet),
-                "supports" if supports(&condition.to_ascii_lowercase()) => {
-                    parse_rules(block, scope, sheet);
-                }
-                "layer" => {
-                    let name = if condition.is_empty() {
-                        format!("<anonymous {}>", sheet.layers.len())
-                    } else {
-                        condition.to_owned()
-                    };
-                    let full = qualified_layer(sheet, scope.layer, &name);
-                    let inner = Scope {
-                        layer: Some(layer_index(sheet, &full)),
-                        ..scope.clone()
-                    };
-                    parse_rules(block, &inner, sheet);
-                }
-                "container" => {
-                    let condition = condition.to_ascii_lowercase();
-                    let open = condition.find('(').unwrap_or(condition.len());
-                    let name = condition[..open].trim();
-                    let mut inner = scope.clone();
-                    inner.containers.push(ContainerQuery {
-                        name: (!name.is_empty()).then(|| name.replace('\\', "")),
-                        condition: condition[open..].trim().to_owned(),
-                    });
-                    parse_rules(block, &inner, sheet);
+            let name = name.to_ascii_lowercase();
+            match name.as_str() {
+                "media" | "supports" | "layer" | "container" => {
+                    if let Some(inner) = inner_scope(&name, condition, scope, sheet) {
+                        parse_rules(block, &inner, sheet);
+                    }
                 }
                 "property" => {
                     let declarations = parse_declarations(block);
@@ -347,15 +508,156 @@ fn parse_rules(source: &str, scope: &Scope, sheet: &mut Stylesheet) {
                 }
                 _ => {}
             }
-        } else if let Some(selectors) = parse_selector_list(prelude) {
+        } else {
+            parse_style_rule(prelude, block, scope, sheet);
+        }
+    }
+}
+
+/// What an at-rule that holds others makes of what is in it, unless it does not apply.
+fn inner_scope(
+    name: &str,
+    condition: &str,
+    scope: &Scope,
+    sheet: &mut Stylesheet,
+) -> Option<Scope> {
+    let mut inner = scope.clone();
+    match name {
+        "media" => scope.media.matches(condition).then_some(inner),
+        "supports" => supports(&condition.to_ascii_lowercase()).then_some(inner),
+        "layer" => {
+            let name = if condition.is_empty() {
+                format!("<anonymous {}>", sheet.layers.len())
+            } else {
+                condition.to_owned()
+            };
+            let full = qualified_layer(sheet, scope.layer, &name);
+            inner.layer = Some(layer_index(sheet, &full));
+            Some(inner)
+        }
+        "container" => {
+            let condition = condition.to_ascii_lowercase();
+            let open = condition.find('(').unwrap_or(condition.len());
+            let name = condition[..open].trim();
+            inner.containers.push(ContainerQuery {
+                name: (!name.is_empty()).then(|| name.replace('\\', "")),
+                condition: condition[open..].trim().to_owned(),
+            });
+            Some(inner)
+        }
+        _ => None,
+    }
+}
+
+/// Reads a rule, with the rules nested in it.
+fn parse_style_rule(prelude: &str, block: &str, scope: &Scope, sheet: &mut Stylesheet) {
+    let Some(selectors) = parse_selector_list(prelude) else {
+        return;
+    };
+    let push = |declarations: &str, sheet: &mut Stylesheet| {
+        let declarations = parse_declarations(declarations);
+        if !declarations.is_empty() {
             sheet.rules.push(Rule {
-                selectors,
-                declarations: parse_declarations(block),
+                selectors: selectors.clone(),
+                declarations,
                 layer: scope.layer,
                 containers: scope.containers.clone(),
             });
         }
+    };
+    if !block.contains('{') {
+        push(block, sheet);
+        return;
     }
+    let mut own = String::new();
+    let mut rest = block;
+    while let Some(stop) = find_top_level(rest, &['{', ';']) {
+        if rest.as_bytes()[stop] == b';' {
+            own.push_str(&rest[..=stop]);
+            rest = &rest[stop + 1..];
+            continue;
+        }
+        let inner_prelude = rest[..stop].trim();
+        let end = matching_brace(&rest[stop..]).map_or(rest.len(), |end| stop + end);
+        let inner = &rest[(stop + 1).min(end)..end];
+        let after = rest.get(end + 1..).unwrap_or_default();
+        // A custom property may hold braces.
+        if inner_prelude.starts_with("--") && !inner_prelude.contains(char::is_whitespace) {
+            let end = find_top_level(rest, &[';']).unwrap_or(rest.len());
+            own.push_str(&rest[..end]);
+            own.push(';');
+            rest = rest.get(end + 1..).unwrap_or_default();
+            continue;
+        }
+        // What comes before is overridden by what is nested, and what comes after is not.
+        push(&std::mem::take(&mut own), sheet);
+        rest = after;
+        match inner_prelude.strip_prefix('@') {
+            Some(at_rule) => {
+                let split = at_rule
+                    .find(|c: char| c.is_whitespace() || c == '(')
+                    .unwrap_or(at_rule.len());
+                let (name, condition) = (&at_rule[..split], at_rule[split..].trim());
+                let name = name.to_ascii_lowercase();
+                if let Some(inner_scope) = inner_scope(&name, condition, scope, sheet) {
+                    parse_style_rule(prelude, inner, &inner_scope, sheet);
+                }
+            }
+            None => {
+                let nested = nested_selectors(prelude, inner_prelude);
+                parse_style_rule(&nested, inner, scope, sheet);
+            }
+        }
+    }
+    own.push_str(rest);
+    push(&own, sheet);
+}
+
+/// The selectors of a rule nested in one with other selectors.
+fn nested_selectors(parents: &str, nested: &str) -> String {
+    const MOST: usize = 16;
+    let parents: Vec<&str> = split_top_level(parents, ',');
+    let mut out = Vec::new();
+    for one in split_top_level(nested, ',') {
+        let one = one.trim();
+        // Where the parent stands, outside of strings and escapes.
+        let mut places = Vec::new();
+        let mut escaped = false;
+        for (at, c) in one.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '&' => places.push(at),
+                _ => {}
+            }
+        }
+        let joined = |place: usize| {
+            let before = one[..place].chars().next_back();
+            before.is_some_and(|c| !c.is_whitespace() && !matches!(c, '>' | '+' | '~' | '(' | ','))
+        };
+        let plain = parents.len() <= MOST && !places.iter().any(|&place| joined(place));
+        let wrapped = format!(":is({})", parents.join(","));
+        let heads: Vec<&str> = match plain {
+            true => parents.iter().map(|parent| parent.trim()).collect(),
+            false => vec![&wrapped],
+        };
+        for head in heads {
+            if places.is_empty() {
+                out.push(format!("{head} {one}"));
+                continue;
+            }
+            let mut text = String::new();
+            let mut start = 0;
+            for &place in &places {
+                text.push_str(&one[start..place]);
+                text.push_str(head);
+                start = place + 1;
+            }
+            text.push_str(&one[start..]);
+            out.push(text);
+        }
+    }
+    out.join(",")
 }
 
 fn qualified_layer(sheet: &Stylesheet, parent: Option<usize>, name: &str) -> String {
@@ -461,6 +763,77 @@ pub fn parse_selector_list(text: &str) -> Option<Vec<Selector>> {
         .into_iter()
         .map(Selector::parse)
         .collect()
+}
+
+/// Parses the selectors in `:has()`, which may begin with a combinator.
+fn parse_relative_list(text: &str) -> Option<Vec<(Combinator, Selector)>> {
+    let one = |part: &str| {
+        let part = part.trim();
+        let (combinator, rest) = match part.chars().next()? {
+            '>' => (Combinator::Child, &part[1..]),
+            '+' => (Combinator::NextSibling, &part[1..]),
+            '~' => (Combinator::LaterSibling, &part[1..]),
+            _ => (Combinator::Descendant, part),
+        };
+        Some((combinator, Selector::parse(rest.trim())?))
+    };
+    split_top_level(text, ',').into_iter().map(one).collect()
+}
+
+/// Whether an element is a form control that is disabled, by itself or by what it is in.
+pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> bool {
+    let Some(element) = doc.element(node) else {
+        return false;
+    };
+    let off = |id: NodeId, name: &str| {
+        doc.element(id)
+            .is_some_and(|e| e.name == name && e.attribute("disabled").is_some())
+    };
+    match element.name.as_str() {
+        "option" | "optgroup" => {
+            let parent = doc.node(node).parent;
+            element.attribute("disabled").is_some()
+                || parent.is_some_and(|parent| off(parent, "optgroup"))
+        }
+        "input" | "button" | "select" | "textarea" | "fieldset" => {
+            if element.attribute("disabled").is_some() {
+                return true;
+            }
+            // What is in the first legend of a fieldset is left alone.
+            let mut inside = node;
+            while let Some(around) = doc.node(inside).parent {
+                let named = |id: NodeId| doc.element(id).is_some_and(|e| e.name == "legend");
+                let mut children = doc.node(around).children.iter().copied();
+                let legend = children.find(|&id| named(id));
+                if off(around, "fieldset") && legend != Some(inside) {
+                    return true;
+                }
+                inside = around;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Whether text can be put into an element.
+fn is_editable(doc: &Document, node: NodeId, element: &Element) -> bool {
+    const FIXED: &[&str] = &[
+        "checkbox", "radio", "range", "color", "file", "hidden", "submit", "image", "reset",
+        "button",
+    ];
+    match element.name.as_str() {
+        "input" | "textarea" => {
+            let kind = element.attribute("type").unwrap_or_default();
+            let fixed = FIXED.iter().any(|fixed| kind.eq_ignore_ascii_case(fixed));
+            element.attribute("readonly").is_none()
+                && !(element.name == "input" && fixed)
+                && !is_disabled(doc, node)
+        }
+        _ => element
+            .attribute("contenteditable")
+            .is_some_and(|value| !value.eq_ignore_ascii_case("false")),
+    }
 }
 
 /// Parses the inside of a declaration block, or a `style` attribute.
@@ -640,6 +1013,25 @@ impl Media {
                 .or_else(|| scaled("rem", 16.0))
                 .or_else(|| scaled("em", 16.0))
         };
+        // A range with two ends, such as `400px <= width < 600px`.
+        let signs = |c: char| matches!(c, '<' | '>');
+        if let (Some(first), Some(last)) = (feature.find(signs), feature.rfind(signs))
+            && first != last
+        {
+            let start = first + 1 + usize::from(feature[first + 1..].starts_with('='));
+            let name = feature[start..last].trim();
+            let flipped: String = feature[first..start]
+                .chars()
+                .map(|c| match c {
+                    '<' => '>',
+                    '>' => '<',
+                    other => other,
+                })
+                .collect();
+            let low = format!("{name} {flipped} {}", feature[..first].trim());
+            return self.matches_feature(&low)
+                && self.matches_feature(&format!("{name} {}", &feature[last..]));
+        }
         // Range syntax, such as `width >= 600px`.
         type Comparison = fn(f32, f32) -> bool;
         let comparisons: [(&str, Comparison); 4] = [
@@ -666,7 +1058,7 @@ impl Media {
             "min-height" => pixels(value).is_some_and(|limit| self.height >= limit),
             "max-height" => pixels(value).is_some_and(|limit| self.height <= limit),
             "orientation" => (value == "landscape") == (self.width >= self.height),
-            "prefers-color-scheme" => value == "light",
+            "prefers-color-scheme" => value == if PREFERS_DARK.get() { "dark" } else { "light" },
             "prefers-reduced-motion" | "prefers-contrast" => value == "no-preference",
             "hover" | "any-hover" => value == "hover",
             "pointer" | "any-pointer" => value == "fine",
@@ -862,7 +1254,17 @@ impl<'a> SelectorParser<'a> {
             "checked" => Pseudo::Checked,
             "disabled" => Pseudo::Disabled,
             "enabled" => Pseudo::Enabled,
+            "read-only" => Pseudo::ReadOnly(true),
+            "read-write" => Pseudo::ReadOnly(false),
+            "required" => Pseudo::Required(true),
+            "optional" => Pseudo::Required(false),
+            "has" => Pseudo::Has(parse_relative_list(argument?)?),
             "placeholder-shown" => Pseudo::PlaceholderShown,
+            "hover" => Pseudo::State(State::Hover),
+            "active" => Pseudo::State(State::Active),
+            "focus" => Pseudo::State(State::Focus),
+            "focus-visible" => Pseudo::State(State::FocusVisible),
+            "focus-within" => Pseudo::State(State::FocusWithin),
             "open" => Pseudo::Open,
             "first-child" => edge(false, false),
             "last-child" => edge(true, false),
@@ -1068,6 +1470,34 @@ impl Selector {
         Some(parts)
     }
 
+    /// Whether the selector asks what is inside or behind an element.
+    pub fn looks_ahead(&self) -> bool {
+        self.compounds.iter().any(Compound::looks_ahead)
+    }
+
+    /// The elements whose hovering, pressing or focus the selector asks about, with which.
+    pub fn stateful_parts(&self) -> Vec<(State, Self)> {
+        let mut parts = Vec::new();
+        for compound in &self.compounds {
+            let mut states = Vec::new();
+            compound.asked_states(&mut states);
+            for state in states {
+                let bare = Self {
+                    compounds: vec![Compound {
+                        pseudos: Vec::new(),
+                        ..compound.clone()
+                    }],
+                    combinators: Vec::new(),
+                    pseudo_element: None,
+                    slotted: Vec::new(),
+                    parts: Vec::new(),
+                };
+                parts.push((state, bare));
+            }
+        }
+        parts
+    }
+
     fn is_unstable(&self) -> bool {
         self.unstable_parts().is_none_or(|parts| !parts.is_empty())
     }
@@ -1158,6 +1588,11 @@ impl Compound {
                         .unwrap_or_default();
                     specificity = (specificity.0 + a, specificity.1 + b, specificity.2 + c);
                 }
+                Pseudo::Has(list) => {
+                    let inner = list.iter().map(|(_, selector)| selector.specificity());
+                    let (a, b, c) = inner.max().unwrap_or_default();
+                    specificity = (specificity.0 + a, specificity.1 + b, specificity.2 + c);
+                }
                 Pseudo::Host(list) => {
                     let inner = list.iter().flatten().map(Selector::specificity).max();
                     let (a, b, c) = inner.unwrap_or_default();
@@ -1196,12 +1631,13 @@ impl Compound {
                 Pseudo::Nth { .. }
                 | Pseudo::Only { .. }
                 | Pseudo::Empty
-                | Pseudo::PlaceholderShown => true,
+                | Pseudo::PlaceholderShown
+                | Pseudo::State(_) => true,
                 Pseudo::Is(list, _) => list.iter().any(|selector| selector.may_match(doc, node)),
                 Pseudo::Not(list) => {
                     list.iter().any(Selector::is_unstable) || pseudo.matches(doc, node, None)
                 }
-                Pseudo::Host(_) | Pseudo::HostContext(_) => true,
+                Pseudo::Host(_) | Pseudo::HostContext(_) | Pseudo::Has(_) => true,
                 _ => pseudo.matches(doc, node, None),
             })
     }
@@ -1228,6 +1664,33 @@ impl Compound {
             }
         }
         Some(unstable)
+    }
+
+    fn asked_states(&self, states: &mut Vec<State>) {
+        for pseudo in &self.pseudos {
+            match pseudo {
+                Pseudo::State(state) if !states.contains(state) => states.push(*state),
+                Pseudo::Is(list, _)
+                | Pseudo::Not(list)
+                | Pseudo::HostContext(list)
+                | Pseudo::Host(Some(list)) => list
+                    .iter()
+                    .flat_map(|selector| &selector.compounds)
+                    .for_each(|compound| compound.asked_states(states)),
+                _ => {}
+            }
+        }
+    }
+
+    fn looks_ahead(&self) -> bool {
+        self.pseudos.iter().any(|pseudo| match pseudo {
+            Pseudo::Has(_) => true,
+            Pseudo::Is(list, _)
+            | Pseudo::Not(list)
+            | Pseudo::HostContext(list)
+            | Pseudo::Host(Some(list)) => list.iter().any(Selector::looks_ahead),
+            _ => false,
+        })
     }
 
     fn counts_children(&self) -> bool {
@@ -1302,6 +1765,7 @@ impl Pseudo {
         };
         match self {
             Self::Never => false,
+            Self::State(state) => doc.states().holds(*state, node),
             Self::Host(list) => {
                 Some(node) == host
                     && list
@@ -1318,8 +1782,13 @@ impl Pseudo {
             Self::PlaceholderShown => {
                 matches!(element.name.as_str(), "input" | "textarea")
                     && element.attribute("placeholder").is_some()
-                    && element.attribute("value").is_none_or(str::is_empty)
-                    && doc.text_content(node).is_empty()
+                    && match doc.entered(node) {
+                        Some(Entered::Text(filled)) => !filled,
+                        _ => {
+                            element.attribute("value").is_none_or(str::is_empty)
+                                && (element.name == "input" || doc.text_content(node).is_empty())
+                        }
+                    }
             }
             Self::Open => element.attribute("open").is_some(),
             Self::Root => doc.node(node).parent == Some(doc.root()),
@@ -1331,15 +1800,38 @@ impl Pseudo {
             Self::Link => {
                 matches!(element.name.as_str(), "a" | "area") && element.attribute("href").is_some()
             }
-            Self::Checked => {
-                element.attribute("checked").is_some() || element.attribute("selected").is_some()
+            Self::Checked => match doc.entered(node) {
+                Some(Entered::Check(on)) => on,
+                _ => {
+                    element.attribute("checked").is_some()
+                        || element.attribute("selected").is_some()
+                }
+            },
+            Self::Disabled => is_disabled(doc, node),
+            Self::ReadOnly(wanted) => is_editable(doc, node, element) != *wanted,
+            Self::Required(wanted) => {
+                matches!(element.name.as_str(), "input" | "select" | "textarea")
+                    && element.attribute("required").is_some() == *wanted
             }
-            Self::Disabled => element.attribute("disabled").is_some(),
+            Self::Has(list) => list.iter().any(|(combinator, selector)| {
+                let fits = |id: NodeId| id != node && selector.matches_in(doc, id, host);
+                let mut later = element_siblings(doc, node)
+                    .skip_while(|&id| id != node)
+                    .skip(1);
+                match combinator {
+                    Combinator::Child if selector.compounds.len() == 1 => {
+                        doc.node(node).children.iter().any(|&id| fits(id))
+                    }
+                    Combinator::NextSibling => later.next().is_some_and(fits),
+                    Combinator::LaterSibling => later.any(fits),
+                    _ => doc.subtree(node).into_iter().any(fits),
+                }
+            }),
             Self::Enabled => {
                 matches!(
                     element.name.as_str(),
-                    "input" | "button" | "select" | "textarea"
-                ) && element.attribute("disabled").is_none()
+                    "input" | "button" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+                ) && !is_disabled(doc, node)
             }
             Self::Only { of_type } => {
                 let alike =
@@ -1604,5 +2096,39 @@ mod tests {
         let matches = matcher("<div id='d' class='md:flex w-1/2'></div>");
         assert!(matches(".md\\:flex", "d"));
         assert!(matches(".w-1\\/2", "d"));
+    }
+
+    #[test]
+    fn rules_can_be_nested() {
+        let css = ".a { color: red; &:hover { color: blue } .b & { x: y } > p, & + i { left: 0 }
+            @media (width >= 40rem) { top: 1px; &::before { top: 2px } } @media (width >= 900rem) { top: 3px }
+            --held: { a: b }; @layer u { right: 0 } bottom: 4px } b, i { &.c { y: z } .q-\\& { w: v } em& { u: t } }";
+        let sheet = parse(css, DESKTOP);
+        let rules: Vec<String> = sheet
+            .rules
+            .iter()
+            .map(|rule| {
+                let names: Vec<&str> = rule.declarations.iter().map(|d| d.name.as_str()).collect();
+                format!("{} {}", rule.selectors.len(), names.join("+"))
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "1 color", "1 color", "1 x", "2 left", "1 top", "1 top", "1 --held", "1 right",
+                "1 bottom", "2 y", "2 w", "1 u"
+            ]
+        );
+        assert_eq!(
+            nested_selectors(".a, b", "&:hover, i"),
+            ".a:hover,b:hover,.a i,b i"
+        );
+        assert_eq!(nested_selectors(".a, b", "em&"), "em:is(.a, b)");
+        assert_eq!(
+            nested_selectors(".a\\,b", "& .x\\& > &"),
+            ".a\\,b .x\\& > .a\\,b"
+        );
+        assert!(DESKTOP.matches("(400px <= width < 1001px)"));
+        assert!(!DESKTOP.matches("(400px < width < 1000px)"));
     }
 }

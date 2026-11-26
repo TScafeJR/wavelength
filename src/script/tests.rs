@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, reason = "a test that cannot go on should fail")]
 
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,14 +27,20 @@ fn server(files: &[(&str, &str)]) -> Transport {
                 status: 404,
                 url: request.url.clone(),
                 ..Reply::default()
-            });
+            }
+            .into());
+        };
+        let kind = match body.starts_with("<html") {
+            true => "text/html",
+            false => "text/plain",
         };
         Ok(Reply {
             status: 200,
             url: request.url.clone(),
-            headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+            headers: vec![("content-type".to_owned(), kind.to_owned())],
             body: body.clone().into_bytes(),
-        })
+        }
+        .into())
     })
 }
 
@@ -1156,7 +1163,8 @@ fn pixels_from_other_origins_cannot_be_read() {
             url: request.url.clone(),
             headers,
             body: png.clone(),
-        })
+        }
+        .into())
     });
     let shared = Context {
         transport,
@@ -1424,4 +1432,991 @@ fn broken_shaders_say_what_is_wrong() {
         ),
         "0"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn speech_is_asked_for_and_heard() {
+    use std::os::unix::fs::PermissionsExt;
+    let program = std::env::temp_dir().join(format!("wavelength-listen-{}", std::process::id()));
+    let script = "#!/bin/sh\nprintf 'start\\nsound\\nresult\\tinterim\\t0\\thel\\n'\n\
+        printf 'result\\tfinal\\t0.9\\thello %s %s\\n' \"$1\" \"$2\"\nread line\necho end\n";
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let context = Context {
+        listener: Some(program.clone()),
+        ..context(&[])
+    };
+    let html = "<button id=b style='width:100px;height:40px'>talk</button><script>
+        log = []; const r = new webkitSpeechRecognition(); r.lang = 'en-GB'; r.interimResults = true;
+        r.onresult = (e) => log.push(e.results[e.resultIndex][0].transcript + e.results[0].isFinal);
+        r.onerror = (e) => log.push(e.error); for (const n of ['start', 'end']) r.addEventListener(n, () => log.push(n));
+        b.onclick = () => r.start();</script>";
+    let mut live = open_at(html, "https://talk.test/", &context);
+    let run = |live: &mut LivePage, until: &str| {
+        for _ in 0..1000 {
+            live.turn();
+            if eval(live, "log.join(' ')").contains(until) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        eval(live, "log.splice(0).join(' ')")
+    };
+    // Not without a click.
+    eval(&mut live, "r.start()");
+    assert_eq!(run(&mut live, "end"), "not-allowed end");
+    live.click(20.0, 20.0);
+    let site = Some("https://talk.test".to_owned());
+    assert_eq!(live.listening(), (site.clone(), None));
+    live.let_listen(false);
+    assert_eq!(run(&mut live, "end"), "not-allowed end");
+    // What was decided holds for the session.
+    live.click(20.0, 20.0);
+    assert_eq!(live.listening(), (None, None));
+    assert_eq!(run(&mut live, "end"), "not-allowed end");
+    context.profile.let_listen("https://talk.test", true);
+    live.click(20.0, 20.0);
+    assert_eq!(live.listening(), (None, site));
+    let heard = run(&mut live, "interim true");
+    assert_eq!(heard, "start helfalse hello en-GB interimtrue");
+    live.stop_listening();
+    assert_eq!(run(&mut live, "end"), "end");
+    assert_eq!(live.listening(), (None, None));
+    live.click(20.0, 20.0);
+    live.hush();
+    assert!(run(&mut live, "end").ends_with("aborted end"));
+    // Not over a connection anyone can change.
+    let mut plain = open_at(html, "http://talk.test/", &context);
+    plain.click(20.0, 20.0);
+    assert_eq!(run(&mut plain, "end"), "not-allowed end");
+    std::fs::remove_file(program).unwrap();
+    // And where nothing can listen, pages can tell.
+    let mut deaf = open("<p>", &[]);
+    assert_eq!(
+        eval(&mut deaf, "typeof webkitSpeechRecognition"),
+        "undefined"
+    );
+}
+
+#[test]
+fn fonts_load_from_rules_and_scripts() {
+    let font = std::fs::read("assets/fonts/ibm-plex-sans-latin.woff2")
+        .or_else(|_| std::fs::read("corpus/fossik/fonts/syne-8vIH7w4qzmVxm2BL9G78HEY.woff2"));
+    let Ok(font) = font else {
+        return;
+    };
+    let transport: Transport = Arc::new(move |request| {
+        let css =
+            "@font-face{font-family:Deep;src:url(no.woff2),url(real.woff2)} p{font-family:Deep}";
+        let body = match request.url.rsplit('/').next() {
+            Some("real.woff2") => font.clone(),
+            Some("in.css") => css.as_bytes().to_vec(),
+            _ => Vec::new(),
+        };
+        Ok(Reply {
+            status: if body.is_empty() { 404 } else { 200 },
+            url: request.url.clone(),
+            body,
+            ..Reply::default()
+        }
+        .into())
+    });
+    let context = Context {
+        transport,
+        ..Context::new()
+    };
+    let html = "<style>@import 'css/in.css'; @font-face{font-family:Idle;src:url(idle.woff2)}</style>
+        <p><span id=p>Wide text here</span></p><span id=s style='font-family:Made'>Wide text here</span>";
+    let mut live = open_at(html, "https://font.test/", &context);
+    live.settle(Duration::from_secs(8));
+    let widths = "[p, s].map((e) => Math.round(e.getBoundingClientRect().width)).join()";
+    let before = eval(&mut live, widths);
+    let load = "done = ''; const f = new FontFace('Made', 'url(css/real.woff2)'); document.fonts.add(f);
+        f.load().then(() => document.fonts.ready).then(() => done = f.status + document.fonts.check('16px Deep')); 1";
+    eval(&mut live, load);
+    live.settle(Duration::from_secs(8));
+    assert_eq!(eval(&mut live, "done"), "loadedtrue");
+    let after = eval(&mut live, widths);
+    let (deep, made) = after.split_once(',').unwrap();
+    assert_eq!(deep, made);
+    let (kept, old) = before.split_once(',').unwrap();
+    assert!(kept == deep && old != made, "{before} {after}");
+    let states = "[...document.fonts].map((f) => f.family + f.status).join()";
+    assert_eq!(
+        eval(&mut live, states),
+        "deeploaded,idleunloaded,Madeloaded"
+    );
+}
+
+#[test]
+fn stylesheets_have_rules_that_can_be_changed() {
+    let mut live = open(
+        "<style id=s>p { width: 10px } @media (min-width: 1px) { p { height: 5px } }</style><style id=e></style><p id=p>",
+        &[],
+    );
+    let size = "p.getBoundingClientRect().width + 'x' + p.getBoundingClientRect().height";
+    let mut check =
+        |source: &str, expected: &str| assert_eq!(eval(&mut live, source), expected, "{source}");
+    check(
+        "document.styleSheets.length + s.sheet.cssRules[0].selectorText",
+        "2p",
+    );
+    check(
+        "e.sheet.insertRule('p { width: 20px }'), e.sheet.insertRule('p{width:30px}', 1)",
+        "1",
+    );
+    check(size, "30x5");
+    check("e.sheet.deleteRule(1)", "undefined");
+    check(size, "20x5");
+    check(
+        "s.sheet.cssRules[1].cssRules[0].style.height = '7px'; e.sheet.cssRules[0].selectorText = 'q'",
+        "q",
+    );
+    check(size, "10x7");
+    check(
+        "s.sheet.cssRules[1].insertRule('p { height: 9px }', 1)",
+        "1",
+    );
+    check(size, "10x9");
+    check("s.sheet.disabled = true, e.sheet.ownerNode === e", "true");
+    check("getComputedStyle(p).width === '10px'", "false");
+    check(
+        "s.textContent = 'p { width: 40px }', s.sheet.cssRules.length",
+        "1",
+    );
+    check("p.getBoundingClientRect().width", "40");
+    check(
+        "try { e.sheet.insertRule('nonsense') } catch (x) { x.name }",
+        "SyntaxError",
+    );
+    check(
+        "document.querySelector('p').closest('body').append(s), s.sheet.cssRules[0].cssText",
+        "p { width: 40px }",
+    );
+}
+
+#[test]
+fn frames_show_pages_and_exchange_messages() {
+    let inside = "<html><body style='margin:0;background:#0f0'><button id=b style='position:absolute;left:0;top:0;width:60px;height:30px'>b</button>
+        <input id=i style='position:absolute;left:0;top:40px;width:60px;height:20px'><a href='/next' style='position:absolute;left:0;top:70px'>link</a>
+        <script>onmessage = (e) => { if (e.data.ask) e.source.postMessage({ said: e.data.ask, own: location.href, map: new Map([[1, new Date(5)]]) }, e.origin); };
+        b.onclick = () => parent.postMessage('clicked', '*'); i.oninput = () => parent.postMessage('typed ' + i.value, 'https://site.test');
+        parent.postMessage('hello ' + (top === parent) + (parent !== self), '*'); parent.postMessage('secret', 'https://other.test');
+        try { parent.document } catch (e) { parent.postMessage(e.name, '*') }</script>";
+    let files = [
+        ("https://site.test/in", inside),
+        (
+            "https://site.test/next",
+            "<html><script>parent.postMessage('next', '*')</script>",
+        ),
+        (
+            "https://else.test/x",
+            "<html><script>parent.postMessage(origin + document.cookie, '*')</script>",
+        ),
+    ];
+    let html = "<body style='margin:0'><script>log = []; window.addEventListener('message', (e) => log.push((typeof e.data === 'string' ? e.data : e.data.said + e.data.own + [...e.data.map][0][1].getTime()) + (e.source === f.contentWindow)));</script>
+        <iframe id=f src='/in' width=100 height=90 style='border:0;display:block' onload='log.push(\"load\")'></iframe><iframe id=g sandbox srcdoc='<script>parent.postMessage(1)</scr' hidden></iframe>";
+    let mut live = open(html, &files);
+    let log = |live: &mut LivePage| {
+        live.settle(Duration::from_secs(8));
+        eval(live, "log.splice(0).join()")
+    };
+    assert_eq!(log(&mut live), "hello truetruetrue,SecurityErrortrue,load");
+    let pixel = live.page().render_scaled(0.0, 1);
+    let at = (80 * 800 + 90) * 4;
+    assert_eq!(&pixel.data()[at..at + 4], &[0, 255, 0, 255]);
+    eval(
+        &mut live,
+        "f.contentWindow.postMessage({ ask: 'x' }, '*'); frames[0] === f.contentWindow",
+    );
+    assert_eq!(log(&mut live), "xhttps://site.test/in5true");
+    let mut view = crate::view::View::of(live);
+    let turn = |view: &mut crate::view::View| {
+        view.settle(Duration::from_secs(8));
+        let live = view.live_page().unwrap();
+        eval(live, "log.splice(0).join()")
+    };
+    view.press(20.0, 10.0, 1, false);
+    view.release(20.0, 10.0, 1);
+    assert_eq!(turn(&mut view), "clickedtrue");
+    view.press(20.0, 50.0, 1, false);
+    view.release(20.0, 50.0, 1);
+    assert!(view.is_typing());
+    view.edit(&crate::edit::Edit::Insert("hey".to_owned()));
+    assert_eq!(turn(&mut view), "typed heytrue");
+    view.press(5.0, 75.0, 1, false);
+    view.release(5.0, 75.0, 1);
+    assert_eq!(turn(&mut view), "nexttrue,load");
+    assert!(view.take_navigation().is_none());
+    eval(view.live_page().unwrap(), "f.src = 'https://else.test/x'");
+    assert_eq!(turn(&mut view), "https://else.testtrue,load");
+    eval(view.live_page().unwrap(), "f.remove(); length");
+    assert_eq!(turn(&mut view), "");
+}
+
+#[test]
+fn streams_carry_what_is_put_into_them() {
+    let mut live = open("", &[]);
+    let script = r"out = []; (async () => {
+        const note = (...x) => out.push(x.join(' '));
+        let pulls = 0;
+        const lazy = new ReadableStream({ pull(c) { if (++pulls > 3) c.close(); else c.enqueue('p' + pulls); } }, { highWaterMark: 0 });
+        let all = ''; for await (const x of lazy) all += x; note(all, pulls, lazy.locked);
+        const bytes = new TextEncoder().encode('héllo wörld');
+        const cut = new ReadableStream({ start(c) { for (const b of bytes) c.enqueue(new Uint8Array([b])); c.close(); } });
+        let text = ''; for await (const x of cut.pipeThrough(new TextDecoderStream()).pipeThrough(new TransformStream({ transform(x, c) { c.enqueue(x.toUpperCase()); }, flush(c) { c.enqueue('!'); } }))) text += x; note(text);
+        const [a, b] = ReadableStream.from([1, 2, 3]).tee(); const sum = async (s) => { let n = 0; for await (const x of s) n += x; return n; };
+        note(await sum(a), await sum(b));
+        const r = new Response(ReadableStream.from(['x', 'y']).pipeThrough(new TextEncoderStream())); const twin = r.clone(); note(await r.text(), await twin.text(), r.bodyUsed);
+        try { await r.text(); } catch (e) { note(e.name); }
+        const bad = new ReadableStream({ start(c) { c.error(new RangeError('bad')); } }); try { await bad.getReader().read(); } catch (e) { note(e.name); }
+        const reader = new ReadableStream().getReader(), pending = reader.read(); reader.releaseLock(); try { await pending; } catch (e) { note(e.name); }
+        let why; const c = new ReadableStream({ cancel(x) { why = x; } }); for await (const x of ReadableStream.from([1, 2])) { if (x === 1) break; } await c.cancel('done'); note(why);
+        const got = []; const w = new WritableStream({ write(x) { got.push(x); }, close() { got.push('end'); } }); await ReadableStream.from([1, 2]).pipeTo(w); note(got.join());
+        const byob = new Response('abcdef').body.getReader({ mode: 'byob' }); const first = await byob.read(new Uint8Array(4)); const second = await byob.read(new Uint8Array(4)); note(first.value.length, second.value.length, (await byob.read(new Uint8Array(4))).done);
+        const slow = new TransformStream(); const writer = slow.writable.getWriter(); writer.write('late'); note((await slow.readable.getReader().read()).value);
+        note(await new Request('/x', { method: 'POST', body: 'hi' }).text(), new Response().body, new Response('a').bodyUsed);
+    })().catch((e) => out.push('failed ' + e.stack))";
+    eval(&mut live, script);
+    live.settle(Duration::from_secs(5));
+    assert_eq!(
+        eval(&mut live, "out.join('|')"),
+        "p1p2p3 4 false|HÉLLO WÖRLD!|6 6|xy xy true|TypeError|RangeError|TypeError|done|1,2,end|4 2 true|late|hi  false"
+    );
+}
+
+/// A server on this computer that sends replies a part at a time.
+fn slow_server() -> (String, std::sync::mpsc::Receiver<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let head: Vec<String> = lines
+                    .by_ref()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                let path = head[0].split(' ').nth(1).unwrap_or("").to_owned();
+                let again = head.iter().find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("last-event-id: ")
+                        .map(str::to_owned)
+                });
+                let kind = if path == "/events" {
+                    "text/event-stream"
+                } else {
+                    "text/plain"
+                };
+                let mut stream = stream;
+                let mut put = |text: &str| {
+                    stream
+                        .write_all(text.as_bytes())
+                        .and_then(|()| stream.flush())
+                        .is_ok()
+                };
+                put(&format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+                ));
+                let mut part = |text: &str| put(&format!("{:x}\r\n{text}\r\n", text.len()));
+                match (path.as_str(), again) {
+                    ("/events", None) => {
+                        part(
+                            "retry: 20\n: hello\n\nid: 7\nevent: named\ndata: one\ndata: two\n\nda",
+                        );
+                        std::thread::sleep(Duration::from_millis(60));
+                        part("ta: last\r\n\r\n");
+                    }
+                    ("/events", Some(id)) => {
+                        part(&format!("data: again {id}\n\n"));
+                        while part(": still here\n\n") {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                    ("/forever", _) => {
+                        while part("x") {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                    ("/broken", _) => {
+                        part("half");
+                        let _ = sender.send(path.clone());
+                        return;
+                    }
+                    _ => {
+                        for text in ["one ", "two ", "three"] {
+                            part(text);
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    }
+                }
+                put("0\r\n\r\n");
+                let _ = sender.send(path);
+            });
+        }
+    });
+    (origin, receiver)
+}
+
+#[test]
+fn replies_are_read_as_they_arrive() {
+    let (origin, ended) = slow_server();
+    let page = Page::open("", &format!("{origin}/"), VIEWPORT, &mut |_| None);
+    let mut live = LivePage::start(page, Context::new()).unwrap();
+    let wait = |live: &mut LivePage, test: &str| {
+        let started = std::time::Instant::now();
+        while eval(live, test) != "true" && started.elapsed() < Duration::from_secs(8) {
+            live.turn();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(eval(live, test), "true", "{test}: {:?}", live.console());
+    };
+    eval(
+        &mut live,
+        "parts = []; (async () => { const r = await fetch('/slow'); parts.push(r.status, r.bodyUsed); const reader = r.body.pipeThrough(new TextDecoderStream()).getReader(); for (;;) { const { value, done } = await reader.read(); if (done) break; parts.push(value); } parts.push('end'); })()",
+    );
+    wait(&mut live, "parts.length === 3");
+    assert_eq!(eval(&mut live, "parts.join()"), "200,false,one ");
+    wait(&mut live, "parts.at(-1) === 'end'");
+    assert_eq!(
+        eval(&mut live, "parts.slice(2).join('')"),
+        "one two threeend"
+    );
+    // Everything at once works as it did.
+    eval(
+        &mut live,
+        "fetch('/slow').then((r) => r.text()).then((t) => whole = t); whole = ''",
+    );
+    wait(&mut live, "whole === 'one two three'");
+    eval(
+        &mut live,
+        "x = new XMLHttpRequest(); seen = []; x.onprogress = () => seen.push(x.readyState + x.responseText); x.onload = () => seen.push('done'); x.open('GET', '/slow'); x.send()",
+    );
+    wait(&mut live, "seen.at(-1) === 'done'");
+    assert_eq!(eval(&mut live, "seen[0] + '/' + seen.length"), "3one /4");
+    eval(
+        &mut live,
+        "es = new EventSource('/events'); log = []; es.onopen = () => log.push('open'); es.onerror = () => log.push('error' + es.readyState); es.onmessage = (e) => log.push(e.data + e.lastEventId); es.addEventListener('named', (e) => log.push(e.data.replace('\\n', '+') + e.lastEventId))",
+    );
+    wait(&mut live, "log.at(-1) === 'again 77'");
+    assert_eq!(
+        eval(&mut live, "log.join()"),
+        "open,one+two7,last7,error0,open,again 77"
+    );
+    // A stream that never ends does not keep the page from settling.
+    assert!(!live.is_busy());
+    eval(&mut live, "es.close()");
+    // One that is given up ends at the server, too, as it does when the page goes away.
+    eval(
+        &mut live,
+        "why = ''; c = new AbortController(); fetch('/forever', { signal: c.signal }).then(async (r) => { const reader = r.body.getReader(); await reader.read(); c.abort(); try { for (;;) await reader.read(); } catch (e) { why = e.name; } })",
+    );
+    wait(&mut live, "why === 'AbortError'");
+    let ends = |path: &str| {
+        let wait = Duration::from_secs(8);
+        while let Ok(ended) = ended.recv_timeout(wait) {
+            if ended == path {
+                return true;
+            }
+        }
+        false
+    };
+    assert!(ends("/forever"));
+    eval(
+        &mut live,
+        "fetch('/broken').then((r) => r.text()).catch((e) => why = e.name)",
+    );
+    wait(&mut live, "why === 'TypeError'");
+    eval(
+        &mut live,
+        "left = 0; fetch('/forever').then((r) => left = r.status)",
+    );
+    wait(&mut live, "left === 200");
+    drop(live);
+    assert!(ends("/forever"));
+}
+
+#[test]
+fn windows_open_for_clicks_and_talk() {
+    use super::{Errand, Saying};
+    let mut page = Page::load(
+        "<body style='margin:0'><button style='width:80px;height:30px'>b</button><a id=a href='/far' target=_blank>far</a>",
+        VIEWPORT,
+    );
+    page.set_url("https://site.test/dir/page");
+    let mut live = LivePage::start(page, context(&[])).unwrap();
+    live.settle(Duration::from_secs(8));
+    // Nothing opens by itself.
+    assert_eq!(eval(&mut live, "open('/x')"), "null");
+    assert!(live.take_errands().is_empty());
+    eval(
+        &mut live,
+        "heard = []; addEventListener('message', (e) => heard.push(e.data, e.origin, e.source === w)); document.querySelector('button').onclick = () => { w = open('/sign-in', 'auth', 'width=400'); second = open('/more'); }",
+    );
+    live.click(10.0, 10.0);
+    let opened = Errand::Open(Some(2), "https://site.test/sign-in".to_owned());
+    assert_eq!(live.take_errands(), [opened]);
+    assert_eq!(
+        eval(
+            &mut live,
+            "[w.closed, second === null, w.window === w].join()"
+        ),
+        "false,true,true"
+    );
+    assert_eq!(
+        eval(&mut live, "try { w.document } catch (e) { e.name }"),
+        "SecurityError"
+    );
+    eval(
+        &mut live,
+        "w.location = 'https://id.test/'; w.postMessage({ a: 1 }, 'https://id.test/x'); open('/again', 'auth') === w; w.close()",
+    );
+    let errands = live.take_errands();
+    assert_eq!(errands[0], Errand::Go(2, "https://id.test/".to_owned()));
+    assert!(
+        matches!(&errands[1], Errand::Say(Some(2), said) if said.origin == "https://id.test" && said.sender == "https://site.test")
+    );
+    assert_eq!(
+        errands[2],
+        Errand::Go(2, "https://site.test/again".to_owned())
+    );
+    assert_eq!(errands.last(), Some(&Errand::Close(Some(2))));
+    let saying = |origin: &str| Saying {
+        data: "\"token\"".to_owned(),
+        origin: origin.to_owned(),
+        sender: "https://id.test".to_owned(),
+    };
+    live.told(Some(2), &saying("https://other.test"));
+    live.told(Some(2), &saying("https://site.test"));
+    assert_eq!(
+        eval(&mut live, "heard.join()"),
+        "token,https://id.test,true"
+    );
+    live.window_closed(2);
+    assert_eq!(eval(&mut live, "w.closed"), "true");
+    // Only what another page opened can close itself, and knows of it.
+    eval(&mut live, "close()");
+    assert!(live.take_errands().is_empty());
+    assert_eq!(eval(&mut live, "opener"), "null");
+    let opened = Context {
+        opened: true,
+        ..context(&[])
+    };
+    let mut popup = LivePage::start(Page::load("", VIEWPORT), opened).unwrap();
+    eval(&mut popup, "opener.postMessage('done', '*'); close()");
+    assert!(matches!(
+        &popup.take_errands()[..],
+        [Errand::Say(None, _), Errand::Close(None)]
+    ));
+    // Links that ask for a window of their own get one.
+    live.key("Tab");
+    eval(&mut live, "a.click()");
+    let errands = live.take_errands();
+    assert_eq!(
+        errands,
+        [Errand::Open(None, "https://site.test/far".to_owned())]
+    );
+    assert_eq!(
+        eval(&mut live, "a.click(); location.href"),
+        "https://site.test/dir/page"
+    );
+    assert!(live.take_errands().is_empty() && live.take_navigation().is_none());
+}
+
+#[test]
+fn the_clipboard_is_used_after_clicks() {
+    use super::Errand;
+    let html = "<body style='margin:0'><input id=i value='hello world' style='display:block;width:100px;height:30px'><p id=p>text";
+    let mut live = open(html, &[]);
+    let copied = |live: &mut LivePage| {
+        let errands = live.take_errands().into_iter();
+        let texts = errands.map(|errand| match errand {
+            Errand::Copy(text) => text,
+            other => format!("{other:?}"),
+        });
+        texts.collect::<Vec<_>>()
+    };
+    eval(
+        &mut live,
+        "log = []; say = (p) => p.then((x) => log.push('ok ' + x), (e) => log.push(e.name))",
+    );
+    eval(
+        &mut live,
+        "say(navigator.clipboard.writeText('no')); say(navigator.clipboard.readText())",
+    );
+    live.settle(Duration::from_secs(2));
+    assert_eq!(
+        eval(&mut live, "log.splice(0).join()"),
+        "NotAllowedError,NotAllowedError"
+    );
+    assert!(copied(&mut live).is_empty());
+    live.click(10.0, 10.0);
+    eval(&mut live, "say(navigator.clipboard.writeText('one'))");
+    eval(
+        &mut live,
+        "say(navigator.clipboard.write([new ClipboardItem({ 'text/plain': Promise.resolve(new Blob(['two'])) })]))",
+    );
+    live.settle(Duration::from_secs(2));
+    assert_eq!(copied(&mut live), ["one", "two"]);
+    assert_eq!(
+        eval(&mut live, "log.splice(0).join()"),
+        "ok undefined,ok undefined"
+    );
+    eval(
+        &mut live,
+        "i.focus(); i.setSelectionRange(6, 11); done = document.execCommand('copy')",
+    );
+    assert_eq!(copied(&mut live), ["world"]);
+    eval(&mut live, "document.execCommand('cut')");
+    assert_eq!(
+        (copied(&mut live), eval(&mut live, "i.value")),
+        (vec!["world".to_owned()], "hello ".to_owned())
+    );
+    // Pages may say what is copied, and take what is pasted.
+    assert_eq!(live.copying(false), None);
+    eval(
+        &mut live,
+        "document.oncopy = null; document.addEventListener('copy', (e) => { e.clipboardData.setData('text/plain', 'mine'); e.preventDefault(); }); document.addEventListener('paste', (e) => { log.push(e.clipboardData.getData('text')); if (stop) e.preventDefault(); }); stop = false",
+    );
+    assert_eq!(live.copying(false).as_deref(), Some("mine"));
+    eval(&mut live, "document.execCommand('copy')");
+    assert_eq!(copied(&mut live), ["mine"]);
+    assert!(live.pasting("a"));
+    eval(&mut live, "stop = true");
+    assert!(!live.pasting("b"));
+    assert_eq!(eval(&mut live, "log.splice(0).join()"), "a,b");
+    eval(
+        &mut live,
+        "say(navigator.clipboard.readText()); say(navigator.clipboard.readText())",
+    );
+    assert_eq!(live.take_errands().len(), 2);
+    let first = eval(&mut live, "log.length");
+    assert_eq!(first, "0");
+    live.pasted(2, Some("secret".to_owned()));
+    live.pasted(3, None);
+    live.settle(Duration::from_secs(2));
+    assert_eq!(eval(&mut live, "log.join()"), "ok secret,NotAllowedError");
+}
+
+#[test]
+fn form_states_are_seen_as_they_change() {
+    let html = "<style>b { color: black } input:placeholder-shown + b, input:checked + b, fieldset:disabled b, label:has(:checked) b { color: red }
+        label:has(:disabled) { color: blue }</style>
+        <input id=a placeholder=x><b id=ab></b><input id=c type=checkbox><b id=cb></b>
+        <fieldset id=f><legend><button id=lb>l</button></legend><button id=fb>x</button><b id=fbb></b></fieldset>
+        <label id=l><input id=lc type=checkbox><b id=lcb></b></label><input id=ro readonly><input id=rq required>";
+    let mut live = open(html, &[]);
+    let mut check = |source: &str, expected: &str| {
+        assert_eq!(eval(&mut live, source), expected, "{source}");
+    };
+    check(
+        "col = (e) => getComputedStyle(e).color === 'rgb(255, 0, 0)'; [col(ab), col(cb), col(fbb), col(lcb)].join()",
+        "true,false,false,false",
+    );
+    check("a.value = 't'; col(ab)", "false");
+    check("a.value = ''; col(ab)", "true");
+    check(
+        "c.checked = true; col(cb) + ' ' + c.matches(':checked')",
+        "true true",
+    );
+    check("c.checked = false; col(cb)", "false");
+    check("lc.checked = true; col(lcb)", "true");
+    check(
+        "lc.disabled = true; getComputedStyle(l).color",
+        "rgb(0, 0, 255)",
+    );
+    check(
+        "f.disabled = true; [col(fbb), fb.matches(':disabled'), lb.matches(':disabled'), fb.matches(':enabled')].join()",
+        "true,true,false,false",
+    );
+    check("getComputedStyle(fb).color", "rgba(16, 16, 16, 0.3)");
+    check(
+        "f.disabled = false; [col(fbb), fb.matches(':disabled')].join()",
+        "false,false",
+    );
+    check(
+        "[ro.matches(':read-only'), a.matches(':read-write'), rq.matches(':required'), a.matches(':optional')].join()",
+        "true,true,true,true",
+    );
+    check(
+        "a.disabled = true; getComputedStyle(a).color + a.matches(':read-only')",
+        "rgb(84, 84, 84)true",
+    );
+    check(
+        "rq.outerHTML.includes('zz') || document.querySelector(':has(> legend)') === f",
+        "true",
+    );
+}
+
+#[test]
+fn databases_keep_what_is_put_in_them() {
+    let profile: Arc<crate::profile::Profile> = Arc::default();
+    let page_at = |url: &str| {
+        let mut page = Page::load("", VIEWPORT);
+        page.set_url(url);
+        let shared = Context {
+            profile: Arc::clone(&profile),
+            ..context(&[])
+        };
+        LivePage::start(page, shared).unwrap()
+    };
+    let mut live = page_at("https://site.test/dir/page");
+    let run = |live: &mut LivePage, script: &str| {
+        eval(
+            live,
+            &format!(
+                "done = undefined; ({script})().then((x) => done = x, (e) => done = 'failed ' + (e && (e.stack || e.name || e)))"
+            ),
+        );
+        let started = std::time::Instant::now();
+        while eval(live, "done === undefined") == "true"
+            && started.elapsed() < Duration::from_secs(8)
+        {
+            live.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        eval(
+            live,
+            "typeof done === 'string' ? done : JSON.stringify(done)",
+        )
+    };
+    let helpers = "async () => { window.ask = (request) => new Promise((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); }); window.ended = (tx) => new Promise((resolve, reject) => { tx.oncomplete = () => resolve('complete'); tx.onabort = () => reject(tx.error || 'aborted'); }); return 'ok'; }";
+    assert_eq!(run(&mut live, helpers), "ok");
+    let made = run(&mut live, "async () => {
+        const request = indexedDB.open('notes', 2); const steps = [];
+        request.onupgradeneeded = (e) => { steps.push(e.oldVersion + '>' + e.newVersion); const db = request.result;
+            const notes = db.createObjectStore('notes', { keyPath: 'id', autoIncrement: true }); notes.createIndex('byTag', 'tags', { multiEntry: true }); notes.createIndex('bySlug', 'slug', { unique: true });
+            db.createObjectStore('plain'); };
+        const db = await ask(request); window.db = db;
+        return steps.join() + ' ' + db.version + ' ' + [...db.objectStoreNames].join() + ' ' + db.transaction('notes').objectStore('notes').indexNames.contains('byTag');
+    }");
+    assert_eq!(made, "0>2 2 notes,plain true");
+    let filled = run(&mut live, "async () => {
+        const tx = db.transaction(['notes', 'plain'], 'readwrite'), notes = tx.objectStore('notes'), plain = tx.objectStore('plain');
+        const ids = [];
+        for (const [title, tags, slug] of [['First', ['a', 'b'], 'one'], ['Second', ['b'], 'two'], ['Third', [], 'three']]) ids.push(await ask(notes.add({ title, tags, slug, when: new Date(5), blob: new Blob(['hi'], { type: 'text/plain' }) })));
+        await ask(plain.put({ deep: [1, { x: new Map([[1, 2]]) }] }, ['k', 2]));
+        await ask(plain.put('text', 7)); await ask(plain.put('later', 'z')); await ask(plain.put('bytes', new Uint8Array([1, 2])));
+        const clash = await ask(notes.add({ title: 'Again', tags: [], slug: 'one' })).catch((e) => e.name);
+        return ids.join() + ' ' + clash + ' ' + await ended(tx).catch((e) => 'aborted ' + e.name);
+    }");
+    assert_eq!(filled, "1,2,3 ConstraintError aborted ConstraintError");
+    let again = run(&mut live, "async () => {
+        const tx = db.transaction(['notes', 'plain'], 'readwrite'), notes = tx.objectStore('notes'), plain = tx.objectStore('plain');
+        for (const [title, tags, slug] of [['First', ['a', 'b'], 'one'], ['Second', ['b'], 'two'], ['Third', [], 'three']]) await ask(notes.put({ title, tags, slug, when: new Date(5), blob: new Blob(['hi'], { type: 'text/plain' }) }));
+        await ask(plain.put({ deep: [1, { x: new Map([[1, 2]]) }] }, ['k', 2])); await ask(plain.put('text', 7)); await ask(plain.put('later', 'z')); await ask(plain.put('bytes', new Uint8Array([1, 2])));
+        return ended(tx);
+    }");
+    assert_eq!(again, "complete");
+    let read = run(&mut live, "async () => {
+        const tx = db.transaction(['notes', 'plain']), notes = tx.objectStore('notes'), plain = tx.objectStore('plain'), out = [];
+        const first = await ask(notes.get(1)); out.push(first.title, first.when instanceof Date, first.blob instanceof Blob && first.blob.size, await first.blob.text());
+        out.push((await ask(notes.index('byTag').getAll('b'))).map((n) => n.title).join('+'));
+        out.push(await ask(notes.index('byTag').count()), await ask(notes.index('bySlug').getKey('two')));
+        out.push((await ask(plain.getAllKeys())).map((k) => JSON.stringify(k instanceof ArrayBuffer ? [...new Uint8Array(k)] : k)).join(' '));
+        out.push((await ask(plain.get(['k', 2]))).deep[1].x.get(1));
+        out.push((await ask(notes.getAll(IDBKeyRange.bound(1, 3, true)))).map((n) => n.slug).join('+'));
+        const cursor = []; await new Promise((resolve) => { const r = notes.index('byTag').openCursor(null, 'prev'); r.onsuccess = () => { const c = r.result; if (!c) return resolve(); cursor.push(c.key + c.primaryKey); c.continue(); }; });
+        out.push(cursor.join(' '));
+        const unique = []; await new Promise((resolve) => { const r = notes.index('byTag').openKeyCursor(null, 'nextunique'); r.onsuccess = () => { const c = r.result; if (!c) return resolve(); unique.push(c.key); c.continue(); }; });
+        out.push(unique.join(''), indexedDB.cmp([1], 'a'), indexedDB.cmp(2, 10));
+        return out.join('|');
+    }");
+    assert_eq!(
+        read,
+        "First|true|2|hi|First+Second|3|2|7 \"z\" [1,2] [\"k\",2]|2|two+three|b2 b1 a1|ab|1|-1"
+    );
+    let changed = run(&mut live, "async () => {
+        const tx = db.transaction('notes', 'readwrite'), notes = tx.objectStore('notes'); const seen = [];
+        await new Promise((resolve) => { const r = notes.openCursor(); r.onsuccess = () => { const c = r.result; if (!c) return resolve(); seen.push(c.value.title); if (c.key === 2) c.update({ ...c.value, title: 'Changed' }); if (c.key === 3) c.delete(); c.continue(); }; });
+        await ended(tx); const after = await ask(db.transaction('notes').objectStore('notes').getAll());
+        const gone = db.transaction('notes', 'readwrite'); gone.objectStore('notes').clear(); gone.abort(); await ended(gone).catch(() => {});
+        return seen.join() + ' > ' + after.map((n) => n.title).join() + ' ' + await ask(db.transaction('notes').objectStore('notes').count());
+    }");
+    assert_eq!(changed, "First,Second,Third > First,Changed 2");
+    // Another page of the origin sees it, and asks this one to make way for a new version.
+    let mut other = page_at("https://site.test/other");
+    assert_eq!(run(&mut other, helpers), "ok");
+    eval(
+        &mut live,
+        "db.onversionchange = () => { db.close(); window.closedForOther = true; }",
+    );
+    let upgrade = "async () => {
+        const request = indexedDB.open('notes', 3); let blocked = false; request.onblocked = () => blocked = true;
+        request.onupgradeneeded = () => request.result.deleteObjectStore('plain');
+        const db = await ask(request); const titles = (await ask(db.transaction('notes').objectStore('notes').getAll())).map((n) => n.title);
+        return [db.version, [...db.objectStoreNames].join(), titles.join(), blocked, (await indexedDB.databases()).map((d) => d.name + d.version).join()].join(' ');
+    }";
+    eval(
+        &mut other,
+        &format!(
+            "done = undefined; ({upgrade})().then((x) => done = x, (e) => done = 'failed ' + e)"
+        ),
+    );
+    for _ in 0..400 {
+        live.turn();
+        other.turn();
+        if eval(&mut other, "done !== undefined") == "true" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let upgraded = eval(&mut other, "done");
+    assert_eq!(upgraded, "3 notes First,Changed true notes3");
+    assert_eq!(eval(&mut live, "window.closedForOther"), "true");
+    // Pages of other origins have their own.
+    let mut elsewhere = page_at("https://else.test/");
+    assert_eq!(
+        run(
+            &mut elsewhere,
+            "async () => (await indexedDB.databases()).length"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn pages_of_one_origin_reach_into_each_other() {
+    let files = [
+        (
+            "https://site.test/inner",
+            "<html><body><p id=p>inside</p><script>window.answer = 42; function shout(x) { return x.toUpperCase(); }</script>",
+        ),
+        ("https://else.test/x", "<html><body>elsewhere"),
+    ];
+    let html = "<body><iframe id=f src='/inner'></iframe><iframe id=g src='https://else.test/x'></iframe><iframe id=h sandbox='allow-scripts' src='/inner'></iframe>";
+    let mut live = open(html, &files);
+    let check = |live: &mut LivePage, source: &str, expected: &str| {
+        assert_eq!(eval(live, source), expected, "{source}");
+    };
+    check(
+        &mut live,
+        "[f.contentWindow.answer, f.contentDocument.getElementById('p').textContent, f.contentWindow.shout('hi')].join()",
+        "42,inside,HI",
+    );
+    check(
+        &mut live,
+        "f.contentDocument.body.append(f.contentDocument.createElement('i')); f.contentWindow.document.querySelectorAll('i').length",
+        "1",
+    );
+    check(
+        &mut live,
+        "f.contentWindow.parent === window && f.contentWindow.location.pathname",
+        "/inner",
+    );
+    check(
+        &mut live,
+        "[g.contentDocument, (() => { try { return g.contentWindow.document } catch (e) { return e.name } })()].join()",
+        ",SecurityError",
+    );
+    check(
+        &mut live,
+        "(() => { try { return h.contentWindow.answer } catch (e) { return e.name } })()",
+        "SecurityError",
+    );
+    // From inside, the page around it is reached the same way.
+    check(
+        &mut live,
+        "window.outer = 'me'; f.contentWindow.eval('parent.outer + top.document.querySelectorAll(\"iframe\").length')",
+        "me3",
+    );
+}
+
+/// Answers what pages ask as a person might, and notes what they asked.
+struct Answers {
+    files: Vec<std::path::PathBuf>,
+    asked: std::cell::RefCell<Vec<String>>,
+}
+
+impl super::Asker for Answers {
+    fn shows(&self, _: u64) -> bool {
+        true
+    }
+    fn alert(&self, site: &str, text: &str) {
+        self.asked.borrow_mut().push(format!("alert {site} {text}"));
+    }
+    fn confirm(&self, _: &str, text: &str) -> bool {
+        self.asked.borrow_mut().push(format!("confirm {text}"));
+        text.contains("yes")
+    }
+    fn prompt(&self, _: &str, text: &str, default: &str) -> Option<String> {
+        self.asked.borrow_mut().push(format!("prompt {text}"));
+        Some(format!("{default}!"))
+    }
+    fn files(&self, accept: &[String], many: bool, _: bool) -> Vec<std::path::PathBuf> {
+        self.asked
+            .borrow_mut()
+            .push(format!("files {} {many}", accept.join("+")));
+        self.files.clone()
+    }
+    fn choose(&self, entries: &[(String, bool)], current: Option<usize>) -> Option<usize> {
+        let usable: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.1)
+            .map(|e| e.0.as_str())
+            .collect();
+        self.asked
+            .borrow_mut()
+            .push(format!("choose {} {current:?}", usable.join("+")));
+        Some(entries.len() - 1)
+    }
+    fn date(&self, kind: &str, value: &str) -> Option<String> {
+        self.asked.borrow_mut().push(format!("date {kind} {value}"));
+        Some("2027-01-02".to_owned())
+    }
+    fn color(&self, value: &str) -> Option<String> {
+        self.asked.borrow_mut().push(format!("color {value}"));
+        Some("#123456".to_owned())
+    }
+}
+
+#[test]
+fn pages_ask_people_and_save_files() {
+    use super::{Errand, Saving};
+    let folder = std::env::temp_dir().join(format!("wavelength-{}-chosen", std::process::id()));
+    let _ = std::fs::create_dir_all(&folder);
+    let (first, second) = (folder.join("cv.pdf"), folder.join("notes.txt"));
+    std::fs::write(&first, b"%PDF-1.4 tiny").unwrap();
+    std::fs::write(&second, "hello file").unwrap();
+    let answers = Rc::new(Answers {
+        files: vec![first, second],
+        asked: std::cell::RefCell::default(),
+    });
+    let html = "<body style='margin:0'><input id=f type=file multiple accept='.pdf,text/plain' style='display:block;width:200px;height:20px'>
+        <select id=s style='display:block;width:100px;height:20px'><option>a<option disabled>b<option>c</select>
+        <input id=d type=date style='display:block;width:100px;height:20px'><input id=c type=color style='display:block'>
+        <a id=a download='report.csv' href='#'>save</a>";
+    let mut page = Page::load(html, VIEWPORT);
+    page.set_url("https://site.test/");
+    let context = Context {
+        asker: Some(Rc::clone(&answers) as Rc<dyn super::Asker>),
+        ..context(&[])
+    };
+    let mut live = LivePage::start(page, context).unwrap();
+    live.settle(Duration::from_secs(4));
+    // Nothing is asked without a click.
+    assert_eq!(
+        eval(&mut live, "try { f.showPicker() } catch (e) { e.name }"),
+        "NotAllowedError"
+    );
+    eval(
+        &mut live,
+        "log = []; f.onchange = () => log.push('change ' + f.files.length); f.oninput = () => log.push('input')",
+    );
+    live.click(10.0, 10.0);
+    live.settle(Duration::from_secs(2));
+    assert_eq!(eval(&mut live, "log.join()"), "input,change 2");
+    let read = "(async () => { const [a, b] = f.files; window.read = [a.name, a.type, a.size, b.name, b.type, await b.text(), f.value, new FormData().constructor.name].join('|'); })().catch((e) => window.read = String(e))";
+    eval(&mut live, read);
+    live.settle(Duration::from_secs(2));
+    assert_eq!(
+        eval(&mut live, "read"),
+        "cv.pdf|application/pdf|13|notes.txt|text/plain|hello file|C:\\fakepath\\cv.pdf|FormData"
+    );
+    live.click(10.0, 30.0);
+    assert_eq!(eval(&mut live, "s.value + s.selectedIndex"), "c2");
+    live.click(10.0, 50.0);
+    live.click(10.0, 75.0);
+    assert_eq!(
+        eval(&mut live, "d.value + ' ' + c.value"),
+        "2027-01-02 #123456"
+    );
+    eval(
+        &mut live,
+        "ok = confirm('say yes'); no = confirm('nope'); typed = prompt('name?', 'Ada'); alert('hi')",
+    );
+    assert_eq!(eval(&mut live, "[ok, no, typed].join()"), "true,false,Ada!");
+    // A page that asks again and again is answered for, as if each were closed at once.
+    eval(
+        &mut live,
+        "for (let i = 0; i < 6; i++) last = confirm('yes ' + i)",
+    );
+    assert_eq!(eval(&mut live, "last"), "false");
+    let asked = answers.asked.borrow().clone();
+    assert_eq!(
+        asked[..6],
+        [
+            "files .pdf+text/plain true",
+            "choose a+c Some(0)",
+            "date date ",
+            "color #000000",
+            "confirm say yes",
+            "confirm nope",
+        ]
+    );
+    assert!(
+        asked
+            .iter()
+            .filter(|a| a.starts_with("confirm yes"))
+            .count()
+            < 6
+    );
+    assert!(asked.contains(&"alert https://site.test hi".to_owned()));
+    // Links that ask to be saved hand what they lead to over.
+    eval(
+        &mut live,
+        "a.href = URL.createObjectURL(new Blob(['x,y'])); a.click()",
+    );
+    let saved = live.take_errands();
+    assert_eq!(
+        saved,
+        [Errand::Save(
+            "report.csv".to_owned(),
+            Saving::Bytes(b"x,y".to_vec())
+        )]
+    );
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn scripts_scroll_boxes_and_hear_of_it() {
+    let html = "<body style='margin:0'><div id=s style='height:100px;overflow:auto'><p style='height:300px;margin:0'>a</p><p id=end style='height:50px;margin:0'>b</p></div>";
+    let mut live = open(html, &[]);
+    eval(&mut live, "heard = 0; s.onscroll = () => heard++");
+    assert_eq!(
+        eval(
+            &mut live,
+            "[s.scrollTop, s.scrollHeight, s.clientHeight].join()"
+        ),
+        "0,350,100"
+    );
+    // A chat shows its newest message this way.
+    assert_eq!(
+        eval(&mut live, "s.scrollTop = s.scrollHeight; s.scrollTop"),
+        "250"
+    );
+    live.settle(Duration::from_millis(200));
+    assert_eq!(eval(&mut live, "heard"), "1");
+    eval(
+        &mut live,
+        "s.scrollTop = 0; end.scrollIntoView({ block: 'end' })",
+    );
+    assert_eq!(eval(&mut live, "s.scrollTop"), "250");
+    assert_eq!(
+        eval(&mut live, "Math.round(end.getBoundingClientRect().bottom)"),
+        "100"
+    );
+    // The wheel scrolls it too.
+    eval(&mut live, "s.scrollTop = 0");
+    assert!(live.scroll_inside(10.0, 50.0, 40.0));
+    assert_eq!(eval(&mut live, "s.scrollTop"), "40");
+}
+
+#[test]
+fn clicks_focus_without_a_ring() {
+    let html = "<style>a { display: block; height: 30px } a:focus-visible { outline: 2px solid red }</style><body style='margin:0'><a id=l href='#x' tabindex=0>link</a>";
+    let mut view = crate::view::View::of(open(html, &[]));
+    view.press(10.0, 10.0, 1, false);
+    view.release(10.0, 10.0, 1);
+    let Some(live) = view.live_page() else {
+        panic!("not live");
+    };
+    let state =
+        "[document.activeElement === l, l.matches(':focus'), l.matches(':focus-visible')].join()";
+    assert_eq!(eval(live, state), "true,true,false");
 }

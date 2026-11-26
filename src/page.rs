@@ -10,20 +10,27 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::dom::{Document, NodeId};
+use crate::dom::{Document, Entered, NodeData, NodeId, States};
+use crate::edit::{self, Edit, Selection, Step, UndoStack};
 use crate::engine::canvas::{Bitmap, Picture};
 use crate::engine::cascade::{StyleEngine, StyleTree};
+use crate::engine::field::{self, Field, is_text_field, shown_value};
 use crate::engine::layout::replaced::{chosen_option, menu_options};
 use crate::engine::layout::{self, BoxFragment, Layout, Rect};
+use crate::engine::marking::{self, TextPoint};
 use crate::engine::media::Media;
 use crate::engine::paint;
 use crate::engine::raster::Path;
+use crate::engine::style::Pointer;
 use crate::engine::style::{self, ComputedStyle};
-use crate::engine::text::{FontContext, FontFace, FontMetrics, WebFont, parse_font_face};
+use crate::engine::text::{
+    FontContext, FontFace, FontFiles, FontMetrics, FontSource, parse_font_face, read_font,
+};
 use crate::error::{Error, Result};
 use crate::image::Image;
 use crate::profile::Profile;
 use crate::sfnt::PathCommand;
+use crate::units::Lu;
 use crate::{css, html, net, url};
 
 /// The size of the window a page is laid out for, in CSS pixels.
@@ -59,9 +66,30 @@ pub struct Page {
     /// Text typed into form fields.
     values: HashMap<NodeId, String>,
     focused: Option<NodeId>,
+    /// What is selected of the page's text: where that started, and where it goes to.
+    marked: Option<(TextPoint, TextPoint)>,
+    /// What `iframe` elements show.
+    frames: HashMap<NodeId, Rc<dyn paint::Framed>>,
+    /// What was typed into fields, to take back.
+    histories: HashMap<NodeId, UndoStack>,
+    /// The cursor and the scroll position of fields.
+    fields: HashMap<NodeId, Field>,
+    /// Whether the cursor of a focused field is on or off, if there is to be one.
+    caret: Option<bool>,
+    /// How many times the page has come to look different without changing: pictures moving
+    /// on and the cursor blinking.
+    shown: u64,
+    /// Whether the page draws the same wherever it is scrolled to, as of a revision.
+    still_scroll: std::cell::Cell<Option<(u64, bool)>>,
+    /// Whether people last used the keyboard rather than the mouse.
+    by_keyboard: bool,
+    /// When the cursor last moved, or `None` if that is now.
+    caret_moved: Option<f64>,
     fonts: Rc<FontContext>,
-    /// The web fonts loaded so far, kept so that more can be added.
-    web_fonts: Vec<WebFont>,
+    /// The web fonts stylesheets and scripts name, and the files of those that have arrived.
+    faces: Vec<FontFace>,
+    script_faces: Vec<(u32, FontFace)>,
+    font_files: FontFiles,
     /// The parsed stylesheets, kept until one of them or the viewport changes.
     engine: Rc<StyleEngine>,
     /// The size of each query container in the last layout.
@@ -71,6 +99,8 @@ pub struct Page {
     flow: Option<BoxFragment>,
     /// The fragment tree as it rests with the page scrolled to the top.
     fragments: Option<BoxFragment>,
+    /// How far each box that scrolls by itself is scrolled down.
+    scrolls: HashMap<NodeId, f32>,
     revision: u64,
     canvases: HashMap<NodeId, Bitmap>,
     paint_cache: Rc<paint::Cache>,
@@ -85,7 +115,6 @@ impl Page {
             viewport,
             HashMap::new(),
             HashMap::new(),
-            &[],
         )
     }
 
@@ -102,30 +131,12 @@ impl Page {
         let document = html::parse(html);
         let mut stylesheets = HashMap::new();
         let mut images = HashMap::new();
-        let mut web_fonts = Vec::new();
-        let mut load_fonts =
-            |css: &str, base: &str, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>| {
-                for face in font_faces(css, base) {
-                    if let Some(data) = loader(&face.url) {
-                        web_fonts.push(face.loaded(data));
-                    }
-                }
-            };
-        for id in document.ids() {
-            if document
-                .element(id)
-                .is_some_and(|element| element.name == "style")
-            {
-                load_fonts(&document.text_content(id), base_url, loader);
-            }
-        }
         for (id, is_stylesheet, resource) in resource_references(&document, base_url, viewport) {
             let Some(bytes) = url::data(&resource).or_else(|| loader(&resource)) else {
                 continue;
             };
             if is_stylesheet {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                load_fonts(&text, &resource, loader);
                 stylesheets.insert(id, css::absolute_urls(&text, &resource));
             } else if let Some(picture) = Media::decode(&bytes) {
                 images.insert(id, Rc::new(picture));
@@ -137,8 +148,9 @@ impl Page {
             viewport,
             stylesheets,
             images,
-            &web_fonts,
         );
+        page.take_imports(loader);
+        page.take_fonts(loader);
         page.take_pictures(loader);
         page
     }
@@ -169,7 +181,7 @@ impl Page {
             .into_iter()
             .filter(|address| !self.pictures.contains_key(address))
             .filter_map(|address| {
-                let absolute = match &self.base_url {
+                let absolute = match &self.base() {
                     Some(base) => url::resolve(base, &address)?,
                     None => address.to_string(),
                 };
@@ -220,7 +232,7 @@ impl Page {
     /// `target` is an `http`, `https` or `file` URL. Resources are fetched in parallel.
     pub fn fetch(target: &str, viewport: Viewport) -> Result<Self> {
         let response = net::fetch(target)?;
-        Ok(Self::from_response(&response, viewport, None))
+        Self::from_response(&response, viewport, None)
     }
 
     /// Opens a document that has been loaded, fetching what it needs.
@@ -228,14 +240,19 @@ impl Page {
         response: &net::Response,
         viewport: Viewport,
         profile: Option<&Profile>,
-    ) -> Self {
-        let html = response.text();
+    ) -> Result<Self> {
+        let html = response.document().ok_or_else(|| {
+            let kind = &response.content_type;
+            let kind = if kind.is_empty() { "a file" } else { kind };
+            Error::Network(format!("{}: {kind} cannot be shown", response.url))
+        })?;
         let mut fetched = HashMap::new();
         Self::fetch_resources(&html, &response.url, viewport, &mut fetched, profile);
         let mut loader = |resource: &str| fetched.get(resource).cloned().flatten();
         let mut page = Self::open(&html, &response.url, viewport, &mut loader);
+        page.fetch_fonts(&mut fetched, profile);
         page.fetch_pictures(&mut fetched, profile);
-        page
+        Ok(page)
     }
 
     /// Fetches everything a page needs that `fetched` does not hold yet, with the cookies of
@@ -257,55 +274,33 @@ impl Page {
         };
         let resources = Self::resource_urls(html, base_url, viewport);
         fetch_missing(&resources, fetched);
+    }
 
-        // Fonts are only known once the stylesheets that name them have arrived.
-        let mut fonts: Vec<String> = Vec::new();
-        for url in &resources {
-            if let Some(Some(body)) = fetched.get(url)
-                && !body.contains(&0)
-            {
-                fonts.extend(Self::font_urls(&String::from_utf8_lossy(body), url));
-            }
-        }
-        let document = html::parse(html);
-        for id in document.ids() {
-            if document.element(id).is_some_and(|e| e.name == "style") {
-                fonts.extend(Self::font_urls(&document.text_content(id), base_url));
-            }
-        }
-        fonts.sort();
-        fonts.dedup();
-        fetch_missing(&fonts, fetched);
+    /// What relative addresses resolve against, if there is anything.
+    pub fn base(&self) -> Option<String> {
+        let address = self.base_url.as_deref()?;
+        Some(document_base(&self.document, address))
     }
 
     /// Sets the address relative references resolve against, as `history.pushState` does.
     pub fn set_url(&mut self, url: &str) {
         self.base_url = Some(url.to_owned());
+        self.document.set_address(Some(url.to_owned()));
     }
 
-    /// The fonts a stylesheet asks for, as absolute URLs.
-    pub fn font_urls(css: &str, base: &str) -> Vec<String> {
-        font_faces(css, base)
-            .into_iter()
-            .map(|face| face.url)
-            .collect()
-    }
-
-    /// Gives a `link` element its stylesheet, with any fonts it uses. `base` is the stylesheet's address.
-    pub fn add_stylesheet(
-        &mut self,
-        link: NodeId,
-        css: &str,
-        base: &str,
-        loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
-    ) {
-        for face in font_faces(css, base) {
-            if let Some(data) = loader(&face.url) {
-                self.web_fonts.push(face.loaded(data));
+    /// The text a `style` or `link` element's stylesheet came with.
+    pub fn sheet_text(&self, node: NodeId) -> Option<String> {
+        match self.stylesheets.get(&node) {
+            Some(text) => Some(text.clone()),
+            None => {
+                let style = self.document.element(node)?.name == "style";
+                style.then(|| self.document.text_content(node))
             }
         }
-        self.fonts = Rc::new(FontContext::new(&self.web_fonts));
-        self.paint_cache = Rc::default();
+    }
+
+    /// Gives a `link` element its stylesheet. `base` is the stylesheet's address.
+    pub fn add_stylesheet(&mut self, link: NodeId, css: &str, base: &str) {
         self.stylesheets.insert(link, css::absolute_urls(css, base));
         self.document.take_changes();
         self.restyle();
@@ -324,6 +319,17 @@ impl Page {
             }
             None => false,
         }
+    }
+
+    /// Puts a picture into an `img` element, or takes it out.
+    pub fn set_picture(&mut self, node: NodeId, picture: Option<Image>) {
+        self.update();
+        match picture {
+            Some(picture) => self.images.insert(node, Rc::new(Media::raster(picture))),
+            None => self.images.remove(&node),
+        };
+        self.relayout();
+        self.revision += 1;
     }
 
     /// Draws on the bitmap of a `canvas` element, which is made when it is first needed.
@@ -401,6 +407,81 @@ impl Page {
         image_source(&self.document, node, self.viewport).filter(|address| !address.is_empty())
     }
 
+    /// Turns what is meant for browsers without scripts into mere text.
+    pub fn drop_noscript(&mut self) {
+        let found: Vec<NodeId> = self
+            .document
+            .ids()
+            .filter(|&id| {
+                self.document
+                    .element(id)
+                    .is_some_and(|element| element.name == "noscript")
+            })
+            .collect();
+        for id in found {
+            let text = self.document.inner_html(id);
+            self.document.remove_children(id);
+            if !text.is_empty() {
+                self.document.append(id, NodeData::Text(text));
+            }
+        }
+        self.update();
+    }
+
+    /// Moves pictures on to what is to be seen at a time, in milliseconds. Returns whether the
+    /// page looks different then.
+    pub fn animate(&mut self, now: f64) -> bool {
+        const BLINK: f64 = 530.0;
+        let pictures = self.pictures.values().flatten().chain(self.images.values());
+        let moved = pictures.fold(false, |changed, media| media.animate(now) | changed);
+        let typing = self.focused.is_some_and(|field| self.is_text_field(field));
+        let since = *self.caret_moved.get_or_insert(now);
+        let on = (((now - since) / BLINK) as u64).is_multiple_of(2);
+        let blinked = self.caret.is_some_and(|before| before != on) && typing;
+        if self.caret.is_some() {
+            self.caret = Some(on);
+        }
+        self.shown += u64::from(moved | blinked);
+        moved | blinked
+    }
+
+    /// What the page looks like as of now: when it is the same, it draws the same.
+    pub fn appearance(&self) -> (u64, u64) {
+        (self.revision, self.shown)
+    }
+
+    /// Whether every box moves with the page as it scrolls, with none fixed to the window or
+    /// stuck to an edge, so that a part of it, once drawn, can be shown again further along.
+    pub fn scrolls_rigidly(&self) -> bool {
+        if let Some((revision, rigid)) = self.still_scroll.get()
+            && revision == self.revision
+        {
+            return rigid;
+        }
+        fn rigid(frag: &BoxFragment) -> bool {
+            use crate::engine::style::Position;
+            !matches!(frag.style.position, Position::Fixed | Position::Sticky)
+                && frag.children.iter().all(|child| match child {
+                    layout::Fragment::Box(child) => rigid(child),
+                    layout::Fragment::Text(_) => true,
+                })
+        }
+        let answer = self.flow.as_ref().is_some_and(rigid);
+        self.still_scroll.set(Some((self.revision, answer)));
+        answer
+    }
+
+    /// Paints a band of the page from `top` down, `height` tall, `scale` times as large. Only
+    /// pages that scroll rigidly look the same in bands as they do whole.
+    pub fn render_band(&self, top: f32, height: u32, scale: u32) -> Image {
+        self.paint(height, top, scale)
+    }
+
+    /// Shows a cursor in the field that has focus.
+    pub fn show_caret(&mut self) {
+        self.caret = Some(true);
+    }
+
     /// The natural size of a loaded picture.
     pub fn image_size(&self, node: NodeId) -> Option<(u32, u32)> {
         let (width, height) = self.images.get(&node)?.size();
@@ -427,9 +508,10 @@ impl Page {
         viewport: Viewport,
         stylesheets: HashMap<NodeId, String>,
         images: HashMap<NodeId, Rc<Media>>,
-        web_fonts: &[WebFont],
     ) -> Self {
         let size = (viewport.width as f32, viewport.height as f32);
+        let mut document = document;
+        document.set_address(base_url.clone());
         let engine = Rc::new(StyleEngine::new(&document, &stylesheets, size));
         let mut page = Self {
             engine,
@@ -442,15 +524,28 @@ impl Page {
             stylesheets,
             values: HashMap::new(),
             focused: None,
-            fonts: Rc::new(FontContext::new(web_fonts)),
-            web_fonts: web_fonts.to_vec(),
+            marked: None,
+            frames: HashMap::new(),
+            histories: HashMap::new(),
+            fields: HashMap::new(),
+            caret: None,
+            shown: 0,
+            still_scroll: std::cell::Cell::new(None),
+            by_keyboard: true,
+            caret_moved: None,
+            fonts: Rc::new(FontContext::new(&[], &FontFiles::new())),
+            faces: Vec::new(),
+            script_faces: Vec::new(),
+            font_files: FontFiles::new(),
             tree: StyleTree::default(),
             flow: None,
             fragments: None,
+            scrolls: HashMap::new(),
             revision: 0,
             canvases: HashMap::new(),
             paint_cache: Rc::default(),
         };
+        page.read_faces();
         page.restyle_all();
         page
     }
@@ -460,7 +555,206 @@ impl Page {
         let size = (self.viewport.width as f32, self.viewport.height as f32);
         self.engine = Rc::new(StyleEngine::new(&self.document, &self.stylesheets, size));
         self.containers.clear();
+        self.read_faces();
         self.restyle_all();
+    }
+
+    /// Takes the web fonts stylesheets and scripts name. Returns whether they are others than
+    /// before.
+    fn read_faces(&mut self) -> bool {
+        let base = self.base();
+        let absolute = |place: &mut FontSource| {
+            if let (FontSource::Url(address), Some(base)) = (place, &base)
+                && let Some(resolved) = url::resolve(base, address)
+            {
+                *address = resolved;
+            }
+        };
+        let rules = self.engine.font_faces().iter();
+        let mut faces: Vec<FontFace> = rules.filter_map(|rule| parse_font_face(rule)).collect();
+        faces
+            .iter_mut()
+            .flat_map(|face| &mut face.sources)
+            .for_each(absolute);
+        faces.extend(self.script_faces.iter().map(|(_, face)| face.clone()));
+        if faces == self.faces {
+            return false;
+        }
+        self.faces = faces;
+        self.use_fonts();
+        true
+    }
+
+    fn use_fonts(&mut self) {
+        self.fonts = Rc::new(FontContext::new(&self.faces, &self.font_files));
+        self.paint_cache = Rc::default();
+    }
+
+    /// The addresses of the fonts the page's text asks for that it has not been given.
+    pub fn wanted_fonts(&self) -> Vec<String> {
+        self.fonts.wanted()
+    }
+
+    /// Gives the page fonts its text asked for, or says that there are none.
+    pub fn add_fonts(&mut self, fonts: Vec<(String, Option<Vec<u8>>)>) {
+        if fonts.is_empty() {
+            return;
+        }
+        for (address, data) in fonts {
+            let file = data.and_then(|data| read_font(&data));
+            self.font_files.insert(address, file);
+        }
+        self.use_fonts();
+        self.restyle_all();
+        self.revision += 1;
+    }
+
+    /// Gives the page the fonts its text asks for, as far as `loader` has them.
+    fn take_fonts(&mut self, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>) {
+        // One that cannot be read makes way for the next, which then has to be asked for.
+        const ROUNDS: usize = 6;
+        for _ in 0..ROUNDS {
+            let found: Vec<_> = self
+                .wanted_fonts()
+                .into_iter()
+                .filter_map(|address| {
+                    let data = url::data(&address).or_else(|| loader(&address))?;
+                    Some((address, Some(data)))
+                })
+                .collect();
+            if found.is_empty() {
+                return;
+            }
+            self.add_fonts(found);
+        }
+    }
+
+    /// The addresses of the stylesheets others import that the page has not been given.
+    pub fn wanted_imports(&self) -> Vec<String> {
+        self.engine.wanted_imports().to_vec()
+    }
+
+    /// Gives the page a stylesheet that others import. An empty one stands for none.
+    pub fn add_import(&mut self, address: &str, css: &str, base: &str) {
+        self.document
+            .add_import(address, css::absolute_urls(css, base));
+        self.update();
+    }
+
+    fn take_imports(&mut self, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>) {
+        const ROUNDS: usize = 8;
+        for _ in 0..ROUNDS {
+            let mut arrived = false;
+            for address in self.wanted_imports() {
+                if let Some(bytes) = url::data(&address).or_else(|| loader(&address)) {
+                    let css = css::absolute_urls(&String::from_utf8_lossy(&bytes), &address);
+                    self.document.add_import(&address, css);
+                    arrived = true;
+                }
+            }
+            if !arrived {
+                return;
+            }
+            self.update();
+        }
+    }
+
+    /// Fetches the stylesheets that others import, and the fonts the page's text asks for.
+    pub fn fetch_fonts(
+        &mut self,
+        fetched: &mut HashMap<String, Option<Vec<u8>>>,
+        profile: Option<&Profile>,
+    ) {
+        const ROUNDS: usize = 8;
+        let mut fetch = |page: &Self, wanted: &[String]| {
+            let missing: Vec<String> = wanted
+                .iter()
+                .filter(|address| !address.starts_with("data:"))
+                .filter(|address| !fetched.contains_key(*address))
+                .cloned()
+                .collect();
+            fetched.extend(net::fetch_all_for(
+                &missing,
+                profile,
+                page.base_url.as_deref(),
+            ));
+            let get = |address: &String| {
+                url::data(address).or_else(|| fetched.get(address).cloned().flatten())
+            };
+            wanted
+                .iter()
+                .map(|address| (address.clone(), get(address)))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..ROUNDS {
+            let wanted = self.wanted_imports();
+            if wanted.is_empty() {
+                break;
+            }
+            for (address, data) in fetch(self, &wanted) {
+                let css = String::from_utf8_lossy(&data.unwrap_or_default()).into_owned();
+                let css = css::absolute_urls(&css, &address);
+                self.document.add_import(&address, css);
+            }
+            self.update();
+        }
+        for _ in 0..ROUNDS {
+            let wanted = self.wanted_fonts();
+            if wanted.is_empty() {
+                break;
+            }
+            let found = fetch(self, &wanted);
+            self.add_fonts(found);
+        }
+    }
+
+    /// Adds a font a script made, with its bytes. Returns whether they can be read.
+    pub fn add_script_font(&mut self, id: u32, declarations: &str, data: &[u8]) -> bool {
+        let address = format!("wavelength:font-{id}");
+        let css = format!("{declarations};src:url({address})");
+        let face = parse_font_face(&css::parse_declarations(&css));
+        let file = read_font(data);
+        let known = file.is_some();
+        if let Some(face) = face.filter(|_| known) {
+            self.font_files.insert(address, file);
+            self.script_faces.retain(|(other, _)| *other != id);
+            self.script_faces.push((id, face));
+            self.faces_changed();
+        }
+        known
+    }
+
+    /// Takes away a font a script added.
+    pub fn remove_script_font(&mut self, id: u32) {
+        self.script_faces.retain(|(other, _)| *other != id);
+        self.faces_changed();
+    }
+
+    fn faces_changed(&mut self) {
+        self.update();
+        if self.read_faces() {
+            self.restyle_all();
+            self.revision += 1;
+        }
+    }
+
+    /// The web fonts stylesheets name, with whether each has arrived.
+    pub fn faces(&self) -> impl Iterator<Item = (&FontFace, bool)> {
+        let own = self.faces.len() - self.script_faces.len();
+        self.faces[..own].iter().map(|face| {
+            let arrived = face.sources.iter().any(|place| match place {
+                FontSource::Local(_) => false,
+                FontSource::Url(address) => matches!(self.font_files.get(address), Some(Some(_))),
+            });
+            (face, arrived)
+        })
+    }
+
+    /// Asks for the fonts text in a style would be set in. Returns whether they are all here.
+    pub fn want_fonts(&self, style: &str, text: &str) -> bool {
+        let style = self.engine.style_for(style);
+        self.fonts.want(&style, text);
+        self.fonts.has(&style, text)
     }
 
     /// Computes every style and lays the page out. Container queries need sizes from
@@ -564,10 +858,21 @@ impl Page {
             &self.values,
         );
         self.flow = layout.run();
+        // Boxes that hold less than before cannot stay scrolled past their end.
+        if let Some(flow) = &self.flow {
+            self.scrolls
+                .retain(|&node, top| match layout::scroll_room(flow, node) {
+                    Some((client, total)) => {
+                        *top = top.min((total - client).max(0.0));
+                        true
+                    }
+                    None => false,
+                });
+        }
         self.fragments = self
             .flow
             .as_ref()
-            .map(|flow| layout::place(flow, self.viewport.height, 0.0));
+            .map(|flow| layout::place(flow, self.viewport.height, 0.0, &self.scrolls));
         layout.containers.take()
     }
 
@@ -654,6 +959,12 @@ impl Page {
         self.paint(content.max(self.viewport.height as i32) as u32, 0.0, scale)
     }
 
+    /// The page as it is shown inside another, on a clear ground.
+    #[cfg(feature = "js")]
+    pub(crate) fn render_within(&self, scroll_y: f32, scale: u32) -> Image {
+        self.paint_on(self.viewport.height, scroll_y, scale, true)
+    }
+
     /// The page on a clear ground, as a drawing that is part of another page.
     pub(crate) fn render_clear(&self) -> Image {
         self.paint_on(self.viewport.height, 0.0, 1, true)
@@ -666,7 +977,12 @@ impl Page {
     fn paint_on(&self, height: u32, scroll_y: f32, scale: u32, clear: bool) -> Image {
         // Sticky and fixed boxes move with the scroll position, so they are placed for it.
         let placed = match (&self.flow, scroll_y != 0.0) {
-            (Some(flow), true) => Some(layout::place(flow, self.viewport.height, scroll_y)),
+            (Some(flow), true) => Some(layout::place(
+                flow,
+                self.viewport.height,
+                scroll_y,
+                &self.scrolls,
+            )),
             _ => None,
         };
         let scene = paint::Scene {
@@ -675,6 +991,10 @@ impl Page {
             fonts: &self.fonts,
             images: &self.images,
             values: &self.values,
+            fields: &self.fields,
+            frames: &self.frames,
+            marked: self.marked_ranges(),
+            typing: self.caret.and_then(|on| Some((self.focused?, on))),
             pictures: &self.pictures,
             canvases: &self.canvases,
             root: placed.as_ref().or(self.fragments.as_ref()),
@@ -704,7 +1024,47 @@ impl Page {
         if scroll_y == 0.0 {
             return self.bounds(node);
         }
-        layout::place(self.flow.as_ref()?, self.viewport.height, scroll_y).bounds(node)
+        layout::place(
+            self.flow.as_ref()?,
+            self.viewport.height,
+            scroll_y,
+            &self.scrolls,
+        )
+        .bounds(node)
+    }
+
+    /// The content box of an element in page coordinates, with the page scrolled down by
+    /// `scroll_y`.
+    pub fn content_box(&self, node: NodeId, scroll_y: f32) -> Option<Rect> {
+        if scroll_y == 0.0 {
+            return self.fragments.as_ref()?.content_box(node);
+        }
+        layout::place(
+            self.flow.as_ref()?,
+            self.viewport.height,
+            scroll_y,
+            &self.scrolls,
+        )
+        .content_box(node)
+    }
+
+    /// Sets what an `iframe` element shows.
+    pub fn set_frame(&mut self, node: NodeId, shown: Option<Rc<dyn paint::Framed>>) {
+        match shown {
+            Some(shown) => self.frames.insert(node, shown),
+            None => self.frames.remove(&node),
+        };
+        self.revision += 1;
+    }
+
+    /// Notes that something in the page that is drawn looks different.
+    pub fn touch(&mut self) {
+        self.revision += 1;
+    }
+
+    /// Whether cursors are shown in fields.
+    pub fn shows_caret(&self) -> bool {
+        self.caret.is_some()
     }
 
     /// The text of the document body.
@@ -715,6 +1075,57 @@ impl Page {
             .unwrap_or_default()
     }
 
+    /// How far a box is scrolled down, how tall it shows and how tall what is in it is, if it
+    /// clips what is in it.
+    pub fn element_scroll(&mut self, node: NodeId) -> Option<(f32, f32, f32)> {
+        self.update();
+        let (client, total) = layout::scroll_room(self.flow.as_ref()?, node)?;
+        let top = self.scrolls.get(&node).copied().unwrap_or(0.0);
+        Some((top, client, total))
+    }
+
+    /// Scrolls a box down to `top`, as far as it goes. Returns where it is.
+    pub fn scroll_element(&mut self, node: NodeId, top: f32) -> f32 {
+        let Some((now, client, total)) = self.element_scroll(node) else {
+            return 0.0;
+        };
+        let top = top.clamp(0.0, (total - client).max(0.0)).round();
+        if top != now {
+            match top == 0.0 {
+                true => self.scrolls.remove(&node),
+                false => self.scrolls.insert(node, top),
+            };
+            let flow = self.flow.as_ref();
+            let height = self.viewport.height;
+            self.fragments = flow.map(|flow| layout::place(flow, height, 0.0, &self.scrolls));
+            self.revision += 1;
+        }
+        top
+    }
+
+    /// Scrolls the innermost box at a point of the viewport that scrolls by itself and still can
+    /// go that way, as a mouse wheel does. Returns that box.
+    pub fn scroll_inside(&mut self, x: f32, y: f32, scroll_y: f32, delta: f32) -> Option<NodeId> {
+        self.update();
+        let mut node = self.hit_test_at(x, y, scroll_y)?;
+        loop {
+            let named = self.document.element(node).map(|e| e.name.as_str());
+            let scrolls = matches!(
+                self.style(node).overflow_y,
+                style::Overflow::Auto | style::Overflow::Scroll
+            );
+            // Those of the root and body scroll the page itself.
+            if scrolls
+                && !matches!(named, None | Some("html" | "body"))
+                && let Some((now, _, _)) = self.element_scroll(node)
+                && self.scroll_element(node, now + delta) != now
+            {
+                return Some(node);
+            }
+            node = self.document.parent_or_host(node)?;
+        }
+    }
+
     /// The node drawn at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
         self.fragments.as_ref()?.hit_test(x, y)
@@ -722,7 +1133,13 @@ impl Page {
 
     /// The node drawn at a point in the viewport, with the page scrolled down by `scroll_y`.
     pub fn hit_test_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
-        layout::place(self.flow.as_ref()?, self.viewport.height, scroll_y).hit_test(x, y + scroll_y)
+        layout::place(
+            self.flow.as_ref()?,
+            self.viewport.height,
+            scroll_y,
+            &self.scrolls,
+        )
+        .hit_test(x, y + scroll_y)
     }
 
     /// The nearest ancestor of `node`, or the node itself, that is an element named one of `names`.
@@ -743,43 +1160,55 @@ impl Page {
 
     /// Where the link at a point leads, as an absolute URL when the page has an address.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        let link = self.enclosing(self.hit_test(x, y)?, &["a"])?;
+        self.link_of(self.hit_test(x, y)?)
+    }
+
+    /// Where the link around a node leads.
+    pub fn link_of(&self, node: NodeId) -> Option<String> {
+        let link = self.enclosing(node, &["a"])?;
         let reference = self.document.element(link)?.attribute("href")?;
-        match &self.base_url {
+        match &self.base() {
             Some(base) => url::resolve(base, reference),
             None => Some(reference.to_owned()),
         }
     }
 
+    /// The frame the link around a node is to be opened in, in lower case.
+    pub fn link_target(&self, node: NodeId) -> Option<String> {
+        let link = self.enclosing(node, &["a"])?;
+        let target = self.document.element(link)?.attribute("target")?;
+        Some(target.to_ascii_lowercase())
+    }
+
     /// The form control at a point, if there is one.
     pub fn control_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.enclosing(
-            self.hit_test(x, y)?,
-            &["input", "textarea", "button", "select"],
-        )
+        self.control_of(self.hit_test(x, y)?)
+    }
+
+    /// The form control at a point in the viewport, with the page scrolled down by `scroll_y`.
+    pub fn control_at_point(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
+        self.control_of(self.hit_test_at(x, y, scroll_y)?)
+    }
+
+    /// The form control around a node.
+    pub fn control_of(&self, node: NodeId) -> Option<NodeId> {
+        self.enclosing(node, &["input", "textarea", "button", "select"])
+    }
+
+    /// Whether a node is in another, or is it.
+    pub fn contains(&self, outer: NodeId, inner: NodeId) -> bool {
+        std::iter::successors(Some(inner), |&id| self.document.parent_or_host(id))
+            .any(|id| id == outer)
+    }
+
+    /// Whether a field's text is not to be shown.
+    pub fn is_secret(&self, field: NodeId) -> bool {
+        field::is_secret(&self.document, field)
     }
 
     /// Whether the control accepts typed text, as opposed to being a button or a checkbox.
     pub fn is_text_field(&self, control: NodeId) -> bool {
-        self.document.element(control).is_some_and(|element| {
-            let kind = element
-                .attribute("type")
-                .unwrap_or("text")
-                .to_ascii_lowercase();
-            element.name == "textarea"
-                || element.name == "input"
-                    && !matches!(
-                        kind.as_str(),
-                        "submit"
-                            | "button"
-                            | "reset"
-                            | "checkbox"
-                            | "radio"
-                            | "hidden"
-                            | "image"
-                            | "file"
-                    )
-        })
+        self.document.element(control).is_some_and(is_text_field)
     }
 
     /// The form field that has keyboard focus.
@@ -789,32 +1218,483 @@ impl Page {
 
     /// Moves keyboard focus to a form field, or away from all of them.
     pub fn focus(&mut self, field: Option<NodeId>) {
+        if self.focused == field {
+            return;
+        }
         self.focused = field;
+        self.caret_moved = None;
+        let mut states = self.document.states().clone();
+        states.focus = field.map_or_else(Vec::new, |field| self.chain(field));
+        states.focus_visible =
+            field.is_some_and(|field| self.by_keyboard || self.is_text_field(field));
+        self.set_states(states);
+        self.revision += 1;
+    }
+
+    /// Says whether people now use the keyboard, which makes focus show.
+    pub fn set_by_keyboard(&mut self, keyboard: bool) {
+        self.by_keyboard = keyboard;
+    }
+
+    /// The elements Tab goes through, in order.
+    pub fn tab_stops(&self) -> Vec<NodeId> {
+        let attribute = |id: NodeId, name: &str| self.document.element(id)?.attribute(name);
+        let mut stops: Vec<(i32, NodeId)> = Vec::new();
+        for id in self.document.flat_subtree(self.document.root()) {
+            let Some(element) = self.document.element(id) else {
+                continue;
+            };
+            let kind = element.attribute("type").unwrap_or_default();
+            let own = match element.name.as_str() {
+                "a" | "area" => element.attribute("href").is_some(),
+                "input" => !kind.eq_ignore_ascii_case("hidden"),
+                "button" | "select" | "textarea" | "summary" => true,
+                "iframe" => self.frames.contains_key(&id),
+                _ => element
+                    .attribute("contenteditable")
+                    .is_some_and(|value| value != "false"),
+            };
+            let index = element.attribute("tabindex");
+            let index = index.and_then(|index| index.trim().parse::<i32>().ok());
+            let index = match index {
+                Some(index) => index,
+                None if own => 0,
+                None => continue,
+            };
+            let within = |names: &[&str], flag: &str| {
+                std::iter::successors(Some(id), |&id| self.document.parent_or_host(id)).any(|id| {
+                    let named = self
+                        .document
+                        .element(id)
+                        .is_some_and(|e| names.is_empty() || names.contains(&e.name.as_str()));
+                    named && attribute(id, flag).is_some()
+                })
+            };
+            let control = matches!(
+                element.name.as_str(),
+                "button" | "input" | "select" | "textarea"
+            );
+            let off = control && crate::css::is_disabled(&self.document, id);
+            // Of radio buttons with a name, only one is stopped at.
+            let passed = kind.eq_ignore_ascii_case("radio")
+                && element.name == "input"
+                && element.attribute("name").is_some()
+                && !self.is_checked(id)
+                && self.document.ids().any(|other| {
+                    let same = attribute(other, "name") == element.attribute("name")
+                        && attribute(other, "type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("radio"))
+                        && self.form_of(other) == self.form_of(id);
+                    other != id && same && (self.is_checked(other) || other < id)
+                });
+            let shown = self.bounds(id).is_some() && self.style(id).visible;
+            if index >= 0 && shown && !off && !passed && !within(&[], "inert") {
+                stops.push((index, id));
+            }
+        }
+        // Those with a number come first, by number.
+        stops.sort_by_key(|&(index, _)| if index == 0 { i32::MAX } else { index });
+        stops.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// What Tab, or Shift and Tab, moves focus to, or `None` past the last element.
+    pub fn next_stop(&self, backwards: bool) -> Option<NodeId> {
+        let stops = self.tab_stops();
+        let Some(from) = self.focused else {
+            return if backwards {
+                stops.last()
+            } else {
+                stops.first()
+            }
+            .copied();
+        };
+        match (stops.iter().position(|&stop| stop == from), backwards) {
+            (Some(at), false) => stops.get(at + 1).copied(),
+            (Some(at), true) => stops.get(at.checked_sub(1)?).copied(),
+            // From something that is no stop, to the nearest one.
+            (None, false) => stops.into_iter().find(|&stop| stop > from),
+            (None, true) => stops.into_iter().rfind(|&stop| stop < from),
+        }
+    }
+
+    /// Says what the mouse pointer is over. Returns whether anything looks different.
+    pub fn hover(&mut self, node: Option<NodeId>) -> bool {
+        let mut states = self.document.states().clone();
+        states.hover = node.map_or_else(Vec::new, |node| self.chain(node));
+        self.set_states(states)
+    }
+
+    /// Says what is being pressed. Returns whether anything looks different.
+    pub fn activate(&mut self, node: Option<NodeId>) -> bool {
+        let mut states = self.document.states().clone();
+        states.active = node.map_or_else(Vec::new, |node| self.chain(node));
+        self.set_states(states)
+    }
+
+    /// An element and everything around it.
+    fn chain(&self, node: NodeId) -> Vec<NodeId> {
+        std::iter::successors(Some(node), |&id| self.document.parent_or_host(id))
+            .filter(|&id| self.document.element(id).is_some())
+            .collect()
+    }
+
+    fn set_states(&mut self, states: States) -> bool {
+        if *self.document.states() == states {
+            return false;
+        }
+        self.update();
+        let engine = Rc::clone(&self.engine);
+        self.document.set_states(states, |doc, state, node| {
+            engine.asks_state(doc, state, node)
+        });
+        drop(engine);
+        let before = self.revision;
+        self.update();
+        self.revision != before
+    }
+
+    /// Selects text of the page, or nothing.
+    pub fn mark(&mut self, range: Option<(TextPoint, TextPoint)>) {
+        if self.marked != range {
+            self.marked = range;
+            self.revision += 1;
+        }
+    }
+
+    /// What is selected of the page's text: where that started, and where it goes to.
+    pub fn marked(&self) -> Option<(TextPoint, TextPoint)> {
+        let there = |point: &TextPoint| {
+            let text = match &self.document.node(point.node).data {
+                NodeData::Text(text) => text,
+                _ => return false,
+            };
+            self.document.is_connected(point.node) && text.is_char_boundary(point.offset)
+        };
+        self.marked.filter(|(from, to)| there(from) && there(to))
+    }
+
+    fn marked_ranges(&self) -> HashMap<NodeId, (usize, usize)> {
+        match self.marked() {
+            Some((from, to)) => marking::ranges(&self.document, from, to),
+            None => HashMap::new(),
+        }
+    }
+
+    /// Whether any text of the page is selected.
+    pub fn has_marked(&self) -> bool {
+        self.marked().is_some_and(|(from, to)| from != to)
+    }
+
+    /// The place in the page's text nearest to a point in the viewport.
+    pub fn text_point_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<TextPoint> {
+        let placed = layout::place(
+            self.flow.as_ref()?,
+            self.viewport.height,
+            scroll_y,
+            &self.scrolls,
+        );
+        let over = placed.hit_test(x, y + scroll_y);
+        let within = over.map(|over| {
+            std::iter::successors(Some(over), |&id| self.document.parent_or_host(id))
+                .filter(|&id| self.document.element(id).is_some())
+                .filter(|&id| !self.tree.styles[id.index()].display.is_inline_level())
+                .collect::<Vec<_>>()
+        });
+        marking::nearest(
+            &self.document,
+            &placed,
+            &within.unwrap_or_default(),
+            (x, y + scroll_y),
+        )
+    }
+
+    /// Widens a selection to whole words, or to whole blocks of text.
+    pub fn widen(&self, point: TextPoint, block: bool) -> (TextPoint, TextPoint) {
+        let NodeData::Text(text) = &self.document.node(point.node).data else {
+            return (point, point);
+        };
+        if !block {
+            let (start, end) = edit::word_at(text, point.offset.min(text.len()));
+            let at = |offset| TextPoint { offset, ..point };
+            return (at(start), at(end));
+        }
+        let holder =
+            std::iter::successors(Some(point.node), |&id| self.document.parent_or_host(id)).find(
+                |&id| {
+                    self.document.element(id).is_some()
+                        && !self.tree.styles[id.index()].display.is_inline_level()
+                },
+            );
+        let texts = holder
+            .map(|holder| self.texts_in(holder))
+            .unwrap_or_default();
+        match (texts.first(), texts.last()) {
+            (Some(&first), Some(&last)) => (
+                TextPoint {
+                    node: first,
+                    offset: 0,
+                },
+                self.end_of(last),
+            ),
+            _ => (point, point),
+        }
+    }
+
+    fn end_of(&self, node: NodeId) -> TextPoint {
+        let offset = match &self.document.node(node).data {
+            NodeData::Text(text) => text.len(),
+            _ => 0,
+        };
+        TextPoint { node, offset }
+    }
+
+    /// The text in a node that can be selected, in order.
+    fn texts_in(&self, node: NodeId) -> Vec<NodeId> {
+        self.document
+            .flat_subtree(node)
+            .into_iter()
+            .filter(|&id| {
+                let style = &self.tree.styles[id.index()];
+                matches!(&self.document.node(id).data, NodeData::Text(text) if !text.trim().is_empty())
+                    && style.selectable
+                    && self.is_shown(id)
+            })
+            .collect()
+    }
+
+    fn is_shown(&self, node: NodeId) -> bool {
+        std::iter::successors(Some(node), |&id| self.document.parent_or_host(id))
+            .filter(|&id| self.document.element(id).is_some())
+            .all(|id| self.tree.styles[id.index()].display != style::Display::None)
+    }
+
+    /// Selects all of the page's text.
+    pub fn mark_all(&mut self) {
+        let root = self.document.find_element("body");
+        let texts = root.map(|root| self.texts_in(root)).unwrap_or_default();
+        if let (Some(&first), Some(&last)) = (texts.first(), texts.last()) {
+            let start = TextPoint {
+                node: first,
+                offset: 0,
+            };
+            self.mark(Some((start, self.end_of(last))));
+        }
+    }
+
+    /// The selected text of the page as it looks, with its lines and paragraphs.
+    pub fn marked_text(&self) -> String {
+        let ranges = self.marked_ranges();
+        match &self.fragments {
+            Some(root) if !ranges.is_empty() => {
+                marking::text(&self.document, &self.tree.styles, root, &ranges)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// The shape of the mouse pointer over a node.
+    pub fn pointer(&self, node: NodeId) -> Pointer {
+        let style = &self.tree.styles[node.index()];
+        match style.cursor {
+            Pointer::Auto => {
+                let field = self.enclosing(node, &["input", "textarea"]);
+                let text = matches!(self.document.node(node).data, NodeData::Text(_));
+                let typed = field.is_some_and(|field| self.is_text_field(field));
+                match typed || text && style.selectable && field.is_none() {
+                    true => Pointer::Text,
+                    false => Pointer::Arrow,
+                }
+            }
+            other => other,
+        }
     }
 
     /// The current text of a form field: what was typed, or else its `value` attribute.
     pub fn value(&self, field: NodeId) -> String {
-        match (self.values.get(&field), self.document.element(field)) {
-            (Some(typed), _) => typed.clone(),
-            (None, Some(element)) if element.name == "textarea" => {
-                let text = self.document.text_content(field);
-                text.strip_prefix('\n').unwrap_or(&text).to_owned()
-            }
-            (None, element) => element
-                .and_then(|element| element.attribute("value"))
-                .unwrap_or_default()
-                .to_owned(),
-        }
+        shown_value(&self.document, &self.values, field)
     }
 
     /// Replaces the text of a form field.
     pub fn set_value(&mut self, field: NodeId, value: String) {
         if self.values.get(&field) != Some(&value) {
             self.update();
+            // A cursor goes to the end of text that was put there for it.
+            let end = Selection::at(value.len());
+            let checkable = self.document.element(field).is_some_and(|element| {
+                let kind = element.attribute("type").unwrap_or_default();
+                element.name == "input"
+                    && (kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio"))
+            });
+            let entered = match checkable {
+                true => Entered::Check(value == "1"),
+                false => Entered::Text(!value.is_empty()),
+            };
             self.values.insert(field, value);
+            self.document.enter(field, entered);
+            self.update();
             self.relayout();
             self.revision += 1;
+            if self.is_text_field(field) {
+                self.select_text(field, end);
+            }
         }
+    }
+
+    /// What is selected in a field.
+    pub fn selection(&self, field: NodeId) -> Selection {
+        let kept = self.fields.get(&field).copied().unwrap_or_default();
+        kept.selection.within(&self.value(field))
+    }
+
+    /// Selects text in a field, and scrolls it to where the cursor is.
+    pub fn select_text(&mut self, field: NodeId, selection: Selection) {
+        self.move_cursor(field, selection, None);
+    }
+
+    /// Like [`Page::select_text`], after an edit that may keep to a column.
+    pub fn move_cursor(&mut self, field: NodeId, selection: Selection, goal: Option<f32>) {
+        let value = self.value(field);
+        let selection = selection.within(&value);
+        let before = self.fields.get(&field).copied().unwrap_or_default();
+        let mut kept = before;
+        kept.selection = selection;
+        kept.goal = goal;
+        let frag = self.fragments.as_ref();
+        if let Some(frag) = frag.and_then(|root| field::find(root, field)) {
+            let empty = field::empty_line(&self.document, &self.fonts, frag);
+            let offset = field::shown_offset(&self.document, field, &value, selection.head);
+            let (x, y, h) = field::caret(frag, !value.is_empty(), offset, empty);
+            let content = field::content(frag);
+            let reveal = |scroll: f32, from: f32, to: f32, start: Lu, room: Lu, end: f32| {
+                let (start, room) = (start.to_f32(), room.to_f32());
+                let most = (end - start - room).max(0.0);
+                let low = to - start - room;
+                scroll
+                    .max(low)
+                    .min(from - start)
+                    .clamp(0.0, most.max(low).max(0.0))
+            };
+            let lines = field::lines(frag);
+            let right = lines.iter().map(|line| (line.x + line.width).to_f32());
+            let right = right.fold(0.0, f32::max) + 1.0;
+            let bottom = lines
+                .last()
+                .map_or(0.0, |line| (line.baseline + line.descent).to_f32());
+            kept.scroll = match value.is_empty() {
+                true => (0.0, 0.0),
+                false => (
+                    reveal(kept.scroll.0, x, x + 1.0, content.x, content.w, right),
+                    reveal(kept.scroll.1, y, y + h, content.y, content.h, bottom),
+                ),
+            };
+            let single = self
+                .document
+                .element(field)
+                .is_some_and(|e| e.name == "input");
+            if single {
+                kept.scroll.1 = 0.0;
+            } else {
+                kept.scroll.0 = 0.0;
+            }
+        }
+        if kept != before {
+            self.fields.insert(field, kept);
+            self.revision += 1;
+        }
+        self.caret_moved = None;
+        if self.caret.is_some() {
+            self.caret = Some(true);
+        }
+    }
+
+    /// How far the text of a field is scrolled.
+    pub fn field_scroll(&self, field: NodeId) -> (f32, f32) {
+        self.fields
+            .get(&field)
+            .map_or((0.0, 0.0), |kept| kept.scroll)
+    }
+
+    /// Scrolls the text of a field, until the cursor has to be shown again.
+    pub fn set_field_scroll(&mut self, field: NodeId, scroll: (f32, f32)) {
+        self.fields.entry(field).or_default().scroll = scroll;
+    }
+
+    /// The place in a field's text nearest to a point in the viewport.
+    pub fn text_offset_at(&self, field: NodeId, x: f32, y: f32, scroll_y: f32) -> usize {
+        let value = self.value(field);
+        let Some(flow) = self.flow.as_ref().filter(|_| !value.is_empty()) else {
+            return 0;
+        };
+        let placed = layout::place(flow, self.viewport.height, scroll_y, &self.scrolls);
+        let Some(frag) = field::find(&placed, field) else {
+            return 0;
+        };
+        let (dx, dy) = self.field_scroll(field);
+        let shown = field::offset_at(frag, (x + dx, y + scroll_y + dy));
+        field::value_offset(&self.document, field, &value, shown)
+    }
+
+    /// Remembers an edit that is about to be made in a field, to take it back.
+    pub fn remember(&mut self, field: NodeId, edit: &Edit, text: &str, after: Selection) {
+        let before = (self.value(field), self.selection(field));
+        let history = self.histories.entry(field).or_default();
+        history.note(before, edit, (text, after));
+    }
+
+    /// Does an edit in a field, returning its new text, what is then selected, and the column
+    /// that going up and down keeps to, without keeping any of it.
+    pub fn edited(&self, field: NodeId, edit: &Edit) -> (String, Selection, Option<f32>) {
+        let mut text = self.value(field);
+        let before = self.selection(field);
+        if let Edit::Undo | Edit::Redo = edit {
+            let history = self.histories.get(&field);
+            let (text, after) = history
+                .and_then(|history| history.peek(&text, edit))
+                .unwrap_or((text, before));
+            return (text, after, None);
+        }
+        let single = self
+            .document
+            .element(field)
+            .is_some_and(|e| e.name == "input");
+        let frag = self
+            .fragments
+            .as_ref()
+            .and_then(|root| field::find(root, field));
+        let frag = frag.filter(|_| !text.is_empty() && !single);
+        // Lines wrap, so where they end is up to the layout.
+        let line = |offset: usize, end: bool| {
+            frag.and_then(|frag| field::line_edge(frag, offset, end))
+                .unwrap_or(if end { text.len() } else { 0 })
+        };
+        let to_edge = |end: bool| Selection {
+            anchor: before.anchor,
+            head: line(before.head, end),
+        };
+        match *edit {
+            Edit::Move(Step::Line, end, extend) => {
+                let moved = to_edge(end);
+                let anchor = if extend { moved.anchor } else { moved.head };
+                return (text, Selection { anchor, ..moved }, None);
+            }
+            Edit::Delete(Step::Line, end) if before.is_empty() => {
+                let moved = to_edge(end);
+                let after =
+                    edit::apply(&mut text, moved, &Edit::Delete(Step::Line, end), |_, _| {
+                        None
+                    });
+                return (text, after, None);
+            }
+            _ => {}
+        }
+        let kept = self.fields.get(&field).copied().unwrap_or_default();
+        let x = kept
+            .goal
+            .or_else(|| Some(field::caret(frag?, true, before.head, (0.0, 0.0)).0));
+        let beside = |offset: usize, down: bool| field::beside(frag?, offset, down, x?);
+        let after = edit::apply(&mut text, before, edit, beside);
+        let goal = x.filter(|_| matches!(edit, Edit::MoveLine(..)));
+        (text, after, goal)
     }
 
     /// Whether a checkbox or radio button is on.
@@ -833,7 +1713,7 @@ impl Page {
             .to_ascii_lowercase();
         let state = |on: bool| if on { "1" } else { "0" }.to_owned();
         match (element.name.as_str(), kind.as_str()) {
-            _ if element.attribute("disabled").is_some() => false,
+            _ if crate::css::is_disabled(&self.document, control) => false,
             ("input", "checkbox") => {
                 let on = self.is_checked(control);
                 self.set_value(control, state(!on));
@@ -883,6 +1763,37 @@ impl Page {
             }
             _ => false,
         }
+    }
+
+    /// The entries of a menu, each with whether it can be chosen, and the one that is.
+    pub fn menu(&self, control: NodeId) -> (Vec<(String, bool)>, Option<usize>) {
+        let options = menu_options(&self.document, control);
+        let entries = options
+            .iter()
+            .map(|(id, label)| (label.clone(), !crate::css::is_disabled(&self.document, *id)))
+            .collect();
+        let current = chosen_option(&self.document, &self.values, control);
+        (entries, current)
+    }
+
+    /// What was typed in the named text fields, by name.
+    pub fn drafts(&self) -> Vec<(String, String)> {
+        let mut drafts = Vec::new();
+        for id in self.document.ids() {
+            let Some(element) = self.document.element(id) else {
+                continue;
+            };
+            let kind = element.attribute("type").unwrap_or("text");
+            let text = match element.name.as_str() {
+                "textarea" => true,
+                "input" => matches!(kind, "text" | "search" | "url" | "email"),
+                _ => false,
+            };
+            if let Some(name) = element.attribute("name").filter(|_| text) {
+                drafts.push((name.to_owned(), self.value(id)));
+            }
+        }
+        drafts
     }
 
     /// The request that submitting a form makes.
@@ -990,7 +1901,7 @@ impl Page {
                 .unwrap_or_default()
         };
         let action = choice("formaction", "action");
-        let target = match &self.base_url {
+        let target = match &self.base() {
             Some(base) => url::resolve(base, &action)?,
             None => action,
         };
@@ -1029,6 +1940,7 @@ fn resource_references(
     viewport: Viewport,
 ) -> Vec<(NodeId, bool, String)> {
     let mut references = Vec::new();
+    let base_url = &document_base(document, base_url);
     for id in document.ids() {
         let Some(element) = document.element(id) else {
             continue;
@@ -1057,6 +1969,16 @@ fn resource_references(
         }
     }
     references
+}
+
+/// What relative addresses in a document resolve against.
+pub(crate) fn document_base(document: &Document, address: &str) -> String {
+    document
+        .find_element("base")
+        .and_then(|node| document.element(node)?.attribute("href"))
+        .and_then(|href| url::resolve(address, href))
+        .filter(|base| base.starts_with("http"))
+        .unwrap_or_else(|| address.to_owned())
 }
 
 /// The address of the picture an `img` element shows, of those it offers.
@@ -1163,26 +2085,6 @@ fn best_source(srcset: &str, sizes: Option<&str>, media: css::Media) -> Option<S
     enough
         .or(found.last())
         .map(|(_, address)| (*address).to_owned())
-}
-
-/// The `@font-face` rules of a stylesheet, with their URLs made absolute.
-fn font_faces(css_text: &str, base: &str) -> Vec<FontFace> {
-    if !css_text.contains("@font-face") {
-        return Vec::new();
-    }
-    let media = css::Media {
-        width: 1024.0,
-        height: 768.0,
-    };
-    css::parse(css_text, media)
-        .font_faces
-        .iter()
-        .filter_map(|declarations| {
-            let face = parse_font_face(declarations)?;
-            let url = url::resolve(base, &face.url)?;
-            Some(FontFace { url, ..face })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1445,7 +2347,6 @@ mod tests {
                     viewport,
                     HashMap::new(),
                     HashMap::new(),
-                    &[],
                 );
                 for id in page.document.flat_subtree(page.document.root()) {
                     assert_eq!(
@@ -1708,6 +2609,218 @@ mod tests {
                 "https://a.test/small.png",
                 "https://a.test/css/i.svg"
             ]
+        );
+    }
+
+    #[test]
+    fn bases_fonts_and_clamped_lines() {
+        let html = "<base href='https://cdn.test/x/'><style>#k{font-kerning:none;font-optical-sizing:none}
+            #k b{font:16px Arial} #c{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+            overflow:hidden;width:60px;font:16px/20px Arial}</style><a href=y>link</a>
+            <p id=k>a<b>b</b></p><div id=c>one two three four five six seven</div>";
+        let mut loader = |_: &str| None;
+        let page = Page::open(html, "https://a.test/", Viewport::default(), &mut loader);
+        assert_eq!(page.base().as_deref(), Some("https://cdn.test/x/"));
+        let node = |selector: &str| page.select(selector).unwrap_or_default()[0];
+        assert_eq!(
+            page.link_of(node("a")).as_deref(),
+            Some("https://cdn.test/x/y")
+        );
+        assert!(!page.style(node("#k")).kerning && page.style(node("#k b")).kerning);
+        let height = page.bounds(node("#c")).map(|rect| rect.height);
+        assert_eq!(height, Some(40.0));
+    }
+
+    #[test]
+    fn noscript_is_text_once_scripts_run() {
+        let html = "<noscript><style>p{color:red}</style><p>no</p></noscript><p id=p>yes</p>";
+        let mut page = Page::load(html, Viewport::default());
+        let red = |page: &Page| page.style(page.select("#p").unwrap_or_default()[0]).color.r;
+        assert_eq!(red(&page), 1.0);
+        page.drop_noscript();
+        assert_eq!(red(&page), 0.0);
+    }
+
+    #[test]
+    fn hits_go_by_what_is_on_top() {
+        let html = "<style>body{margin:0}div{position:absolute;width:50px;height:50px;left:0;top:0}</style>
+            <div id=a style='z-index:2'></div><div id=b style='z-index:1'></div>
+            <div id=c style='z-index:3;pointer-events:none'></div>
+            <div id=d style='transform:translateX(100px)'></div>";
+        let page = Page::load(html, Viewport::default());
+        let id = |x: f32| {
+            let node = page.hit_test(x, 10.0)?;
+            page.document()
+                .element(node)?
+                .attribute("id")
+                .map(str::to_owned)
+        };
+        assert_eq!(id(10.0).as_deref(), Some("a"));
+        assert_eq!(id(110.0).as_deref(), Some("d"));
+        assert_eq!(id(70.0), None);
+    }
+
+    #[test]
+    fn text_in_inline_boxes_is_cut_like_any_other() {
+        let cut = |inner: &str, how: &str| {
+            let html = format!(
+                "<div style='width: 100px; overflow: hidden; white-space: nowrap; \
+                 text-overflow: {how}'>{inner}</div>"
+            );
+            let viewport = Viewport {
+                width: 200,
+                height: 60,
+            };
+            Page::load(&html, viewport).render()
+        };
+        let draw = |inner: &str| cut(inner, "ellipsis");
+        let plain = draw("One and two and three and four");
+        assert_eq!(draw("<span>One and two and three and four</span>"), plain);
+        let nested = "One <span>and <b>two and three</b></span> and four";
+        assert_ne!(draw(nested), cut(nested, "clip"));
+        // What fits stays as it is.
+        let short = "One <span>and <b>two</b></span>";
+        assert_eq!(draw(short), cut(short, "clip"));
+    }
+
+    /// The shape of Atlas's chat: a shell as tall as the window, with a transcript in it that
+    /// scrolls by itself under a header.
+    const SHELL: &str = "<style>body { margin: 0 } .shell { height: 100dvh; display: flex; flex-direction: column; overflow: hidden }
+        .main { flex: 1 1 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden }
+        .row { display: flex; min-height: 0; overflow: hidden; height: 100% } .side { width: 100px; flex: none }
+        .content { flex: 1 1 0; overflow: auto; min-height: 0; display: flex; flex-direction: column; min-width: 0 }
+        .window { display: flex; height: 100%; min-height: 0 } .column { display: flex; min-width: 0; flex: 1; flex-direction: column }
+        header { height: 50px; flex: none } .wrap { flex: 1; min-height: 0; display: flex; flex-direction: column }
+        .scroller { min-height: 0; flex: 1; overflow-y: auto; padding: 20px } .scroller p { height: 100px; margin: 0 }</style>
+        <div class=shell><div class=main><div class=row><div class=side></div><main class=content><div class=window><div class=column>
+        <header>Title</header><div class=wrap><div class=scroller id=s><p>one</p><p>two</p><p>three</p><p>four</p><p>five</p><p id=last>six</p></div></div>
+        </div></div></main></div></div></div>";
+
+    #[test]
+    fn boxes_that_scroll_by_themselves_take_the_wheel() {
+        let mut page = Page::load(
+            SHELL,
+            Viewport {
+                width: 400,
+                height: 300,
+            },
+        );
+        let scroller = page
+            .document()
+            .ids()
+            .find(|&id| page.document().element(id).and_then(|e| e.attribute("id")) == Some("s"));
+        let Some(scroller) = scroller else {
+            panic!("no scroller")
+        };
+        // 250 tall, holding 600 of paragraphs and 40 of padding.
+        assert_eq!(page.element_scroll(scroller), Some((0.0, 250.0, 640.0)));
+        assert_eq!(
+            page.content_height(),
+            300.0,
+            "the page itself does not scroll"
+        );
+        let before = page.hit_test_at(200.0, 100.0, 0.0);
+        assert_eq!(page.scroll_inside(200.0, 100.0, 0.0, 120.0), Some(scroller));
+        assert_eq!(page.element_scroll(scroller).map(|s| s.0), Some(120.0));
+        assert_ne!(
+            page.hit_test_at(200.0, 100.0, 0.0),
+            before,
+            "what is under the mouse moved"
+        );
+        // At the end it goes no further, and the wheel is left for the page.
+        assert_eq!(
+            page.scroll_inside(200.0, 100.0, 0.0, 1000.0),
+            Some(scroller)
+        );
+        assert_eq!(page.element_scroll(scroller).map(|s| s.0), Some(390.0));
+        assert_eq!(page.scroll_inside(200.0, 100.0, 0.0, 10.0), None);
+        // Over the header, nothing scrolls by itself.
+        assert_eq!(page.scroll_inside(200.0, 20.0, 0.0, -10.0), None);
+        assert_eq!(page.scroll_element(scroller, -5.0), 0.0);
+    }
+
+    #[test]
+    fn full_rounding_as_tailwind_writes_it() {
+        // Tailwind's `rounded-full`, and a radius from its theme under `:root, :host`.
+        let html = "<style>@layer theme { :root, :host { --radius-lg: 0.5rem } } body { margin: 0 }
+            div { width: 100px; height: 40px; background: #000 } .full { border-radius: calc(infinity * 1px) }
+            .lg { border-radius: var(--radius-lg) }</style><div class=full></div><div class=lg></div>";
+        let image = Page::load(
+            html,
+            Viewport {
+                width: 200,
+                height: 100,
+            },
+        )
+        .render();
+        let dark = |x, y| image.pixel(x, y).is_some_and(|[r, ..]| r < 128);
+        assert!(
+            !dark(1, 1) && !dark(1, 38) && !dark(98, 1),
+            "the corners are cut off"
+        );
+        assert!(
+            dark(50, 20) && dark(20, 1),
+            "the middle and the straight edge stay"
+        );
+        assert!(!dark(0, 40) && dark(4, 44), "a corner of 8 pixels");
+    }
+
+    #[test]
+    fn bands_put_together_draw_what_the_whole_page_does() {
+        let html = "<body style='margin:0;font:16px sans-serif'><div style='height:120px;background:linear-gradient(red,blue)'></div>
+            <p style='margin:7px 13px;box-shadow:0 0 12px #000;border-radius:9px;padding:10px'>Some text that runs across the seam between two bands</p>
+            <div style='height:900px;background:#eee;border:3px dashed #333'></div>";
+        let page = Page::load(
+            html,
+            Viewport {
+                width: 300,
+                height: 200,
+            },
+        );
+        assert!(page.scrolls_rigidly());
+        let (band, scroll, scale) = (100u32, 70u32, 2u32);
+        let whole = page.render_scaled(scroll as f32, scale);
+        // The bands that cover the view, each painted with room around it, cut and laid down.
+        let mut built = Image::new(whole.width(), whole.height(), [0; 4]);
+        for index in scroll / band..=(scroll + 199) / band {
+            let margin = 48;
+            let painted = page.render_band(
+                (index * band) as f32 - margin as f32,
+                band + 2 * margin,
+                scale,
+            );
+            let start = (i64::from(index * band) - i64::from(scroll)) * i64::from(scale);
+            let skip = (-start).max(0) as usize;
+            let rows = (band * scale) as usize - skip;
+            built.copy_rows(
+                &painted,
+                (margin * scale) as usize + skip,
+                start.max(0) as usize,
+                rows,
+            );
+        }
+        // Gradients round a little differently from another starting point, by one level at most.
+        let worst = built
+            .data()
+            .iter()
+            .zip(whole.data())
+            .map(|(a, b)| a.abs_diff(*b))
+            .max();
+        assert!(
+            worst <= Some(1),
+            "the bands differ from the page drawn whole by {worst:?}"
+        );
+        let sticky =
+            "<div style='position:sticky;top:0'>head</div><div style='height:900px'></div>";
+        assert!(
+            !Page::load(
+                sticky,
+                Viewport {
+                    width: 300,
+                    height: 200
+                }
+            )
+            .scrolls_rigidly()
         );
     }
 }

@@ -1180,6 +1180,17 @@ impl Canvas {
         }
     }
 
+    /// A canvas every pixel of which is `pixel`, made in one pass.
+    pub fn filled(width: usize, height: usize, pixel: &[u8]) -> Self {
+        let pixel: [u8; 4] = std::array::from_fn(|index| pixel.get(index).copied().unwrap_or(0));
+        Self {
+            width,
+            height,
+            data: pixel.repeat(width * height),
+            touched: (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
+        }
+    }
+
     /// Notes that a box is about to be drawn on.
     pub fn touch(&mut self, rect: (i32, i32, i32, i32)) {
         if rect.0 < rect.2 && rect.1 < rect.3 {

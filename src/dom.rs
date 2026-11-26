@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// A handle to a node in a [`Document`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub(crate) usize);
 
 impl NodeId {
@@ -119,6 +119,57 @@ impl Changes {
     }
 }
 
+/// A way people use an element that selectors ask about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// The pointer is over it.
+    Hover,
+    /// It is being pressed.
+    Active,
+    /// It has keyboard focus.
+    Focus,
+    /// It has keyboard focus, and that should be seen.
+    FocusVisible,
+    /// It or something in it has keyboard focus.
+    FocusWithin,
+}
+
+/// How people are using a document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct States {
+    /// What the pointer is over, with everything around it.
+    pub hover: Vec<NodeId>,
+    /// What is being pressed, with everything around it.
+    pub active: Vec<NodeId>,
+    /// What has keyboard focus, with everything around it.
+    pub focus: Vec<NodeId>,
+    /// Whether focus should be seen.
+    pub focus_visible: bool,
+}
+
+/// What people have done with a form control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entered {
+    /// It has text, or none.
+    Text(bool),
+    /// It is checked, or not.
+    Check(bool),
+}
+
+impl States {
+    /// Whether a state holds for an element.
+    pub fn holds(&self, state: State, node: NodeId) -> bool {
+        let focused = self.focus.first() == Some(&node);
+        match state {
+            State::Hover => self.hover.contains(&node),
+            State::Active => self.active.contains(&node),
+            State::Focus => focused,
+            State::FocusVisible => focused && self.focus_visible,
+            State::FocusWithin => self.focus.contains(&node),
+        }
+    }
+}
+
 /// A parsed document.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -137,6 +188,13 @@ pub struct Document {
     adopted: HashMap<NodeId, Vec<String>>,
     /// Elements whose custom definition has been applied.
     defined: HashSet<NodeId>,
+    states: States,
+    entered: HashMap<NodeId, Entered>,
+    /// The text of stylesheets scripts changed the rules of.
+    sheets: HashMap<NodeId, String>,
+    /// The address of the page, and the stylesheets that others import.
+    address: Option<String>,
+    imports: crate::css::Imports,
 }
 
 impl Default for Document {
@@ -162,6 +220,11 @@ impl Document {
             templates: HashMap::new(),
             adopted: HashMap::new(),
             defined: HashSet::new(),
+            states: States::default(),
+            entered: HashMap::new(),
+            sheets: HashMap::new(),
+            address: None,
+            imports: crate::css::Imports::new(),
         }
     }
 
@@ -780,21 +843,19 @@ impl Document {
     /// The markup of a node's contents.
     pub fn inner_html(&self, id: NodeId) -> String {
         let id = self.templates.get(&id).copied().unwrap_or(id);
-        let mut out = String::new();
-        for &child in &self.node(id).children {
-            self.serialize(child, &mut out);
-        }
-        out
+        self.serialize(self.node(id).children.iter().copied())
     }
 
     /// The markup of a node, itself included.
     pub fn outer_html(&self, id: NodeId) -> String {
-        let mut out = String::new();
-        self.serialize(id, &mut out);
-        out
+        self.serialize([id].into_iter())
     }
 
-    fn serialize(&self, id: NodeId, out: &mut String) {
+    fn serialize(&self, nodes: impl DoubleEndedIterator<Item = NodeId>) -> String {
+        enum Part {
+            Node(NodeId),
+            End(NodeId),
+        }
         const VOID: &[&str] = &[
             "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source",
             "track", "wbr",
@@ -805,38 +866,55 @@ impl Document {
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
         };
-        let node = self.node(id);
-        match &node.data {
-            NodeData::Text(text) => {
-                let raw = node
-                    .parent
-                    .and_then(|parent| self.element(parent))
-                    .is_some_and(|parent| matches!(parent.name.as_str(), "script" | "style"));
-                out.push_str(&if raw { text.clone() } else { escape(text) });
-            }
-            NodeData::Comment(text) => {
-                out.push_str("<!--");
-                out.push_str(text);
-                out.push_str("-->");
-            }
-            NodeData::Element(element) => {
-                out.push('<');
-                out.push_str(&element.name);
-                for (name, value) in &element.attributes {
-                    let value = value
-                        .replace('&', "&amp;")
-                        .replace('\u{a0}', "&nbsp;")
-                        .replace('"', "&quot;");
-                    out.push_str(&format!(" {name}=\"{value}\""));
+        let mut out = String::new();
+        // What is left to write, last first: scripts can nest more deeply than the stack goes.
+        let mut left: Vec<Part> = nodes.rev().map(Part::Node).collect();
+        while let Some(part) = left.pop() {
+            let id = match part {
+                Part::Node(id) => id,
+                Part::End(id) => {
+                    let name = self.element(id).map_or("", |element| &element.name);
+                    out.push_str(&format!("</{name}>"));
+                    continue;
                 }
-                out.push('>');
-                if !VOID.contains(&element.name.as_str()) {
-                    out.push_str(&self.inner_html(id));
-                    out.push_str(&format!("</{}>", element.name));
+            };
+            let node = self.node(id);
+            match &node.data {
+                NodeData::Text(text) => {
+                    let raw = node
+                        .parent
+                        .and_then(|parent| self.element(parent))
+                        .is_some_and(|parent| matches!(parent.name.as_str(), "script" | "style"));
+                    out.push_str(&if raw { text.clone() } else { escape(text) });
+                    continue;
                 }
+                NodeData::Comment(text) => {
+                    out.push_str(&format!("<!--{text}-->"));
+                    continue;
+                }
+                NodeData::Element(element) => {
+                    out.push('<');
+                    out.push_str(&element.name);
+                    for (name, value) in &element.attributes {
+                        let value = value
+                            .replace('&', "&amp;")
+                            .replace('\u{a0}', "&nbsp;")
+                            .replace('"', "&quot;");
+                        out.push_str(&format!(" {name}=\"{value}\""));
+                    }
+                    out.push('>');
+                    if VOID.contains(&element.name.as_str()) {
+                        continue;
+                    }
+                    left.push(Part::End(id));
+                }
+                NodeData::Document | NodeData::Fragment => {}
             }
-            NodeData::Document | NodeData::Fragment => out.push_str(&self.inner_html(id)),
+            let inside = self.templates.get(&id).copied().unwrap_or(id);
+            let children = self.node(inside).children.iter().rev();
+            left.extend(children.copied().map(Part::Node));
         }
+        out
     }
 
     /// Whether anything changed since [`Document::take_changes`] was last called.
@@ -883,6 +961,7 @@ impl Document {
     }
 
     fn children_changed(&mut self, parent: NodeId, moved: &[NodeId]) {
+        self.sheets.remove(&parent);
         if !self.is_connected(parent) {
             return;
         }
@@ -966,6 +1045,98 @@ impl Document {
             "start",
         ];
         self.changes.layout |= SIZING.contains(&name);
+    }
+
+    /// The text of a stylesheet a script changed the rules of.
+    pub fn changed_sheet(&self, id: NodeId) -> Option<&str> {
+        self.sheets.get(&id).map(String::as_str)
+    }
+
+    /// Replaces the text of a stylesheet, until what is in its element changes.
+    pub fn change_sheet(&mut self, id: NodeId, text: String) {
+        self.sheets.insert(id, text);
+        self.stylesheets_changed(id);
+    }
+
+    /// Adds a rule to the end of a stylesheet, whose text is `own` unless it was changed before.
+    pub fn append_to_sheet(&mut self, id: NodeId, own: &str, rule: &str) {
+        let sheet = self.sheets.entry(id).or_insert_with(|| own.to_owned());
+        sheet.push('\n');
+        sheet.push_str(rule);
+        self.stylesheets_changed(id);
+    }
+
+    /// Sets the address of the page.
+    pub fn set_address(&mut self, address: Option<String>) {
+        self.address = address;
+    }
+
+    /// The address of the page.
+    pub fn address(&self) -> Option<&str> {
+        self.address.as_deref()
+    }
+
+    /// Adds a stylesheet that others import.
+    pub fn add_import(&mut self, address: &str, css: String) {
+        self.imports.insert(address.to_owned(), css);
+        self.changes.stylesheets = true;
+    }
+
+    /// The stylesheets that others import, by address.
+    pub fn imports(&self) -> &crate::css::Imports {
+        &self.imports
+    }
+
+    /// How people are using the document.
+    pub fn states(&self) -> &States {
+        &self.states
+    }
+
+    /// Changes how people are using the document. `matters` says whether a selector asks about
+    /// a state of an element.
+    pub fn set_states(&mut self, states: States, matters: impl Fn(&Self, State, NodeId) -> bool) {
+        let before = std::mem::replace(&mut self.states, states);
+        let all = [
+            State::Hover,
+            State::Active,
+            State::Focus,
+            State::FocusVisible,
+            State::FocusWithin,
+        ];
+        let mut changed = Vec::new();
+        for state in all {
+            let list = |states: &States| match state {
+                State::Hover => states.hover.clone(),
+                State::Active => states.active.clone(),
+                _ => states.focus.clone(),
+            };
+            for id in list(&before).into_iter().chain(list(&self.states)) {
+                if before.holds(state, id) != self.states.holds(state, id)
+                    && !changed.contains(&id)
+                    && self.is_connected(id)
+                    && matters(self, state, id)
+                {
+                    changed.push(id);
+                }
+            }
+        }
+        for id in changed {
+            self.note_restyle(id);
+            self.changes.followed.push(id);
+        }
+    }
+
+    /// What people have entered in a form control, where that is not what it came with.
+    pub fn entered(&self, id: NodeId) -> Option<Entered> {
+        self.entered.get(&id).copied()
+    }
+
+    /// Notes what has been entered in a form control.
+    pub fn enter(&mut self, id: NodeId, entered: Entered) {
+        if self.entered.insert(id, entered) != Some(entered) && self.is_connected(id) {
+            self.note_restyle(id);
+            self.changes.followed.push(id);
+        }
     }
 
     fn note_restyle(&mut self, id: NodeId) {
