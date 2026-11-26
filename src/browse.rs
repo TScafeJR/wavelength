@@ -24,6 +24,7 @@ use crate::net::{self, Request};
 use crate::page::{Page, Viewport};
 use crate::pages::{self, Signal};
 use crate::pdf::{Pdf, Why};
+use crate::preferences::{Asked, Chosen, Preferences};
 use crate::profile::{Profile, TabStorage};
 use crate::prompt::{self, Answer, Card, Prompt};
 #[cfg(feature = "js")]
@@ -124,6 +125,8 @@ struct Browser {
     /// What people chose about the browser, and why the last change was not made.
     settings: Settings,
     refused: Option<String>,
+    /// The window of settings, where the system has such windows.
+    preferences: Preferences,
     /// The cookies and storage of sites.
     profile: Arc<Profile>,
     keeper: Keeper,
@@ -343,6 +346,9 @@ pub fn run(addresses: &[String]) -> Result<()> {
     };
     let mut window = Window::new("Wavelength", size.0, size.1, options).map_err(window_error)?;
     window.set_target_fps(60);
+    if std::env::var_os(SNAPSHOT_ENV).is_none() {
+        Preferences::add_menu(&mut window);
+    }
     let scale = display_scale();
     let (sender, typed) = mpsc::channel();
     window.set_input_callback(Box::new(Typed(sender)));
@@ -373,6 +379,7 @@ pub fn run(addresses: &[String]) -> Result<()> {
         bookmarks,
         settings,
         refused: None,
+        preferences: Preferences::default(),
         profile: Arc::clone(keeper.profile()),
         keeper,
         sites,
@@ -433,6 +440,10 @@ pub fn run(addresses: &[String]) -> Result<()> {
     while browser.window.is_open() && !browser.tabs.is_empty() {
         frames.start();
         browser.handle_resize();
+        if browser.window.is_menu_pressed() == Some(crate::preferences::MENU) {
+            browser.open_settings();
+        }
+        browser.turn_preferences();
         browser.handle_keyboard();
         browser.handle_mouse();
         frames.mark(Phase::Input);
@@ -837,13 +848,7 @@ impl Browser {
         self.editing_address = false;
         self.forget_pointer();
         // The browser's own pages are made for a theme, which may have changed since.
-        let tab = self.tab();
-        let stale = tab.signal == Signal::Own && tab.dark != self.dark;
-        let own = tab.view.page().url().map(str::to_owned).filter(|_| stale);
-        let own = own.filter(|url| url.starts_with("wavelength://") && url != pages::FILE);
-        if let Some(url) = own {
-            self.navigate(&url, false);
-        }
+        self.retheme_page();
         // The window may have been resized while this tab was in the background.
         let viewport = self.viewport();
         self.tab_mut().view.resize(viewport);
@@ -1061,6 +1066,11 @@ impl Browser {
     /// Changes a setting, if that is what an address stands for. No page but the settings can
     /// use it.
     fn change_settings(&mut self, address: &str) -> bool {
+        // From the browser's own pages, the settings open as they do from the menu.
+        if address == SETTINGS_URL && self.tab().signal == Signal::Own {
+            self.open_settings();
+            return true;
+        }
         let rest = address.strip_prefix(pages::SET);
         let Some(query) = rest.and_then(|rest| rest.strip_prefix('?')) else {
             return rest == Some("");
@@ -1074,47 +1084,113 @@ impl Browser {
         for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
             let value = url::percent_decode(&value.replace('+', " "));
             match name {
-                "bar" => {
-                    self.bookmarks.refresh();
-                    if self.bookmarks.wants_bar() != (value == "on") {
-                        self.bookmarks.toggle_bar();
-                    }
-                    self.bar_changed();
-                }
-                _ => {
-                    if let Change::Refused(why) = self.settings.set(name, &value) {
-                        self.refused = Some(why);
-                    }
-                }
+                "bar" => self.show_bar(value == "on"),
+                _ => self.set(name, &value),
             }
         }
-        self.settings_changed();
+        self.theme_changed();
+        self.show_settings_again();
+        self.refused = None;
         true
     }
 
-    /// Shows the settings as they are now, in the window and on their page.
-    fn settings_changed(&mut self) {
-        let dark = is_dark(self.settings.theme);
-        if dark != self.dark {
-            self.dark = dark;
-            self.toolbar = Toolbar::new(dark);
-            self.list = List::new(dark);
-            self.prompt = Prompt::new(dark);
-            self.icons = crate::favicon::Icons::new(dark);
-            for tab in &mut self.tabs {
-                tab.icon = None;
-            }
-            self.panel_picture = None;
-            self.build_panel(true, true);
+    /// Changes a setting, and notes why if it cannot be.
+    fn set(&mut self, name: &str, value: &str) {
+        if let Change::Refused(why) = self.settings.set(name, value) {
+            self.refused = Some(why);
         }
-        let scroll = self.tab().view.scroll();
-        self.navigate(SETTINGS_URL, false);
-        self.tab_mut().view.set_scroll(scroll);
-        self.refused = None;
     }
 
-    /// Shows the settings: in the tab that has them, in place of a start page, or in a new tab.
+    /// Shows the bookmarks bar when there is something on it, or never.
+    fn show_bar(&mut self, shown: bool) {
+        self.bookmarks.refresh();
+        if self.bookmarks.wants_bar() != shown {
+            self.bookmarks.toggle_bar();
+        }
+        self.bar_changed();
+    }
+
+    /// Makes the window light or dark, as was chosen.
+    fn theme_changed(&mut self) {
+        let dark = is_dark(self.settings.theme);
+        if dark == self.dark {
+            return;
+        }
+        self.dark = dark;
+        self.toolbar = Toolbar::new(dark);
+        self.list = List::new(dark);
+        self.prompt = Prompt::new(dark);
+        self.icons = crate::favicon::Icons::new(dark);
+        for tab in &mut self.tabs {
+            tab.icon = None;
+        }
+        self.panel_picture = None;
+        self.build_panel(true, true);
+        self.retheme_page();
+        self.dirty = true;
+    }
+
+    /// Loads the page being shown again if it is one of the browser's own, made for a theme
+    /// the window no longer has.
+    fn retheme_page(&mut self) {
+        let tab = self.tab();
+        let stale = tab.signal == Signal::Own && tab.dark != self.dark;
+        let own = tab.view.page().url().map(str::to_owned).filter(|_| stale);
+        let own = own.filter(|url| url.starts_with("wavelength://") && url != pages::FILE);
+        if let Some(url) = own {
+            let scroll = self.tab().view.scroll();
+            self.navigate(&url, false);
+            self.tab_mut().view.set_scroll(scroll);
+        }
+    }
+
+    /// Draws the page of settings again, if that is the page being shown.
+    fn show_settings_again(&mut self) {
+        let tab = self.tab();
+        if tab.signal == Signal::Own && tab.view.page().url() == Some(SETTINGS_URL) {
+            let scroll = tab.view.scroll();
+            self.navigate(SETTINGS_URL, false);
+            self.tab_mut().view.set_scroll(scroll);
+        }
+    }
+
+    /// What the window of settings shows.
+    fn shown_settings(&self) -> Chosen {
+        Chosen::of(&self.settings, self.bookmarks.wants_bar())
+    }
+
+    /// Does what people did in the window of settings.
+    fn turn_preferences(&mut self) {
+        let asked = self.preferences.turn(&self.shown_settings());
+        if asked.is_empty() {
+            return;
+        }
+        for asked in asked {
+            match asked {
+                Asked::Set(name, value) => self.set(name, &value),
+                Asked::Bar(shown) => self.show_bar(shown),
+                Asked::Forget => {
+                    self.sites.forget_all();
+                    self.sites.know(self.bookmarks.list());
+                    self.visits.clear();
+                }
+                Asked::SignOut => {
+                    self.profile.clear();
+                    self.keeper.save();
+                }
+            }
+        }
+        self.refused = None;
+        self.theme_changed();
+        self.show_settings_again();
+    }
+
+    /// Shows the settings: in a window of their own where the system has such, or else in the tab
+    /// that has them, in place of a start page, or in a new tab.
     fn open_settings(&mut self) {
+        if self.preferences.show(&self.shown_settings()) {
+            return;
+        }
         let shows =
             |tab: &Tab, url: &str| tab.signal == Signal::Own && tab.view.page().url() == Some(url);
         if let Some(index) = self.tabs.iter().position(|tab| shows(tab, SETTINGS_URL)) {

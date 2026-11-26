@@ -24,7 +24,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "=0.6.5", optional = true }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSCalendar", "NSDate", "NSGeometry", "NSObject", "NSString", "NSTimeZone", "NSURL"], optional = true }
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSActionCell", "NSAlert", "NSApplication", "NSButton", "NSCell", "NSColor", "NSColorSpace", "NSColorWell", "NSControl", "NSCursor", "NSDatePicker", "NSDatePickerCell", "NSEvent", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSText", "NSTextField", "NSView", "NSWindow", "objc2-core-foundation"], optional = true }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSActionCell", "NSAlert", "NSApplication", "NSButton", "NSButtonCell", "NSCell", "NSColor", "NSColorSpace", "NSColorWell", "NSControl", "NSCursor", "NSDatePicker", "NSDatePickerCell", "NSEvent", "NSGridView", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPopUpButton", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSStackView", "NSTabViewController", "NSTabViewItem", "NSText", "NSTextField", "NSUserInterfaceLayout", "NSView", "NSViewController", "NSWindow", "objc2-core-foundation"], optional = true }
 
 [features]
 # The `browse` command: a window with an address bar. Off by default so the

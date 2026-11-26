@@ -83,6 +83,8 @@ mod pages;
 #[cfg(feature = "window")]
 mod pdf;
 #[cfg(feature = "window")]
+mod preferences;
+#[cfg(feature = "window")]
 mod prompt;
 #[cfg(feature = "window")]
 mod settings;
