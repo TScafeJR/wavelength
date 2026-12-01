@@ -1,5 +1,6 @@
 //! The rendering engine proper: styles, layout and paint.
 
+pub mod blend;
 pub mod canvas;
 pub mod cascade;
 pub mod emoji;

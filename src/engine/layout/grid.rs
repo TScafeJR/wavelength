@@ -164,22 +164,38 @@ impl Layout<'_> {
         explicit(rows, style.grid_areas.len(), style.grid_auto_rows);
         let column_axis = Axis::new(style, &style.grid_template_columns, columns.len(), true);
         let row_axis = Axis::new(style, &style.grid_template_rows, rows.len(), false);
-        if columns.is_empty() {
-            columns.push(style.grid_auto_columns);
+        // Items flow along rows, or down columns with `grid-auto-flow: column`. Placement is the
+        // same either way, with the two directions swapped: it fills the tracks across the flow,
+        // whose number is set, and adds tracks along it as they are needed.
+        let (by_column, dense) = style.grid_auto_flow;
+        let (along_auto, across_auto) = match by_column {
+            true => (style.grid_auto_columns, style.grid_auto_rows),
+            false => (style.grid_auto_rows, style.grid_auto_columns),
+        };
+        let (along_tracks, across_tracks): (&mut Vec<Track>, &mut Vec<Track>) = match by_column {
+            true => (columns, rows),
+            false => (rows, columns),
+        };
+        if across_tracks.is_empty() {
+            across_tracks.push(across_auto);
         }
+        // Which cells are taken, by the track along the flow and then across it.
         let mut occupied: Vec<Vec<bool>> = Vec::new();
-        let fits =
-            |occupied: &Vec<Vec<bool>>, row: usize, column: usize, rows: usize, columns: usize| {
-                (row..row + rows).all(|r| {
-                    (column..column + columns).all(|c| {
-                        !occupied
-                            .get(r)
-                            .and_then(|line| line.get(c))
-                            .copied()
-                            .unwrap_or(false)
-                    })
+        let fits = |occupied: &Vec<Vec<bool>>,
+                    along: usize,
+                    across: usize,
+                    alongs: usize,
+                    acrosses: usize| {
+            (along..along + alongs).all(|a| {
+                (across..across + acrosses).all(|c| {
+                    !occupied
+                        .get(a)
+                        .and_then(|line| line.get(c))
+                        .copied()
+                        .unwrap_or(false)
                 })
-            };
+            })
+        };
         let mut cursor = (0usize, 0usize);
         let mut wanted = Vec::new();
         for (index, kind) in kinds.into_iter().enumerate() {
@@ -187,68 +203,87 @@ impl Layout<'_> {
             let column =
                 column_axis.place(&item_style.grid_column_start, &item_style.grid_column_end);
             let row = row_axis.place(&item_style.grid_row_start, &item_style.grid_row_end);
-            wanted.push((index, kind, item_style, column, row));
+            let (along, across) = if by_column {
+                (column, row)
+            } else {
+                (row, column)
+            };
+            wanted.push((index, kind, item_style, along, across));
         }
-        // Those with a row of their own go first; the others fill in around them.
-        wanted.sort_by_key(|(index, .., row)| (row.0.is_none(), *index));
+        // Those with a place along the flow of their own go first; the others fill in around them.
+        // Those placed in both directions go first, then those with a place along the flow, and
+        // the others fill in around them.
+        wanted.sort_by_key(|(index, _, _, along, across)| {
+            let order = match (along.0, across.0) {
+                (Some(_), Some(_)) => 0,
+                (Some(_), None) => 1,
+                _ => 2,
+            };
+            (order, *index)
+        });
         let mut placed: Vec<(usize, GridItem)> = Vec::new();
-        for (index, kind, item_style, column_place, row_place) in wanted {
-            let (column_start, column_span) = column_place;
-            let (row_start, row_span) = row_place;
-            // Implicit columns appear when a placement reaches past the explicit ones.
-            let needed = column_start.unwrap_or(0) + column_span;
-            while columns.len() < needed {
-                columns.push(style.grid_auto_columns);
+        for (index, kind, item_style, along_place, across_place) in wanted {
+            let (along_start, along_span) = along_place;
+            let (across_start, across_span) = across_place;
+            // Implicit tracks across the flow appear when a placement reaches past the explicit ones.
+            let needed = across_start.unwrap_or(0) + across_span;
+            while across_tracks.len() < needed {
+                across_tracks.push(across_auto);
             }
-            let count = columns.len();
-            let (row, column) = match (row_start, column_start) {
-                (Some(row), Some(column)) => (row, column),
-                (Some(row), None) => {
-                    let column = (0..=count - column_span)
-                        .find(|&column| fits(&occupied, row, column, row_span, column_span))
+            let count = across_tracks.len();
+            let (along, across) = match (along_start, across_start) {
+                (Some(along), Some(across)) => (along, across),
+                (Some(along), None) => {
+                    let across = (0..=count.saturating_sub(across_span))
+                        .find(|&across| fits(&occupied, along, across, along_span, across_span))
                         .unwrap_or(0);
-                    (row, column)
+                    (along, across)
                 }
-                (None, Some(column)) => {
-                    let mut row = if column < cursor.1 {
-                        cursor.0 + 1
-                    } else {
-                        cursor.0
+                (None, Some(across)) => {
+                    // Packed densely, every item looks from the start for the first room.
+                    let mut along = match dense {
+                        true => 0,
+                        false if across < cursor.1 => cursor.0 + 1,
+                        false => cursor.0,
                     };
-                    while !fits(&occupied, row, column, row_span, column_span) {
-                        row += 1;
+                    while !fits(&occupied, along, across, along_span, across_span) {
+                        along += 1;
                     }
-                    cursor = (row, column + column_span);
-                    (row, column)
+                    cursor = (along, across + across_span);
+                    (along, across)
                 }
                 (None, None) => {
-                    let (mut row, mut column) = cursor;
+                    let (mut along, mut across) = if dense { (0, 0) } else { cursor };
                     loop {
-                        if column + column_span > count {
-                            row += 1;
-                            column = 0;
+                        if across + across_span > count {
+                            along += 1;
+                            across = 0;
                         }
-                        if fits(&occupied, row, column, row_span, column_span) {
+                        if fits(&occupied, along, across, along_span, across_span) {
                             break;
                         }
-                        column += 1;
+                        across += 1;
                     }
-                    cursor = (row, column + column_span);
-                    (row, column)
+                    cursor = (along, across + across_span);
+                    (along, across)
                 }
             };
-            while occupied.len() < row + row_span {
+            while occupied.len() < along + along_span {
                 occupied.push(vec![false; count]);
             }
-            for line in &mut occupied[row..row + row_span] {
+            for line in &mut occupied[along..along + along_span] {
                 if line.len() < count {
                     line.resize(count, false);
                 }
-                for cell in &mut line[column..column + column_span] {
+                for cell in &mut line[across..across + across_span] {
                     *cell = true;
                 }
             }
             let model = self.model(&item_style, content_w);
+            let ((row, row_span), (column, column_span)) = match by_column {
+                true => ((across, across_span), (along, along_span)),
+                false => ((along, along_span), (across, across_span)),
+            };
             let item = GridItem {
                 kind,
                 margin: model.margin_or_zero(),
@@ -262,8 +297,8 @@ impl Layout<'_> {
         }
         placed.sort_by_key(|(index, _)| *index);
         let items = placed.into_iter().map(|(_, item)| item).collect();
-        while rows.len() < occupied.len() {
-            rows.push(style.grid_auto_rows);
+        while along_tracks.len() < occupied.len() {
+            along_tracks.push(along_auto);
         }
         (items, out_of_flow)
     }
@@ -306,6 +341,9 @@ impl Layout<'_> {
         let mut order: Vec<usize> = (0..spans.len()).collect();
         order.sort_by_key(|&item| spans[item].1);
         let mut grown: Vec<Lu> = base.clone();
+        // Whether a track's growth limit has been set, by a length or by its items; until then
+        // it may grow without end.
+        let mut capped: Vec<bool> = limit.iter().map(Option::is_some).collect();
         for &item in &order {
             let (start, span) = spans[item];
             let range = start..(start + span).min(count);
@@ -329,7 +367,34 @@ impl Layout<'_> {
                     _ => minimum,
                 };
                 let current: Lu = range.clone().map(|index| base[index]).sum::<Lu>() + gaps;
-                let extra = wanted - current;
+                let mut extra = wanted - current;
+                // An item across several tracks shares what it needs among them equally, each up
+                // to as far as its own items would have it grow, and only past that when all are.
+                if span > 1 && extra.0 > 0 {
+                    let cap = |index: usize| match limit[index] {
+                        Some(length) => Some(length),
+                        None => capped[index].then_some(grown[index]),
+                    };
+                    let mut open: Vec<usize> = intrinsic
+                        .iter()
+                        .copied()
+                        .filter(|&index| cap(index).is_none_or(|cap| cap > base[index]))
+                        .collect();
+                    while extra.0 > 0 && !open.is_empty() {
+                        let share = (extra / open.len() as i32).max(Lu(1));
+                        let mut next = Vec::new();
+                        for &index in &open {
+                            let room = cap(index).map_or(extra, |cap| cap - base[index]);
+                            let given = share.min(room).min(extra);
+                            base[index] += given;
+                            extra -= given;
+                            if room > given {
+                                next.push(index);
+                            }
+                        }
+                        open = next;
+                    }
+                }
                 if extra.0 > 0 {
                     let share = extra / intrinsic.len() as i32;
                     let mut remainder = extra - share * intrinsic.len() as i32;
@@ -360,13 +425,25 @@ impl Layout<'_> {
                     .sum::<Lu>()
                     + gaps;
                 let extra = wanted - current;
+                // Across several tracks, those whose items have already set how far they grow
+                // keep to it, and the others take the extra; if there are none, all share it.
+                let unset: Vec<usize> = growable
+                    .iter()
+                    .copied()
+                    .filter(|&index| span > 1 && !capped[index])
+                    .collect();
+                let takers = if unset.is_empty() { &growable } else { &unset };
                 let share = if extra.0 > 0 {
-                    extra / growable.len() as i32
+                    extra / takers.len() as i32
                 } else {
                     Lu::ZERO
                 };
                 for &index in &growable {
-                    grown[index] = grown[index].max(base[index]) + share;
+                    grown[index] = grown[index].max(base[index]);
+                    capped[index] = true;
+                }
+                for &index in takers {
+                    grown[index] += share;
                 }
             }
         }
@@ -396,10 +473,13 @@ impl Layout<'_> {
                         })
                         .sum();
                     if flex > 0.0 {
-                        let fixed: Lu = range
-                            .filter(|&index| !is_flex(&tracks[index]))
-                            .map(|index| sizes[index])
-                            .sum();
+                        // The gaps between the tracks an item crosses are space it already has.
+                        let gaps = gap * (range.len() as i32 - 1).max(0);
+                        let fixed: Lu = gaps
+                            + range
+                                .filter(|&index| !is_flex(&tracks[index]))
+                                .map(|index| sizes[index])
+                                .sum::<Lu>();
                         fraction =
                             fraction.max((contribution(item).1 - fixed).to_f32() / flex.max(1.0));
                     }

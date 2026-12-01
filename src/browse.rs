@@ -18,7 +18,9 @@ use crate::edit::{self, Edit, Selection, Step, UndoStack};
 use crate::engine::raster::rounded_rect_coverage;
 use crate::engine::style::Pointer;
 use crate::error::{Error, Result};
+use crate::find;
 use crate::image::Image;
+use crate::inspect::{self, Inspector};
 use crate::keep::Keeper;
 use crate::net::{self, Request};
 use crate::page::{Page, Viewport};
@@ -36,6 +38,7 @@ use crate::suggest::{self, Choice, List, Row};
 use crate::toolbar::{self, Action, Toolbar};
 use crate::url;
 use crate::view::{Outcome, View};
+use crate::vim::{self, Command};
 
 /// Set this environment variable to a file path to save the first frame there and exit.
 /// It exists so the window can be checked without a person watching it.
@@ -57,6 +60,8 @@ const HISTORY_URL: &str = "wavelength://history";
 const BOOKMARKS_URL: &str = "wavelength://bookmarks";
 const PANEL_URL: &str = "wavelength://atlas";
 const SETTINGS_URL: &str = pages::SETTINGS;
+/// How far the bar text is found with is from the edges of the page.
+const FIND_GAP: u32 = 10;
 /// How wide Atlas is beside the page, at most.
 const PANEL_WIDTH: u32 = 360;
 
@@ -92,6 +97,57 @@ struct Tab {
     icon: Option<((u64, u64), Option<String>)>,
     /// Whether its page was made for a dark window.
     dark: bool,
+    /// The page it is going to, while that is on its way.
+    pending: Option<Pending>,
+}
+
+/// A page being fetched in the background, so that the window keeps going meanwhile.
+struct Pending {
+    request: Request,
+    record: bool,
+    initiator: Option<String>,
+    started: Instant,
+    /// What the address bar and signal were before, to go back to if it is saved instead.
+    before: (String, Signal),
+    arrived: Receiver<Arrived>,
+}
+
+/// What was fetched for a page: the document, and what it refers to.
+struct Arrived {
+    response: crate::error::Result<net::Response>,
+    resources: HashMap<String, Option<Vec<u8>>>,
+}
+
+/// Finding text on the page being shown, while its bar is open.
+struct Finding {
+    /// What was typed, what of it is selected, and what was done to it, to take back.
+    query: String,
+    selection: Selection,
+    history: UndoStack,
+    /// Whether keys go to it.
+    focused: bool,
+    /// The matches, from the top, and which of them is shown.
+    found: Vec<find::Found>,
+    current: usize,
+    /// What they were found in and for: the page, its look then, and what was typed.
+    key: Option<(usize, (u64, u64), String)>,
+    /// When the page was last looked through.
+    searched: Option<Instant>,
+}
+
+impl Finding {
+    fn new(query: String) -> Self {
+        Self {
+            selection: Selection::all(&query),
+            query,
+            history: UndoStack::default(),
+            focused: true,
+            found: Vec::new(),
+            current: 0,
+            key: None,
+            searched: None,
+        }
+    }
 }
 
 /// What is offered while an address is typed.
@@ -115,6 +171,8 @@ struct Offer {
 
 struct Browser {
     window: Window,
+    /// Whether pages are fetched in the background. Snapshots wait for them instead.
+    loads_behind: bool,
     typed: Receiver<char>,
     size: (usize, usize),
     /// Never empty while the window is open: closing the last tab ends the loop.
@@ -127,6 +185,19 @@ struct Browser {
     refused: Option<String>,
     /// The window of settings, where the system has such windows.
     preferences: Preferences,
+    /// The keys of Vim as they are pressed, where those are wanted.
+    vim: vim::Keys,
+    /// Letters over what can be pressed on the page, while one is typed, with their pictures
+    /// and what the page was like when they were put there.
+    hints: Option<(vim::Hints, vim::Chips, HintKey)>,
+    /// The addresses of tabs that were closed, the last one last.
+    closed: Vec<String>,
+    /// Text being found on the page, the bar it is typed in, what the mouse is over there, and
+    /// what was looked for when the bar was last closed.
+    find: Option<Finding>,
+    find_bar: find::FindBar,
+    find_hover: Option<find::Action>,
+    last_find: String,
     /// The cookies and storage of sites.
     profile: Arc<Profile>,
     keeper: Keeper,
@@ -179,8 +250,11 @@ struct Browser {
     prompt_hover: Option<Answer>,
     /// When the page last scrolled, while its scroll bar is showing.
     scrolled: Option<Instant>,
-    /// The page as it was last drawn.
+    /// The page as it was last drawn, and what it was drawn from.
     sheet: Image,
+    sheet_key: Option<SheetKey>,
+    /// Whether the page being shown moved by itself in this turn.
+    moving: bool,
     frame: Vec<u32>,
     /// Whether the page has to be drawn again.
     dirty: bool,
@@ -195,12 +269,28 @@ struct Browser {
     panel: Option<View>,
     /// What the panel was drawn from, the page it was about, and whether it is out of date.
     panel_html: String,
+    /// The same without the answer being written, which is put in as it arrives.
+    panel_outline: String,
     panel_for: String,
     panel_stale: bool,
     /// Whether keys go to the panel, the mouse button was pressed on it, and is over it.
     panel_focused: bool,
     panel_pressed: bool,
     panel_pointed: bool,
+    /// The console, shown in the panel's place while it is open, and the page whose console
+    /// it has taken in, with how much of it.
+    inspect: Inspector,
+    #[cfg_attr(
+        not(feature = "js"),
+        allow(dead_code, reason = "without scripts there is no console to read")
+    )]
+    console_seen: (Option<u64>, u64),
+    /// The menu of a right click: where it is in the window and what on the page it is about,
+    /// and which of its choices the mouse is over.
+    menu: inspect::Menu,
+    menu_at: Option<((f32, f32), (f32, f32))>,
+    menu_hover: Option<inspect::Choice>,
+    right_was_down: bool,
 }
 
 /// Bands of a page painted for one look of it, by their number down the page.
@@ -213,17 +303,42 @@ struct Tiles {
 /// its width.
 type PictureKey = ((u64, u64), u32, u32, u32);
 
-/// Set this to see how long frames take, every two seconds.
+/// What the sheet with the page on it was drawn from: the page, its look, its scroll position,
+/// the scale, the size of the view, and whether the scroll bar shows.
+type SheetKey = (usize, (u64, u64), u32, (u32, u32, u32), bool);
+
+/// What a page was like when letters were put over it: the tab, and how far it was scrolled.
+type HintKey = (usize, u32);
+
+/// The most links that get letters, and the most closed tabs that are remembered.
+const MOST_HINTS: usize = 400;
+const MOST_CLOSED: usize = 25;
+
+/// Set this to see how long frames take: every two seconds, and each slow frame by itself.
+/// It is written to the terminal and to `frames.log` where the browser keeps its things.
 const FRAMES_ENV: &str = "WAVELENGTH_FRAMES";
+/// A frame this long is written down by itself.
+const SLOW_FRAME: Duration = Duration::from_millis(80);
 
 /// A part of a frame.
 #[derive(Clone, Copy)]
 enum Phase {
     Input,
+    /// Pages arriving, and the scripts of every open page.
     Scripts,
+    /// Atlas, the console and the other things beside the page.
+    Beside,
     Draw,
     Show,
 }
+
+const PHASES: [&str; 5] = [
+    "input",
+    "pages and scripts",
+    "atlas and panels",
+    "draw",
+    "show",
+];
 
 /// How long frames took, and the parts of them, while that is wanted.
 struct Frames {
@@ -231,8 +346,10 @@ struct Frames {
     since: Instant,
     began: Instant,
     last: Instant,
-    /// Time in each part, the longest frame, frames and frames that were drawn.
-    spent: [Duration; 4],
+    /// Time in each part, in this frame alone, the longest frame, frames and frames that
+    /// were drawn.
+    spent: [Duration; 5],
+    frame: [Duration; 5],
     longest: Duration,
     count: u32,
     drawn: u32,
@@ -246,7 +363,8 @@ impl Frames {
             since: now,
             began: now,
             last: now,
-            spent: [Duration::ZERO; 4],
+            spent: [Duration::ZERO; 5],
+            frame: [Duration::ZERO; 5],
             longest: Duration::ZERO,
             count: 0,
             drawn: 0,
@@ -257,6 +375,21 @@ impl Frames {
         if self.on {
             self.began = Instant::now();
             self.last = self.began;
+            self.frame = [Duration::ZERO; 5];
+        }
+    }
+
+    /// Writes a line to the terminal and to the file.
+    fn write(line: &str) {
+        use std::io::Write;
+        eprintln!("{line}");
+        let file = crate::disk::folder().map(|folder| folder.join("frames.log"));
+        let file = file.and_then(|path| {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).append(true).open(path).ok()
+        });
+        if let Some(mut file) = file {
+            let _ = writeln!(file, "{line}");
         }
     }
 
@@ -264,24 +397,41 @@ impl Frames {
         if self.on {
             let now = Instant::now();
             self.spent[phase as usize] += now - self.last;
+            self.frame[phase as usize] += now - self.last;
             self.last = now;
         }
     }
 
-    fn end(&mut self, drawn: bool) {
+    /// `about` says what was shown, where a frame was slow.
+    fn end(&mut self, drawn: bool, about: impl Fn() -> String) {
         if !self.on {
             return;
         }
         self.count += 1;
         self.drawn += u32::from(drawn);
-        self.longest = self.longest.max(self.began.elapsed());
+        let took = self.began.elapsed();
+        self.longest = self.longest.max(took);
+        if took >= SLOW_FRAME {
+            let parts: Vec<String> = PHASES
+                .iter()
+                .zip(self.frame)
+                .filter(|(_, spent)| spent.as_millis() > 0)
+                .map(|(name, spent)| format!("{name} {} ms", spent.as_millis()))
+                .collect();
+            Self::write(&format!(
+                "slow frame {} ms: {}; {}",
+                took.as_millis(),
+                parts.join(", "),
+                about()
+            ));
+        }
         let over = self.since.elapsed();
         if over < Duration::from_secs(2) {
             return;
         }
         let each = |spent: Duration| spent.as_secs_f64() * 1000.0 / f64::from(self.count.max(1));
-        eprintln!(
-            "{:.0} fps, {} of {} drawn; per frame: input {:.1} ms, scripts {:.1}, draw {:.1}, show {:.1}; longest {:.1}",
+        Self::write(&format!(
+            "{:.0} fps, {} of {} drawn; per frame: input {:.1} ms, pages and scripts {:.1}, atlas and panels {:.1}, draw {:.1}, show {:.1}; longest {:.1}",
             f64::from(self.count) / over.as_secs_f64(),
             self.drawn,
             self.count,
@@ -289,8 +439,9 @@ impl Frames {
             each(self.spent[1]),
             each(self.spent[2]),
             each(self.spent[3]),
+            each(self.spent[4]),
             self.longest.as_secs_f64() * 1000.0
-        );
+        ));
         *self = Self::new();
     }
 }
@@ -339,12 +490,18 @@ fn display_scale() -> u32 {
 /// Opens the browser window with one tab per address, or a start page, and runs until it is closed.
 pub fn run(addresses: &[String]) -> Result<()> {
     let window_error = |error: minifb::Error| Error::Window(error.to_string());
-    let size = (1100, 760);
+    // The window fills the screen but for the menu bar and the Dock. Snapshots keep a size of
+    // their own, so that pictures of the window compare.
+    let filling = cursor::filling().filter(|_| std::env::var_os(SNAPSHOT_ENV).is_none());
+    let size = filling.map_or((1100, 760), |(size, _)| size);
     let options = WindowOptions {
         resize: true,
         ..WindowOptions::default()
     };
     let mut window = Window::new("Wavelength", size.0, size.1, options).map_err(window_error)?;
+    if let Some((_, (x, y))) = filling {
+        window.set_position(x, y);
+    }
     window.set_target_fps(60);
     if std::env::var_os(SNAPSHOT_ENV).is_none() {
         Preferences::add_menu(&mut window);
@@ -371,6 +528,7 @@ pub fn run(addresses: &[String]) -> Result<()> {
     };
     let dark = is_dark(settings.theme);
     let mut browser = Browser {
+        loads_behind: std::env::var_os(SNAPSHOT_ENV).is_none(),
         window,
         typed,
         size,
@@ -380,6 +538,13 @@ pub fn run(addresses: &[String]) -> Result<()> {
         settings,
         refused: None,
         preferences: Preferences::default(),
+        vim: vim::Keys::default(),
+        hints: None,
+        closed: Vec::new(),
+        find: None,
+        find_bar: find::FindBar::new(dark),
+        find_hover: None,
+        last_find: String::new(),
         profile: Arc::clone(keeper.profile()),
         keeper,
         sites,
@@ -412,6 +577,8 @@ pub fn run(addresses: &[String]) -> Result<()> {
         prompt_hover: None,
         scrolled: None,
         sheet: Image::new(1, 1, [255, 255, 255, 255]),
+        sheet_key: None,
+        moving: false,
         frame: Vec::new(),
         dirty: true,
         tiles: None,
@@ -423,11 +590,18 @@ pub fn run(addresses: &[String]) -> Result<()> {
         },
         panel: None,
         panel_html: String::new(),
+        panel_outline: String::new(),
         panel_for: String::new(),
         panel_stale: false,
         panel_focused: false,
         panel_pressed: false,
         panel_pointed: false,
+        inspect: Inspector::default(),
+        console_seen: (None, 0),
+        menu: inspect::Menu::new(dark),
+        menu_at: None,
+        menu_hover: None,
+        right_was_down: false,
     };
     if addresses.is_empty() {
         browser.open_tab(&browser.home(), None);
@@ -459,13 +633,16 @@ pub fn run(addresses: &[String]) -> Result<()> {
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
+        browser.turn_pending();
         browser.run_scripts();
+        frames.mark(Phase::Scripts);
         browser.turn_atlas();
+        browser.turn_inspect();
         browser.turn_icons();
         #[cfg(feature = "js")]
         cursor::publish_display(browser.size, browser.scale);
         browser.keeper.turn();
-        frames.mark(Phase::Scripts);
+        frames.mark(Phase::Beside);
         if browser.tabs.is_empty() {
             break;
         }
@@ -477,7 +654,17 @@ pub fn run(addresses: &[String]) -> Result<()> {
             browser.window.update();
         }
         frames.mark(Phase::Show);
-        frames.end(drawn);
+        frames.end(drawn, || {
+            // Only the site is named, never the page.
+            let page = browser.tab().view.page();
+            let site = page.url().and_then(crate::policy::host).unwrap_or_default();
+            let beside = match (browser.atlas.open, browser.inspect.open) {
+                (true, _) => ", Atlas open",
+                (_, true) => ", console open",
+                _ => "",
+            };
+            format!("{} tabs, showing {site}{beside}", browser.tabs.len())
+        });
         if let Some(path) = &snapshot {
             return browser.save_frame(std::path::Path::new(path));
         }
@@ -502,7 +689,7 @@ impl Browser {
 
     fn viewport(&self) -> Viewport {
         let mut viewport = page_viewport(self.size, self.bookmarks.shows_bar());
-        if self.atlas.open {
+        if self.atlas.open || self.inspect.open {
             let room = self.panel_width() + toolbar::INSET;
             viewport.width = viewport.width.saturating_sub(room).max(1);
         }
@@ -548,6 +735,9 @@ impl Browser {
 
     /// Shows Atlas beside the page, or hides it.
     fn toggle_atlas(&mut self) {
+        // The console is in the same place, and makes way.
+        self.inspect.open = false;
+        self.inspect.picking = false;
         self.atlas.open = !self.atlas.open;
         self.panel = None;
         self.panel_html.clear();
@@ -580,33 +770,120 @@ impl Browser {
     /// Draws the panel again from what Atlas knows. Unless `force`, not while someone types in
     /// it or presses on it. `read` keeps what was typed in its fields.
     fn build_panel(&mut self, force: bool, read: bool) {
+        if self.inspect.open {
+            self.build_console(read);
+            return;
+        }
         if !self.atlas.open {
             return;
         }
+        let html = self.atlas.panel(&self.shown(false), self.dark);
+        if self.panel.is_some() && html == self.panel_html {
+            self.panel_stale = false;
+            return;
+        }
+        // An answer being written changes nothing but itself: its text is put in where it
+        // is, which is quick, and keeps what is typed and where the panel is scrolled to.
+        let answer = self.atlas.answer();
+        let outline = match &answer {
+            Some((_, text)) => html.replacen(text.as_str(), "", 1),
+            None => html.clone(),
+        };
+        let height = self.panel_viewport().height as f32;
+        if let (Some((element, text)), Some(panel)) = (&answer, &mut self.panel)
+            && outline == self.panel_outline
+            && outline != html
+        {
+            let room = |panel: &View| (panel.page().content_height() - height).max(0.0);
+            let followed = room(panel) > 0.0 && panel.scroll() >= room(panel) - 2.0;
+            let put = panel.still_page().is_some_and(|page| {
+                let found = page.select(element).ok();
+                let node = found.and_then(|found| found.first().copied());
+                node.is_some_and(|node| {
+                    page.mutate(|doc| doc.set_inner_html(node, text));
+                    true
+                })
+            });
+            if put {
+                // Read at its end, it is followed down as it grows.
+                let limit = room(panel);
+                if followed || panel.scroll() > limit {
+                    panel.set_scroll(limit);
+                }
+                self.panel_html = html;
+                self.dirty = true;
+                return;
+            }
+        }
+        // What is being typed in is typed in again afterwards, where it was left.
+        let mut typing = None;
         if let Some(panel) = &self.panel {
-            let busy = self.panel_pressed || (self.panel_focused && panel.is_typing());
-            if busy && !force {
+            if self.panel_pressed && !force {
                 self.panel_stale = true;
                 return;
             }
-            if read {
-                self.atlas.drafts = panel.page().drafts().into_iter().collect();
+            let page = panel.page();
+            if self.panel_focused && panel.is_typing() {
+                let field = page
+                    .focused()
+                    .and_then(|field| page.document().element(field));
+                typing = field.and_then(|field| field.attribute("name").map(str::to_owned));
+            }
+            if read || typing.is_some() {
+                self.atlas.drafts = page.drafts().into_iter().collect();
             }
         }
+        let read = read || typing.is_some();
         self.panel_stale = false;
-        let html = self.atlas.panel(&self.shown(false), self.dark);
-        if self.panel.is_some() && html == self.panel_html {
-            return;
-        }
+        // What was typed may be part of what is drawn.
+        let html = match read {
+            true => self.atlas.panel(&self.shown(false), self.dark),
+            false => html,
+        };
+        let outline = match self.atlas.answer() {
+            Some((_, text)) => html.replacen(text.as_str(), "", 1),
+            None => html.clone(),
+        };
         let viewport = self.panel_viewport();
         let scroll = self.panel.as_ref().map_or(0.0, View::scroll);
         let font = |url: &str| (url == pages::FONT_URL).then(|| pages::FONT.to_vec());
         let mut view = View::still(Page::open(&html, PANEL_URL, viewport, &mut |url| font(url)));
+        // A field that is typed in shows where, with a cursor that blinks.
+        if let Some(page) = view.still_page() {
+            page.show_caret();
+        }
         let limit = (view.page().content_height() - viewport.height as f32).max(0.0);
         view.set_scroll(scroll.min(limit));
         self.panel = Some(view);
         self.panel_html = html;
+        self.panel_outline = outline;
         self.dirty = true;
+        if let Some(name) = typing {
+            self.focus_panel_field(&name);
+        }
+    }
+
+    /// Puts the keyboard in a field of the panel, at the end of what it holds.
+    fn focus_panel_field(&mut self, name: &str) {
+        let Some(page) = self.panel.as_mut().and_then(View::still_page) else {
+            return;
+        };
+        let plain = name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let found = page
+            .select(&format!("[name='{name}']"))
+            .ok()
+            .filter(|_| plain);
+        if let Some(field) = found.and_then(|found| found.first().copied()) {
+            let end = page.value(field).len();
+            page.focus(Some(field));
+            page.select_text(field, Selection::at(end));
+            page.show_caret();
+            self.editing_address = false;
+            self.panel_focused = true;
+            self.dirty = true;
+        }
     }
 
     /// Works out where each tab's icon is when its page changes, and takes in icons that
@@ -632,6 +909,18 @@ impl Browser {
         let changed = self.atlas.turn();
         if let Some(link) = self.atlas.take_link() {
             self.open_tab(&link, None);
+        }
+        // What Atlas staged for this browser: pages to open, behind this one where asked.
+        for (url, background) in self.atlas.take_opens() {
+            let shown = self.active;
+            self.open_tab(&url, None);
+            if background {
+                self.switch_tab(shown);
+            }
+        }
+        // Something to answer or to read shows the panel, where it is.
+        if self.atlas.take_attention() && !self.atlas.open {
+            self.toggle_atlas();
         }
         if changed {
             self.add_found();
@@ -674,6 +963,255 @@ impl Browser {
         self.dirty = true;
     }
 
+    /// Shows the console beside the page, or hides it.
+    fn toggle_inspect(&mut self) {
+        self.inspect.open = !self.inspect.open;
+        self.inspect.picking = false;
+        if self.inspect.open {
+            self.atlas.open = false;
+            self.editing_address = false;
+            self.unfocus_find();
+            self.tab_mut().view.blur();
+        }
+        self.panel = None;
+        self.panel_html.clear();
+        // Opened, its line is ready to be typed on.
+        self.panel_focused = self.inspect.open;
+        self.panel_pressed = false;
+        let viewport = self.viewport();
+        self.tab_mut().view.resize(viewport);
+        self.scroll_by(0.0);
+        self.turn_inspect();
+        self.build_panel(true, true);
+        self.dirty = true;
+    }
+
+    /// Draws the console again. `read` keeps what is typed on its line.
+    fn build_console(&mut self, read: bool) {
+        let viewport = self.panel_viewport();
+        let room = |view: &View| (view.page().content_height() - viewport.height as f32).max(0.0);
+        // Scrolled back to read, it stays where it is; otherwise the newest line shows.
+        let mut kept = None;
+        if let Some(panel) = &self.panel {
+            if read {
+                let drafts = panel.page().drafts();
+                let typed = drafts.into_iter().find(|(name, _)| name == "code");
+                self.inspect.draft = typed.map(|(_, typed)| typed).unwrap_or_default();
+            }
+            kept = (panel.scroll() < room(panel) - 2.0).then(|| panel.scroll());
+        }
+        let html = self.inspect.panel(self.dark);
+        if self.panel.is_some() && html == self.panel_html {
+            return;
+        }
+        let font = |url: &str| (url == pages::FONT_URL).then(|| pages::FONT.to_vec());
+        let mut view = View::still(Page::open(&html, PANEL_URL, viewport, &mut |url| font(url)));
+        // A field that is typed in shows where, with a cursor that blinks.
+        if let Some(page) = view.still_page() {
+            page.show_caret();
+        }
+        let limit = room(&view);
+        view.set_scroll(kept.map_or(limit, |kept| kept.min(limit)));
+        if self.panel_focused
+            && let Some(page) = view.still_page()
+            && let Some(field) = page
+                .select("input")
+                .ok()
+                .and_then(|found| found.first().copied())
+        {
+            page.focus(Some(field));
+            page.select_text(field, Selection::at(self.inspect.draft.len()));
+            page.show_caret();
+        }
+        self.panel = Some(view);
+        self.panel_html = html;
+        self.dirty = true;
+    }
+
+    /// Takes in what the page has written to its console since this last looked.
+    fn turn_inspect(&mut self) {
+        if !self.inspect.open {
+            return;
+        }
+        #[cfg(feature = "js")]
+        {
+            let view = &mut self.tabs[self.active].view;
+            let number = view.number();
+            // Another page has a console of its own.
+            if number != self.console_seen.0 {
+                self.console_seen = (number, 0);
+                self.inspect.clear();
+                self.inspect.picked = None;
+                self.panel_html.clear();
+                self.panel = None;
+                self.dirty = true;
+            }
+            let mut fresh = Vec::new();
+            if let Some(live) = view.live_page() {
+                let (lines, all) = live.console_since(self.console_seen.1);
+                self.console_seen.1 = all;
+                fresh = lines;
+            }
+            for line in &fresh {
+                self.inspect.log(line);
+            }
+            if fresh.is_empty() && self.panel.is_some() {
+                return;
+            }
+        }
+        self.build_console(true);
+    }
+
+    /// Does what was asked on the console.
+    fn inspect_command(&mut self, target: &str) {
+        let verb = target[inspect::COMMAND.len()..].split(['?', '#']).next();
+        match verb.unwrap_or_default() {
+            "run" => {
+                let code = atlas::fields(target).remove("code").unwrap_or_default();
+                if code.trim().is_empty() {
+                    return;
+                }
+                self.inspect.asked(&code);
+                #[cfg(feature = "js")]
+                let outcome = match self.tabs[self.active].view.live_page() {
+                    Some(live) => live.evaluate(&code),
+                    None => Err("This page runs no scripts.".to_owned()),
+                };
+                #[cfg(not(feature = "js"))]
+                let outcome = Err("This browser was built without scripts.".to_owned());
+                // What it logged goes before what it came to.
+                self.inspect.draft.clear();
+                self.build_console(false);
+                self.turn_inspect();
+                self.inspect.answered(outcome);
+                self.inspect.draft.clear();
+                self.build_console(false);
+                self.refresh_picked();
+            }
+            "pick" => {
+                self.inspect.picking = !self.inspect.picking;
+                self.build_console(true);
+            }
+            "clear" => {
+                self.inspect.clear();
+                self.inspect.picked = None;
+                self.build_console(true);
+            }
+            "close" => self.toggle_inspect(),
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Describes the picked element again, as it is now.
+    fn refresh_picked(&mut self) {
+        if self.inspect.picked.is_none() {
+            return;
+        }
+        #[cfg(feature = "js")]
+        if let Some(live) = self.tabs[self.active].view.live_page() {
+            let described = live.evaluate(inspect::DESCRIBE).unwrap_or_default();
+            self.inspect.picked = inspect::Picked::read(&described);
+        }
+        self.build_console(true);
+    }
+
+    /// Looks at the element at a point of the page, in the console.
+    fn inspect_at(&mut self, (x, y): (f32, f32)) {
+        if !self.inspect.open {
+            self.toggle_inspect();
+        }
+        self.inspect.picking = false;
+        self.inspect.picked = None;
+        #[cfg(feature = "js")]
+        {
+            let view = &mut self.tabs[self.active].view;
+            let scroll = view.scroll();
+            let node = {
+                let page = view.page();
+                let mut at = page.hit_test_at(x, y, scroll);
+                while let Some(node) = at
+                    && page.document().element(node).is_none()
+                {
+                    at = page.document().node(node).parent;
+                }
+                at
+            };
+            match view.live_page() {
+                Some(live) => {
+                    live.inspect(node);
+                    let described = live.evaluate(inspect::DESCRIBE).unwrap_or_default();
+                    self.inspect.picked = inspect::Picked::read(&described);
+                    if self.inspect.picked.is_none() {
+                        self.inspect.say("Nothing could be picked there.");
+                    }
+                }
+                None => self
+                    .inspect
+                    .say("This page runs no scripts, so it cannot be inspected."),
+            }
+        }
+        #[cfg(not(feature = "js"))]
+        {
+            let _ = (x, y);
+            self.inspect.say("This browser was built without scripts.");
+        }
+        self.build_console(true);
+        self.dirty = true;
+    }
+
+    /// Does what was chosen on the menu of a right click at a point of the page.
+    fn choose_menu(&mut self, choice: inspect::Choice, place: (f32, f32)) {
+        match choice {
+            inspect::Choice::Back => self.go_back(),
+            inspect::Choice::Forward => self.go_forward(),
+            inspect::Choice::Reload => self.reload(),
+            inspect::Choice::Inspect => self.inspect_at(place),
+            inspect::Choice::Console => {
+                if !self.inspect.open {
+                    self.toggle_inspect();
+                }
+            }
+        }
+    }
+
+    /// Marks the element being looked at over the page.
+    fn draw_picked(&mut self, width: usize) {
+        const TINT: [u8; 3] = [80, 150, 240];
+        let Some(picked) = self.inspect.picked.as_ref().filter(|_| self.inspect.open) else {
+            return;
+        };
+        let (scale, viewport) = (self.scale as f32, self.viewport());
+        let scroll = self.tab().view.scroll();
+        let (left, top) = (toolbar::INSET as f32, self.top() as f32);
+        let (right, bottom) = (left + viewport.width as f32, top + viewport.height as f32);
+        let (x, y, wide, high) = picked.rect;
+        let (x, y) = (left + x, top + y - scroll);
+        let x0 = (x.max(left) * scale).floor() as usize;
+        let x1 = ((x + wide).min(right) * scale).ceil() as usize;
+        let y0 = (y.max(top) * scale).floor() as usize;
+        let y1 = ((y + high).min(bottom) * scale).ceil() as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for row in y0..y1 {
+            let Some(pixels) = self.frame.get_mut(row * width + x0..row * width + x1) else {
+                return;
+            };
+            let edge = row == y0 || row + 1 == y1;
+            let last = pixels.len().saturating_sub(1);
+            for (column, pixel) in pixels.iter_mut().enumerate() {
+                let [_, r, g, b] = pixel.to_be_bytes();
+                let amount = if edge || column == 0 || column == last {
+                    0.9
+                } else {
+                    0.3
+                };
+                *pixel = pack(mix([r, g, b], TINT, amount));
+            }
+        }
+    }
+
     /// What pressing a link or a button on the panel comes to.
     fn panel_outcome(&mut self, outcome: Outcome) {
         let target = match outcome {
@@ -681,7 +1219,9 @@ impl Browser {
             Outcome::Link(target) | Outcome::Window(target) => target,
             Outcome::Form(request) => request.url,
         };
-        if target.starts_with(atlas::COMMAND) {
+        if target.starts_with(inspect::COMMAND) {
+            self.inspect_command(&target);
+        } else if target.starts_with(atlas::COMMAND) {
             self.atlas_command(&target);
         } else if target.starts_with("https://") || target.starts_with("http://") {
             // Links into Atlas open beside the page they were about.
@@ -729,11 +1269,35 @@ impl Browser {
             "ask" => {
                 let question = field("question");
                 let web = fields.contains_key("web");
-                self.atlas.ask(&question, &self.shown(true), web);
+                let mut shown = self.shown(true);
+                // A picture of the page as it is shown goes along only when asked for.
+                if fields.contains_key("shot") {
+                    let view = &self.tabs[self.active].view;
+                    let picture = view.page().render_scaled(view.scroll(), 1);
+                    shown.picture = picture.png().ok();
+                }
+                self.atlas.ask(&question, &shown, web);
                 Some("question")
             }
             "stop" => {
                 self.atlas.stop();
+                None
+            }
+            "answer-now" => {
+                self.atlas.answer_now();
+                None
+            }
+            "act" | "dismiss" => {
+                self.atlas.answer_staged(verb == "act");
+                None
+            }
+            "drop-note" => {
+                self.atlas
+                    .drop_told(field("at").parse().unwrap_or(usize::MAX));
+                None
+            }
+            "menu" => {
+                self.atlas.toggle_menu();
                 None
             }
             "new-chat" => {
@@ -747,6 +1311,10 @@ impl Browser {
         }
         self.panel_focused = false;
         self.build_panel(true, false);
+        // After a question the next one can be typed at once.
+        if verb == "ask" {
+            self.focus_panel_field("question");
+        }
     }
 
     /// Scrolls the panel.
@@ -795,6 +1363,7 @@ impl Browser {
             pdf: None,
             icon: None,
             dark: self.dark,
+            pending: None,
         });
         if let Some(left) = self.tabs.get_mut(self.active) {
             left.view.hush();
@@ -810,6 +1379,15 @@ impl Browser {
         }
         self.tabs[index].view.hush();
         let closed = self.tabs.remove(index);
+        if let Some(address) = closed
+            .history
+            .current()
+            .filter(|url| bookmarks::can_keep(url))
+        {
+            self.closed.push(address.to_owned());
+            let over = self.closed.len().saturating_sub(MOST_CLOSED);
+            self.closed.drain(..over);
+        }
         #[cfg(feature = "js")]
         if let Some((page, number)) = closed.opener
             && let Some(opener) = self.tab_of(page)
@@ -846,6 +1424,7 @@ impl Browser {
         }
         self.active = index;
         self.editing_address = false;
+        self.close_find();
         self.forget_pointer();
         // The browser's own pages are made for a theme, which may have changed since.
         self.retheme_page();
@@ -870,13 +1449,14 @@ impl Browser {
         request: Request,
         record: bool,
         initiator: Option<&str>,
+        arrived: Option<Arrived>,
+        started: Instant,
     ) -> (View, String, Signal) {
         let target = &request.url.clone();
         let sends = request.method == "POST";
         let viewport = self.viewport();
         // Work out what to show first: the markup, the address it resolves links against,
         // and the address to display.
-        let started = Instant::now();
         let now = SystemTime::now();
         let mut visited = false;
         let mut lost = false;
@@ -924,7 +1504,7 @@ impl Browser {
                 )
             }
             BLANK_URL => (String::new(), BLANK_URL.to_owned(), BLANK_URL.to_owned()),
-            _ => match net::load(request, Some(&self.profile), initiator) {
+            _ => match self.fetched(arrived, request, initiator) {
                 Ok(response) if self.should_save(&response) => {
                     self.downloaded = true;
                     let name = response.disposition.as_deref().and_then(net::file_name);
@@ -1009,6 +1589,23 @@ impl Browser {
         }
         self.opened_pdf = pdf;
         (view, shown, signal)
+    }
+
+    /// The document that arrived in the background, with what it refers to kept for opening
+    /// it, or the document fetched now.
+    fn fetched(
+        &mut self,
+        arrived: Option<Arrived>,
+        request: Request,
+        initiator: Option<&str>,
+    ) -> crate::error::Result<net::Response> {
+        match arrived {
+            Some(arrived) => {
+                self.cache.extend(arrived.resources);
+                arrived.response
+            }
+            None => net::load(request, Some(&self.profile), initiator),
+        }
     }
 
     /// Loads `target` in the current tab. `record` adds it to the tab's back and forward list.
@@ -1120,6 +1717,8 @@ impl Browser {
         self.toolbar = Toolbar::new(dark);
         self.list = List::new(dark);
         self.prompt = Prompt::new(dark);
+        self.find_bar = find::FindBar::new(dark);
+        self.menu = inspect::Menu::new(dark);
         self.icons = crate::favicon::Icons::new(dark);
         for tab in &mut self.tabs {
             tab.icon = None;
@@ -1161,7 +1760,9 @@ impl Browser {
 
     /// Does what people did in the window of settings.
     fn turn_preferences(&mut self) {
-        let asked = self.preferences.turn(&self.shown_settings());
+        let settings = &self.settings;
+        let bar = self.bookmarks.wants_bar();
+        let asked = self.preferences.turn(|| Chosen::of(settings, bar));
         if asked.is_empty() {
             return;
         }
@@ -1306,7 +1907,9 @@ impl Browser {
 
     /// Loads a page in the current tab, on behalf of the one at `initiator` if there is one.
     fn go(&mut self, request: Request, record: bool, initiator: Option<&str>) {
+        let started = Instant::now();
         let tab = self.tab_mut();
+        let before = (tab.address.clone(), tab.signal);
         tab.view.hush();
         tab.address = if request.url == START_URL {
             String::new()
@@ -1315,16 +1918,84 @@ impl Browser {
         };
         tab.signal = Signal::Loading;
         self.editing_address = false;
+        // What comes over the network is waited for in the background, with the window still
+        // going and the wave moving in the address bar.
+        let web = request.url.starts_with("https://") || request.url.starts_with("http://");
+        if web && self.loads_behind {
+            let (sender, arrived) = mpsc::channel();
+            let (profile, viewport) = (Arc::clone(&self.profile), self.viewport());
+            let (asked, from) = (request.clone(), initiator.map(str::to_owned));
+            std::thread::spawn(move || {
+                let response = net::load(asked, Some(&profile), from.as_deref());
+                let mut resources = HashMap::new();
+                if let Ok(response) = &response
+                    && let Some(html) = response.document()
+                {
+                    let profile = Some(&*profile);
+                    Page::fetch_resources(&html, &response.url, viewport, &mut resources, profile);
+                }
+                let _ = sender.send(Arrived {
+                    response,
+                    resources,
+                });
+            });
+            self.tab_mut().pending = Some(Pending {
+                request,
+                record,
+                initiator: initiator.map(str::to_owned),
+                started,
+                before,
+                arrived,
+            });
+            self.dirty = true;
+            return;
+        }
+        self.tab_mut().pending = None;
         // Loading holds the window up, so it says so first.
         if self.redraw().is_ok() {
             let _ = self.present();
         }
+        self.arrive(request, record, initiator, None, (started, before));
+    }
 
+    /// Opens the pages that have arrived in the background, in whichever tab asked for them.
+    fn turn_pending(&mut self) {
+        let active = self.active;
+        for index in 0..self.tabs.len() {
+            let Some(pending) = &self.tabs[index].pending else {
+                continue;
+            };
+            let Ok(arrived) = pending.arrived.try_recv() else {
+                continue;
+            };
+            let Some(pending) = self.tabs[index].pending.take() else {
+                continue;
+            };
+            self.active = index;
+            let (request, record, initiator) = (pending.request, pending.record, pending.initiator);
+            let times = (pending.started, pending.before);
+            self.arrive(request, record, initiator.as_deref(), Some(arrived), times);
+            self.active = active;
+            // A tab in the background named the window after itself while it was opened.
+            if index != active {
+                self.update_title();
+            }
+        }
+    }
+
+    /// Shows a page that has been fetched, or fetches it now if it has not been.
+    fn arrive(
+        &mut self,
+        request: Request,
+        record: bool,
+        initiator: Option<&str>,
+        arrived: Option<Arrived>,
+        (started, before): (Instant, (String, Signal)),
+    ) {
         let sends = request.method == "POST";
         let target = request.url.clone();
-        let before = (self.tab().address.clone(), self.tab().signal);
         self.downloaded = false;
-        let (view, shown_url, signal) = self.load(request, record, initiator);
+        let (view, shown_url, signal) = self.load(request, record, initiator, arrived, started);
         let pdf = self.opened_pdf.take();
         // What was saved leaves the page as it was.
         if std::mem::take(&mut self.downloaded) {
@@ -1345,6 +2016,8 @@ impl Browser {
         tab.pdf = pdf;
         tab.signal = signal;
         tab.address = shown_url;
+        self.sheet_key = None;
+        self.hints = None;
         self.forget_pointer();
         self.update_title();
         self.dirty = true;
@@ -1362,7 +2035,14 @@ impl Browser {
         }
         let (editing, viewport) = (self.editing_address, self.viewport());
         let now = self.opened.elapsed().as_secs_f64() * 1000.0;
-        if self.tab_mut().view.animate(now) {
+        self.moving = self.tab_mut().view.animate(now);
+        if self.moving {
+            self.dirty = true;
+        }
+        // What moves on the panel, as the sign that an answer is being written does.
+        if let Some(panel) = &mut self.panel
+            && panel.animate(now)
+        {
             self.dirty = true;
         }
         let tab = self.tab_mut();
@@ -1861,7 +2541,6 @@ impl Browser {
             rows: offer.rows.clone(),
             slipped: offer.slipped,
             turns: offer.turns.clone(),
-            can_walk: offer.ending.is_some() || (offer.walking && !offer.turns.is_empty()),
             picked: offer.picked,
             over: self.list_hover,
         })
@@ -1928,6 +2607,7 @@ impl Browser {
     fn focus_address(&mut self) {
         self.tab_mut().view.blur();
         self.panel_focused = false;
+        self.unfocus_find();
         self.editing_address = true;
         self.offer = Offer::default();
         self.address_history = UndoStack::default();
@@ -1947,12 +2627,28 @@ impl Browser {
         let typed: Vec<char> = self.typed.try_iter().collect();
         if !command {
             for character in typed {
+                if self.tabs.is_empty() {
+                    return;
+                }
+                // While letters are over the page, what is typed chooses among them.
+                if self.hints.is_some() {
+                    self.type_hint(character);
+                    continue;
+                }
+                if self.find_focused() {
+                    self.find_edit(&Edit::Insert(character.to_string()));
+                    continue;
+                }
                 let proceed = self.press(character.encode_utf8(&mut [0; 4]), held);
                 let typing = self.editing_address || self.focus_ref().is_typing();
                 // A space presses what has focus, and only otherwise scrolls.
                 if character == ' ' && !typing && (!proceed || self.activate(" ")) {
                     spaced = true;
                     self.dirty = true;
+                } else if proceed && !typing && !alt && self.settings.vim && !self.panel_focused {
+                    if let Some(command) = self.vim.press(character, Instant::now()) {
+                        self.obey(command);
+                    }
                 } else if proceed {
                     self.edit_text(&Edit::Insert(character.to_string()));
                 }
@@ -1963,6 +2659,37 @@ impl Browser {
         for key in self.window.get_keys_pressed(KeyRepeat::Yes) {
             if self.tabs.is_empty() {
                 return;
+            }
+            if self.hints.is_some() {
+                // Escape takes the letters away, and Backspace the last one typed.
+                match (key, &mut self.hints) {
+                    (Key::Backspace, Some((hints, ..))) if !hints.typed.is_empty() => {
+                        hints.typed.pop();
+                    }
+                    (Key::Escape | Key::Backspace, _) => self.hints = None,
+                    _ => {}
+                }
+                self.dirty = true;
+                if matches!(key, Key::Escape | Key::Backspace) {
+                    continue;
+                }
+            }
+            if key == Key::Escape {
+                self.vim.forget();
+            }
+            if self.find_focused() {
+                match key {
+                    Key::Escape => self.close_find(),
+                    Key::Enter | Key::NumPadEnter => self.step_find(if shift { -1 } else { 1 }),
+                    Key::Tab => {}
+                    _ => match edit_of(key, shift, control, alt, system) {
+                        Some(edit) => self.find_edit(&edit),
+                        None => {
+                            self.find_command(key, command, shift);
+                        }
+                    },
+                }
+                continue;
             }
             let typing = self.editing_address || self.focus_ref().is_typing();
             let name = match key {
@@ -2016,10 +2743,27 @@ impl Browser {
                 continue;
             }
             match key {
+                Key::Escape if self.menu_at.is_some() || self.inspect.picking => {
+                    self.menu_at = None;
+                    self.inspect.picking = false;
+                    self.build_panel(true, true);
+                    self.dirty = true;
+                }
+                Key::J if command && alt => self.toggle_inspect(),
+                Key::C if command && shift => {
+                    if !self.inspect.open {
+                        self.toggle_inspect();
+                    }
+                    self.inspect.picking = true;
+                    self.build_panel(true, true);
+                }
+                Key::T if command && shift => self.reopen_tab(),
                 Key::T if command => self.new_tab(),
                 Key::Comma if command => self.open_settings(),
+                Key::F if command => self.open_find(),
+                Key::G if command => self.step_find(if shift { -1 } else { 1 }),
                 Key::W if command => self.close_tab(self.active),
-                Key::Tab if command => self.switch_tab((self.active + 1) % self.tabs.len()),
+                Key::Tab if command => self.step_tabs(if shift { -1 } else { 1 }),
                 Key::L if command => self.focus_address(),
                 Key::R if command => self.reload(),
                 Key::Y if command => self.navigate(HISTORY_URL, true),
@@ -2029,8 +2773,16 @@ impl Browser {
                     self.bar_changed();
                 }
                 Key::B if command && alt => self.navigate(BOOKMARKS_URL, true),
+                Key::LeftBracket if command && shift => self.step_tabs(-1),
+                Key::RightBracket if command && shift => self.step_tabs(1),
                 Key::LeftBracket if command => self.go_back(),
                 Key::RightBracket if command => self.go_forward(),
+                Key::Left if command && !typing => self.go_back(),
+                Key::Right if command && !typing => self.go_forward(),
+                Key::Up if command && !typing => self.scroll_by(f32::NEG_INFINITY),
+                Key::Down if command && !typing => self.scroll_by(f32::INFINITY),
+                // The last tab, however many there are.
+                Key::Key9 if command => self.switch_tab(self.tabs.len() - 1),
                 Key::Key1
                 | Key::Key2
                 | Key::Key3
@@ -2064,6 +2816,9 @@ impl Browser {
                 }
                 Key::Tab => self.tab_on(shift),
                 Key::Enter | Key::NumPadEnter => self.submit(),
+                Key::Escape if self.find.is_some() && !self.editing_address && !typing => {
+                    self.close_find();
+                }
                 Key::Escape if self.panel_focused && !self.editing_address => {
                     self.focus_view().blur();
                     self.panel_focused = false;
@@ -2081,8 +2836,8 @@ impl Browser {
                     tab.view.blur();
                     self.dirty = true;
                 }
-                Key::Down => self.scroll_by(LINE_SCROLL),
-                Key::Up => self.scroll_by(-LINE_SCROLL),
+                Key::Down => self.scroll_by(self.settings.scroll.pixels()),
+                Key::Up => self.scroll_by(-self.settings.scroll.pixels()),
                 Key::PageDown => self.scroll_by(page_height * 0.9),
                 Key::PageUp => self.scroll_by(-page_height * 0.9),
                 Key::Space if !typing && !spaced => self.scroll_by(page_height * 0.9),
@@ -2091,6 +2846,422 @@ impl Browser {
                 _ => {}
             }
         }
+    }
+
+    /// Shows the tab so many after the one being shown, or before it, around the ends.
+    fn step_tabs(&mut self, by: i32) {
+        let count = self.tabs.len() as i32;
+        self.switch_tab((self.active as i32 + by).rem_euclid(count.max(1)) as usize);
+    }
+
+    /// Opens the tab that was closed last, again.
+    fn reopen_tab(&mut self) {
+        if let Some(address) = self.closed.pop() {
+            self.open_tab(&address, None);
+        }
+    }
+
+    /// Does what a key of Vim asks for.
+    fn obey(&mut self, command: Command) {
+        let half = self.viewport().height as f32 / 2.0;
+        match command {
+            Command::Lines(lines) => self.scroll_by(lines as f32 * self.settings.scroll.pixels()),
+            Command::Halves(halves) => self.scroll_by(halves as f32 * half),
+            Command::Top => self.scroll_by(f32::NEG_INFINITY),
+            Command::Bottom => self.scroll_by(f32::INFINITY),
+            Command::Back => self.go_back(),
+            Command::Forward => self.go_forward(),
+            Command::Reload => self.reload(),
+            Command::Tabs(by) => self.step_tabs(by),
+            Command::FirstTab => self.switch_tab(0),
+            Command::LastTab => self.switch_tab(self.tabs.len() - 1),
+            Command::NewTab | Command::Address { new_tab: true } => self.new_tab(),
+            Command::CloseTab => self.close_tab(self.active),
+            Command::Reopen => self.reopen_tab(),
+            Command::Address { new_tab: false } => self.focus_address(),
+            Command::Hints { new_tab } => self.show_hints(new_tab),
+            Command::Copy => {
+                if let Some(address) = self.tab().view.page().url() {
+                    clipboard::write(address);
+                }
+            }
+            Command::Paste { new_tab } => {
+                let copied = clipboard::read().unwrap_or_default();
+                let copied = copied.trim();
+                if copied.is_empty() {
+                    return;
+                }
+                let target = self.settings.address_for(copied);
+                match new_tab {
+                    true => self.open_tab(&target, None),
+                    false => self.navigate(&target, true),
+                }
+            }
+            Command::Field => self.focus_field(),
+            Command::Find => self.open_find(),
+            Command::Match(by) => self.step_find(by),
+        }
+    }
+
+    /// Whether keys go to the bar text is found with.
+    fn find_focused(&self) -> bool {
+        !self.editing_address && self.find.as_ref().is_some_and(|finding| finding.focused)
+    }
+
+    /// Opens the bar text is found with, or goes back to it, with what is in it selected.
+    fn open_find(&mut self) {
+        self.editing_address = false;
+        self.hints = None;
+        if std::mem::take(&mut self.panel_focused)
+            && let Some(panel) = &mut self.panel
+        {
+            panel.blur();
+        }
+        self.tab_mut().view.blur();
+        let last = &self.last_find;
+        let finding = self.find.get_or_insert_with(|| Finding::new(last.clone()));
+        finding.focused = true;
+        finding.selection = Selection::all(&finding.query);
+        self.dirty = true;
+    }
+
+    /// Closes the bar, keeping what was looked for to look for again.
+    fn close_find(&mut self) {
+        if let Some(finding) = self.find.take() {
+            self.last_find = finding.query;
+            self.find_hover = None;
+            self.dirty = true;
+        }
+    }
+
+    /// Keys go elsewhere, while the bar stays open.
+    fn unfocus_find(&mut self) {
+        if let Some(finding) = self.find.as_mut().filter(|finding| finding.focused) {
+            finding.focused = false;
+            self.dirty = true;
+        }
+    }
+
+    /// Changes what is looked for.
+    fn find_edit(&mut self, edit: &Edit) {
+        let Some(finding) = &mut self.find else {
+            return;
+        };
+        let mut history = std::mem::take(&mut finding.history);
+        finding.selection = history.apply(&mut finding.query, finding.selection, edit, |_, _| None);
+        finding.history = history;
+        self.dirty = true;
+    }
+
+    /// The keys with Command that mean something while the bar has the keys.
+    fn find_command(&mut self, key: Key, command: bool, shift: bool) {
+        let selected = |finding: &Finding| {
+            let (start, end) = finding.selection.within(&finding.query).range();
+            (start < end).then(|| finding.query[start..end].to_owned())
+        };
+        match key {
+            Key::C | Key::X if command => {
+                if let Some(text) = self.find.as_ref().and_then(selected) {
+                    clipboard::write(&text);
+                    if key == Key::X {
+                        self.find_edit(&Edit::Insert(String::new()));
+                    }
+                }
+            }
+            Key::V if command => {
+                if let Some(text) = clipboard::read() {
+                    let text = text.replace(['\r', '\n'], " ");
+                    self.find_edit(&Edit::Insert(text));
+                }
+            }
+            Key::F if command => self.open_find(),
+            Key::G if command => self.step_find(if shift { -1 } else { 1 }),
+            Key::L if command => self.focus_address(),
+            Key::W if command => self.close_tab(self.active),
+            Key::T if command && shift => self.reopen_tab(),
+            Key::T if command => self.new_tab(),
+            Key::Comma if command => self.open_settings(),
+            Key::R if command => self.reload(),
+            _ => {}
+        }
+    }
+
+    /// Looks through the page again when what is looked for, or the page, has changed. While
+    /// the page changes by itself, that is only now and then.
+    fn turn_find(&mut self) {
+        const PAUSE: Duration = Duration::from_millis(250);
+        let Some(finding) = &self.find else {
+            return;
+        };
+        let key = {
+            let page = self.tabs[self.active].view.page();
+            let page_at = std::ptr::from_ref::<Page>(&page) as usize;
+            (page_at, page.appearance(), finding.query.clone())
+        };
+        let before = finding.key.as_ref();
+        if before == Some(&key) {
+            return;
+        }
+        let typed = before.is_none_or(|before| before.2 != key.2);
+        let other_page = before.is_none_or(|before| before.0 != key.0);
+        let recently = finding.searched.is_some_and(|when| when.elapsed() < PAUSE);
+        if !typed && !other_page && recently {
+            return;
+        }
+        let found = find::search(&self.tab().view.page(), &key.2);
+        let scroll = self.tab().view.scroll();
+        let Some(finding) = &mut self.find else {
+            return;
+        };
+        finding.current = match typed || other_page {
+            // The first that is where the page is, or after it.
+            true => found.iter().position(|found| found.bottom() > scroll),
+            false => Some(finding.current.min(found.len().saturating_sub(1))),
+        }
+        .unwrap_or(0);
+        finding.found = found;
+        finding.key = Some(key);
+        finding.searched = Some(Instant::now());
+        self.dirty = true;
+        if typed {
+            self.reveal_found();
+        }
+    }
+
+    /// Shows the next match, or one before, around the ends. With the bar closed, it is opened
+    /// for what was looked for last.
+    fn step_find(&mut self, by: i32) {
+        if self.find.is_none() {
+            if self.last_find.trim().is_empty() {
+                return;
+            }
+            let mut finding = Finding::new(self.last_find.clone());
+            finding.focused = false;
+            self.find = Some(finding);
+            self.turn_find();
+            return;
+        }
+        self.turn_find();
+        let Some(finding) = &mut self.find else {
+            return;
+        };
+        let count = finding.found.len() as i32;
+        if count == 0 {
+            return;
+        }
+        finding.current = (finding.current as i32 + by).rem_euclid(count) as usize;
+        self.dirty = true;
+        self.reveal_found();
+    }
+
+    /// Scrolls the match being shown into view, if it is not to be seen there already.
+    fn reveal_found(&mut self) {
+        let finding = self.find.as_ref();
+        let Some(found) = finding.and_then(|finding| finding.found.get(finding.current)) else {
+            return;
+        };
+        let (top, bottom) = (found.top(), found.bottom());
+        let height = self.viewport().height as f32;
+        let scroll = self.tab().view.scroll();
+        // Under the bar is not to be seen either.
+        let covered = (find::SIZE.1 + 2 * FIND_GAP) as f32;
+        if top < scroll + covered || bottom > scroll + height {
+            self.scroll_by(top - height / 3.0 - scroll);
+        }
+    }
+
+    /// Where the bar text is found with is in the window: at the top right of the page.
+    fn find_place(&self) -> (f32, f32) {
+        let right = (toolbar::INSET + self.viewport().width) as f32;
+        let left = right - (find::SIZE.0 + FIND_GAP) as f32;
+        (
+            left.max(toolbar::INSET as f32),
+            (self.top() + FIND_GAP) as f32,
+        )
+    }
+
+    /// What the bar shows now.
+    fn find_state(&self) -> Option<find::State> {
+        let finding = self.find.as_ref()?;
+        let count = finding.found.len();
+        Some(find::State {
+            query: finding.query.clone(),
+            selection: finding.selection,
+            focused: finding.focused && !self.editing_address,
+            count: (if count == 0 { 0 } else { finding.current + 1 }, count),
+            hover: self
+                .find_hover
+                .filter(|&action| action != find::Action::Field),
+        })
+    }
+
+    /// Marks the matches that can be seen on the page, the one shown in a colour of its own.
+    fn draw_found(&mut self, width: usize) {
+        const MATCH: [u8; 3] = [255, 225, 70];
+        const CURRENT: [u8; 3] = [255, 150, 50];
+        const INK: [u8; 3] = [24, 20, 8];
+        let Some(finding) = &self.find else {
+            return;
+        };
+        let (scale, viewport) = (self.scale as f32, self.viewport());
+        let scroll = self.tab().view.scroll();
+        let (left, top) = (toolbar::INSET as f32, self.top() as f32);
+        let (right, bottom) = (left + viewport.width as f32, top + viewport.height as f32);
+        let height = viewport.height as f32;
+        for (index, found) in finding.found.iter().enumerate() {
+            if found.bottom() < scroll || found.top() > scroll + height {
+                continue;
+            }
+            let colour = if index == finding.current {
+                CURRENT
+            } else {
+                MATCH
+            };
+            for &(x, y, wide, high) in &found.rects {
+                let (x, y) = (left + x, top + y - scroll);
+                let x0 = (x.max(left) * scale).floor() as usize;
+                let x1 = ((x + wide).min(right) * scale).ceil() as usize;
+                let y0 = (y.max(top) * scale).floor() as usize;
+                let y1 = ((y + high).min(bottom) * scale).ceil() as usize;
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                // What is behind the text, from its corner, so that the letters stay dark and
+                // the rest takes the colour.
+                let Some(&ground) = self.frame.get(y0 * width + x0) else {
+                    continue;
+                };
+                let [_, gr, gg, gb] = ground.to_be_bytes();
+                for row in y0..y1 {
+                    let Some(pixels) = self.frame.get_mut(row * width + x0..row * width + x1)
+                    else {
+                        break;
+                    };
+                    for pixel in pixels {
+                        let [_, r, g, b] = pixel.to_be_bytes();
+                        let far = [(r, gr), (g, gg), (b, gb)]
+                            .iter()
+                            .map(|&(a, b)| a.abs_diff(b))
+                            .max()
+                            .unwrap_or(0);
+                        let ink = (f32::from(far) / 160.0).min(1.0);
+                        *pixel = pack(mix(colour, INK, ink));
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the page being shown is like, as far as letters over it go.
+    fn hint_key(&self) -> HintKey {
+        (self.active, self.tab().view.scroll().to_bits())
+    }
+
+    /// Where the things matching a selector are in the window's view of the page: those that
+    /// can be seen there, from the top.
+    fn places(&self, selector: &str) -> Vec<(f32, f32, f32, f32)> {
+        let viewport = self.viewport();
+        let view = &self.tab().view;
+        let (page, scroll) = (view.page(), view.scroll());
+        let nodes = page.select(selector).unwrap_or_default();
+        let mut places: Vec<(f32, f32, f32, f32)> = nodes
+            .into_iter()
+            .filter_map(|node| page.bounds_at(node, scroll))
+            .map(|rect| (rect.x, rect.y - scroll, rect.width, rect.height))
+            .filter(|&(x, y, width, height)| {
+                let (middle_x, middle_y) = (x + width / 2.0, y + height / 2.0);
+                width >= 2.0
+                    && height >= 2.0
+                    && (0.0..viewport.width as f32).contains(&middle_x)
+                    && (0.0..viewport.height as f32).contains(&middle_y)
+            })
+            .collect();
+        places.sort_by(|a, b| {
+            (a.1, a.0)
+                .partial_cmp(&(b.1, b.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        // What is inside another thing that can be pressed is the same thing to press.
+        places.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0 && (a.1 - b.1).abs() < 1.0);
+        places
+    }
+
+    /// Puts letters over everything on the page that can be pressed.
+    fn show_hints(&mut self, new_tab: bool) {
+        const PRESSED: &str = "a[href], button, input, textarea, select, summary, label, \
+            [role=button], [role=link], [role=tab], [role=menuitem], [onclick], [contenteditable]";
+        let mut places = self.places(PRESSED);
+        places.truncate(MOST_HINTS);
+        if places.is_empty() {
+            return;
+        }
+        let hints = vim::Hints::new(places, self.settings.hint_letters(), new_tab);
+        let names: Vec<String> = hints
+            .targets
+            .iter()
+            .map(|target| target.name.clone())
+            .collect();
+        let chips = vim::Chips::new(&names, self.scale);
+        self.hints = Some((hints, chips, self.hint_key()));
+        self.dirty = true;
+    }
+
+    /// Takes a letter typed for one of the things with letters over them, and presses that
+    /// thing once it is the only one left.
+    fn type_hint(&mut self, letter: char) {
+        let Some((hints, ..)) = &mut self.hints else {
+            return;
+        };
+        self.dirty = true;
+        let new_tab = hints.new_tab;
+        match hints.press(letter) {
+            vim::Typed::More => {}
+            vim::Typed::Nothing => self.hints = None,
+            vim::Typed::Chosen((x, y)) => {
+                self.hints = None;
+                self.click(x, y, new_tab);
+            }
+        }
+    }
+
+    /// Presses and lets go of the mouse button at a place on the page, as people do.
+    fn click(&mut self, x: f32, y: f32, new_tab: bool) {
+        self.editing_address = false;
+        self.dirty = true;
+        let view = &mut self.tab_mut().view;
+        view.press(x, y, 1, false);
+        let outcome = view.release(x, y, 1);
+        self.carry_out(outcome, new_tab);
+    }
+
+    /// Puts the cursor in the first field of the page that text goes in, scrolling to it.
+    fn focus_field(&mut self) {
+        const TYPED_IN: [&str; 8] = [
+            "text", "search", "email", "url", "password", "tel", "number", "",
+        ];
+        let viewport = self.viewport();
+        let view = &self.tab().view;
+        let (page, scroll) = (view.page(), view.scroll());
+        let fields = page.select("input, textarea").unwrap_or_default();
+        let found = fields.into_iter().find_map(|node| {
+            let element = page.document().element(node)?;
+            let kind = element.attribute("type").unwrap_or_default();
+            let takes_text = element.name == "textarea"
+                || TYPED_IN.contains(&kind.to_ascii_lowercase().as_str());
+            let rect = page.bounds(node).filter(|_| takes_text)?;
+            (rect.width >= 2.0 && rect.height >= 2.0).then_some(rect)
+        });
+        drop(page);
+        let Some(rect) = found else {
+            return;
+        };
+        // Into the upper part of the window, if it is not to be seen.
+        let middle = rect.y + rect.height / 2.0;
+        if !(scroll..scroll + viewport.height as f32).contains(&middle) {
+            self.scroll_by(middle - viewport.height as f32 / 3.0 - scroll);
+        }
+        let scroll = self.tab().view.scroll();
+        self.click(rect.x + rect.width / 2.0, middle - scroll, false);
     }
 
     /// Offers a key to the page, unless it is meant for the address bar.
@@ -2190,6 +3361,41 @@ impl Browser {
             let inside = self.prompt.is_shown() && x >= left && y >= above;
             inside.then(|| self.prompt.answer_at(x - left, y - above))?
         });
+        let right = self.window.get_mouse_down(MouseButton::Right);
+        let right_pressed = right && !std::mem::replace(&mut self.right_was_down, right);
+        if let Some((at, place)) = self.menu_at {
+            let over = position.and_then(|(x, y)| {
+                let (x, y) = (x - at.0, y - at.1);
+                let inside = (0.0..inspect::MENU_SIZE.0 as f32).contains(&x)
+                    && (0.0..inspect::MENU_SIZE.1 as f32).contains(&y);
+                inside.then(|| inspect::Menu::choice_at(y))?
+            });
+            if over != self.menu_hover {
+                self.menu_hover = over;
+                self.dirty = true;
+            }
+            // A press anywhere closes it, and one on a choice does that first.
+            if pressed || right_pressed {
+                self.menu_at = None;
+                self.menu_hover = None;
+                self.dirty = true;
+                if pressed {
+                    if let Some(choice) = over {
+                        self.choose_menu(choice, place);
+                    }
+                    return;
+                }
+            }
+        }
+        if right_pressed && let (Some((x, y)), Some(place)) = (position, on_page) {
+            let room = |size: usize, menu: u32| (size as f32 - menu as f32 - 4.0).max(0.0);
+            let left = x.min(room(self.size.0, inspect::MENU_SIZE.0)).round();
+            let above = y.min(room(self.size.1, inspect::MENU_SIZE.1)).round();
+            self.menu_at = Some(((left, above), place));
+            self.menu_hover = None;
+            self.dirty = true;
+            return;
+        }
         let on_card = position.is_some_and(|(x, y)| {
             let (left, above) = self.prompt_place();
             self.prompt.is_shown()
@@ -2197,7 +3403,21 @@ impl Browser {
                 && (above..above + prompt::SIZE.1 as f32).contains(&y)
         });
         let on_list = position.and_then(|at| self.on_list(at));
-        let on_page = on_page.filter(|_| !on_card && on_list.is_none());
+        let on_find = position
+            .filter(|_| self.find.is_some() && !on_card && on_list.is_none() && !self.pressed_page)
+            .and_then(|(x, y)| {
+                let (left, above) = self.find_place();
+                let (x, y) = (x - left, y - above);
+                let inside = (0.0..find::SIZE.0 as f32).contains(&x)
+                    && (0.0..find::SIZE.1 as f32).contains(&y);
+                inside.then_some((x, y))
+            });
+        let find_hover = on_find.map(|(x, y)| self.find_bar.action_at(x, y));
+        if find_hover != self.find_hover {
+            self.find_hover = find_hover;
+            self.dirty = true;
+        }
+        let on_page = on_page.filter(|_| !on_card && on_list.is_none() && on_find.is_none());
         let on_panel = position.and_then(|at| self.on_panel(at));
         let on_panel = on_panel.filter(|_| !on_card && on_list.is_none() && !self.pressed_page);
         self.list_hover = on_list
@@ -2270,9 +3490,26 @@ impl Browser {
             }
         } else if on_card {
             self.answer_prompt();
+        } else if let Some((x, y)) = on_find {
+            match self.find_bar.action_at(x, y) {
+                find::Action::Previous => self.step_find(-1),
+                find::Action::Next => self.step_find(1),
+                find::Action::Close => self.close_find(),
+                find::Action::Field => {
+                    let offset = self.find_bar.offset_at(x, y);
+                    self.open_find();
+                    if let Some(finding) = &mut self.find {
+                        finding.selection = match clicks {
+                            1 => Selection::at(offset.min(finding.query.len())),
+                            _ => Selection::all(&finding.query),
+                        };
+                    }
+                }
+            }
         } else if let Some((x, y)) = on_panel {
             let shift = held::modifiers(&self.window).0;
             self.editing_address = false;
+            self.unfocus_find();
             self.tab_mut().view.blur();
             self.panel_focused = true;
             self.panel_pressed = true;
@@ -2280,6 +3517,8 @@ impl Browser {
             if let Some(panel) = &mut self.panel {
                 panel.press(x, y, clicks, shift);
             }
+        } else if let Some(at) = on_page.filter(|_| self.inspect.picking) {
+            self.inspect_at(at);
         } else if let Some((x, y)) = on_page {
             let shift = held::modifiers(&self.window).0;
             if std::mem::take(&mut self.panel_focused)
@@ -2288,7 +3527,9 @@ impl Browser {
                 panel.blur();
             }
             self.editing_address = false;
+            self.unfocus_find();
             self.pressed_page = true;
+            self.hints = None;
             self.dirty = true;
             self.tab_mut().view.press(x, y, clicks, shift);
         } else if self.hover == Some(Action::Address) {
@@ -2443,6 +3684,8 @@ impl Browser {
         }
         let pointer = match self.hover {
             _ if on_page || self.pressed_page => self.pointer,
+            _ if self.find_hover == Some(find::Action::Field) => Pointer::Text,
+            _ if self.find_hover.is_some() => Pointer::Arrow,
             _ if self.prompt_hover.is_some() || self.list_hover.is_some() => Pointer::Arrow,
             Some(Action::Address) => Pointer::Text,
             Some(_) => Pointer::Arrow,
@@ -2584,6 +3827,11 @@ impl Browser {
         let state = self.toolbar_state();
         let now = self.opened.elapsed().as_secs_f64() * 1000.0;
         let toolbar_changed = self.toolbar.show(state)? | self.toolbar.animate(now);
+        self.turn_find();
+        let finding = self.find_state();
+        if self.find_bar.show(finding)? | self.find_bar.animate(now) {
+            self.dirty = true;
+        }
         if let Some(when) = self.scrolled
             && when.elapsed() > SCROLLBAR_TIME
         {
@@ -2602,8 +3850,20 @@ impl Browser {
         if self.prompt.show(card, self.prompt_hover)? {
             self.dirty = true;
         }
+        // Letters over a page that has changed, or moved, are over the wrong things.
+        let stale = self
+            .hints
+            .as_ref()
+            .is_some_and(|(.., key)| *key != self.hint_key());
+        if stale || (self.editing_address && self.hints.is_some()) {
+            self.hints = None;
+            self.dirty = true;
+        }
         let listed = self.offered();
         if self.list.show(listed)? || (toolbar_changed && self.list.size().is_some()) {
+            self.dirty = true;
+        }
+        if self.menu.show(self.menu_at.map(|_| self.menu_hover))? {
             self.dirty = true;
         }
         let scale = self.scale as usize;
@@ -2619,6 +3879,16 @@ impl Browser {
         }
         if self.dirty {
             self.draw_sheet(width, height);
+            self.draw_found(width);
+            self.draw_picked(width);
+            self.draw_hints(width);
+            if self.find.is_some() {
+                let (left, top) = self.find_place();
+                let place = (left as usize * scale, top as usize * scale);
+                let radius = find::RADIUS * scale as f32;
+                let bar = self.find_bar.image(self.scale);
+                lay_over(&mut self.frame, width, bar, place, radius);
+            }
             if self.prompt.is_shown() {
                 let (left, top) = self.prompt_place();
                 let place = (left as usize * scale, top as usize * scale);
@@ -2632,9 +3902,53 @@ impl Browser {
                 let list = self.list.image(self.scale);
                 lay_over(&mut self.frame, width, list, place, radius);
             }
+            if let Some(((left, top), _)) = self.menu_at.filter(|_| self.menu.is_shown()) {
+                let place = (left as usize * scale, top as usize * scale);
+                let radius = inspect::MENU_RADIUS * scale as f32;
+                let menu = self.menu.image(self.scale);
+                lay_over(&mut self.frame, width, menu, place, radius);
+            }
             self.dirty = false;
         }
         Ok(changed)
+    }
+
+    /// Draws the letters over what can be pressed on the page, each at the top left of its
+    /// thing, as far as they are still meant by what was typed.
+    fn draw_hints(&mut self, width: usize) {
+        let Some((hints, chips, _)) = &self.hints else {
+            return;
+        };
+        let (scale, viewport) = (self.scale as usize, self.viewport());
+        let origin = (toolbar::INSET as usize * scale, self.top() as usize * scale);
+        let room = (
+            viewport.width as usize * scale,
+            viewport.height as usize * scale,
+        );
+        for (target, &(left, top, wide, high)) in hints.targets.iter().zip(&chips.places) {
+            if !target.name.starts_with(hints.typed.as_str()) {
+                continue;
+            }
+            let x = (target.place.0.max(0.0) * scale as f32).round() as usize;
+            let y = (target.place.1.max(0.0) * scale as f32).round() as usize;
+            // Kept inside the page, where the thing is at its edge.
+            let x = x.min(room.0.saturating_sub(wide));
+            let y = y.min(room.1.saturating_sub(high));
+            for row in 0..high.min(room.1.saturating_sub(y)) {
+                let to = (origin.1 + y + row) * width + origin.0 + x;
+                let Some(to) = self.frame.get_mut(to..to + wide.min(room.0)) else {
+                    break;
+                };
+                for (column, pixel) in to.iter_mut().enumerate() {
+                    let from = chips
+                        .image
+                        .pixel((left + column) as u32, (top + row) as u32);
+                    if let Some([r, g, b, _]) = from {
+                        *pixel = pack([r, g, b]);
+                    }
+                }
+            }
+        }
     }
 
     /// Draws the page on its sheet, with the frame around it.
@@ -2642,9 +3956,22 @@ impl Browser {
         let (scale, viewport) = (self.scale, self.viewport());
         let tab = &self.tabs[self.active];
         let (scroll, content) = (tab.view.scroll(), tab.view.page().content_height());
-        self.sheet = self.page_picture(scroll, scale, viewport);
-        if self.scrolled.is_some() && content > viewport.height as f32 {
-            self.draw_scrollbar(scroll, content, viewport);
+        let bar = self.scrolled.is_some() && content > viewport.height as f32;
+        // A page that looks as it did is not painted again: what changed is around it, as
+        // with every letter typed into the address.
+        let key = {
+            let page = tab.view.page();
+            let size = (viewport.width, viewport.height, scale);
+            let page_at = std::ptr::from_ref::<Page>(&page) as usize;
+            (page_at, page.appearance(), scroll.to_bits(), size, bar)
+        };
+        if self.sheet_key != Some(key) {
+            self.sheet = self.page_picture(scroll, scale, viewport);
+            if bar {
+                self.draw_scrollbar(scroll, content, viewport);
+            }
+            // A page that moves by itself says so each time, and is painted each time.
+            self.sheet_key = (!self.moving).then_some(key);
         }
         let (ground, edge) = self.toolbar.frame_colors();
         let top = (self.top() * scale) as usize;
@@ -3099,6 +4426,32 @@ mod cursor {
 
     #[cfg(all(not(target_os = "macos"), feature = "js"))]
     pub fn publish_display(_: (usize, usize), _: u32) {}
+
+    /// Where the window goes to fill the screen, but for the menu bar and the Dock: the size of
+    /// what it shows, and where that starts from the screen's top left, in points.
+    #[cfg(target_os = "macos")]
+    pub fn filling() -> Option<((usize, usize), (isize, isize))> {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::{NSScreen, NSWindow, NSWindowStyleMask};
+        let marker = MainThreadMarker::new()?;
+        let screen = NSScreen::mainScreen(marker)?;
+        let (whole, usable) = (screen.frame(), screen.visibleFrame());
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        let content = NSWindow::contentRectForFrameRect_styleMask(usable, style, marker);
+        // The system counts up from the bottom of the screen; windows are placed from its top.
+        let top = whole.origin.y + whole.size.height - (content.origin.y + content.size.height);
+        let size = (content.size.width as usize, content.size.height as usize);
+        let at = ((content.origin.x - whole.origin.x) as isize, top as isize);
+        (size.0 > 0 && size.1 > 0).then_some((size, at))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn filling() -> Option<((usize, usize), (isize, isize))> {
+        None
+    }
 }
 
 /// The shape of the mouse pointer.
@@ -3231,11 +4584,59 @@ fn lay_over(
         let Some(target) = frame.get_mut(start..start + columns) else {
             return;
         };
+        // Only the corners are round: everywhere else the picture goes down as it is.
+        let near = radius.ceil() as usize + 1;
+        let cornered = row < near || row + near >= image.height() as usize;
         for (column, (to, from)) in target.iter_mut().zip(pixels.chunks_exact(4)).enumerate() {
+            let above = [from[0], from[1], from[2]];
+            if !cornered || (column >= near && column + near < image.width() as usize) {
+                *to = pack(above);
+                continue;
+            }
             let (x, y) = (column as f32 + 0.5, row as f32 + 0.5);
             let inside = rounded_rect_coverage(x, y, rect, &radii);
             let [_, r, g, b] = to.to_be_bytes();
-            *to = pack(mix([r, g, b], [from[0], from[1], from[2]], inside));
+            *to = pack(mix([r, g, b], above, inside));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_laid_over_is_round_only_at_its_corners() {
+        let (width, height) = (64_usize, 48_usize);
+        let mut image = Image::new(40, 30, [0, 0, 0, 255]);
+        for y in 0..30 {
+            for x in 0..40 {
+                image.blend(x, y, [(x * 6) as u8, (y * 8) as u8, 99, 255], 255);
+            }
+        }
+        let (place, radius) = ((5, 7), 9.5);
+        let mut frame = vec![0x0012_3456; width * height];
+        lay_over(&mut frame, width, &image, place, radius);
+        // Every pixel as it is when the roundness is worked out for each of them.
+        let rect = (0.0, 0.0, 40.0, 30.0);
+        let radii = [(radius, radius); 4];
+        let mut corners = 0;
+        for y in 0..30_usize {
+            for x in 0..40_usize {
+                let inside = rounded_rect_coverage(x as f32 + 0.5, y as f32 + 0.5, rect, &radii);
+                let Some([r, g, b, _]) = image.pixel(x as u32, y as u32) else {
+                    continue;
+                };
+                let wanted = pack(mix([0x12, 0x34, 0x56], [r, g, b], inside));
+                assert_eq!(
+                    frame[(place.1 + y) * width + place.0 + x],
+                    wanted,
+                    "{x} {y}"
+                );
+                corners += usize::from(inside < 1.0);
+            }
+        }
+        assert!(corners > 0);
+        assert_eq!(frame[0], 0x0012_3456);
     }
 }

@@ -149,6 +149,41 @@ fn the_document_can_be_read_and_changed() {
 }
 
 #[test]
+fn inner_text_is_what_the_page_shows() {
+    let mut live = open(
+        "<body><div id=t>  Hello   <b>bold</b>  world <style>p{}</style><script>var x=1</script><span hidden>secret</span><span style='display:none'>gone</span><p>Para  one</p><p>Para two</p>line<br>next<div style='text-transform:uppercase'>up</div><table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table><pre>  keep   this</pre></div><div id=n style='display:none'>  as   it is </div><div id=s></div>",
+        &[],
+    );
+    for (source, expected) in [
+        (
+            "JSON.stringify(t.innerText)",
+            r#""Hello bold world\n\nPara one\n\nPara two\n\nline\nnext\nUP\na\tb\nc\td\n  keep   this""#,
+        ),
+        // What is not shown gives its text as it is.
+        ("JSON.stringify(n.innerText)", r#""  as   it is ""#),
+        ("s.innerText = 'one\\ntwo'; s.innerHTML", "one<br>two"),
+        ("t.outerText === t.innerText", "true"),
+    ] {
+        assert_eq!(eval(&mut live, source), expected, "{source}");
+    }
+}
+
+#[test]
+fn the_navigator_lists_the_pdf_viewer() {
+    check(&[
+        (
+            "[navigator.plugins.length, navigator.mimeTypes.length, navigator.pdfViewerEnabled, navigator.plugins[0].name, navigator.plugins.namedItem('Chrome PDF Viewer').filename, navigator.mimeTypes['application/pdf'].enabledPlugin === navigator.plugins[0], navigator.plugins[0][0].type, navigator.plugins instanceof PluginArray, [...navigator.plugins].length].join('|')",
+            "5|2|true|PDF Viewer|internal-pdf-viewer|true|application/pdf|true|5",
+        ),
+        ("navigator.vendor", "Google Inc."),
+        (
+            "[typeof chrome, window.chrome === chrome, chrome.app.isInstalled, chrome.app.runningState(), chrome.app.InstallState.NOT_INSTALLED, typeof chrome.loadTimes().requestTime, typeof chrome.csi().pageT, 'runtime' in chrome].join('|')",
+            "object|true|false|cannot_run|not_installed|number|number|false",
+        ),
+    ]);
+}
+
+#[test]
 fn utilities_follow_the_standards() {
     check(&[
         (
@@ -1597,6 +1632,77 @@ fn stylesheets_have_rules_that_can_be_changed() {
 }
 
 #[test]
+fn ports_go_on_working_in_the_page_they_are_handed_to() {
+    // The frame hands the page a port; over it the page hands back another, and both carry.
+    let inside = "<html><script>const c = new MessageChannel(); c.port1.onmessage = (e) => { e.ports[0].postMessage('over the second: ' + e.data.n); c.port1.postMessage({ back: e.data.n + 1 }); };
+        parent.postMessage('take', '*', [c.port2]);</script>";
+    let files = [("https://site.test/in", inside)];
+    let html = "<body><select id=s><option>a<option selected>b</select><form id=m><input name=q><button>go</button></form><script>log = []; local = new MessageChannel(); local.port2.postMessage('early'); local.port1.onmessage = (e) => log.push(e.data);
+        onmessage = (e) => { log.push(e.data + e.ports.length); const port = e.ports[0], more = new MessageChannel();
+          port.onmessage = (e) => log.push(JSON.stringify(e.data)); more.port1.onmessage = (e) => log.push(e.data);
+          port.postMessage({ n: 1 }, [more.port2]); };</script><iframe src='/in'></iframe>";
+    let mut live = open(html, &files);
+    live.settle(Duration::from_secs(8));
+    let mut said: Vec<String> = eval(&mut live, "log.join('|')")
+        .split('|')
+        .map(str::to_owned)
+        .collect();
+    said.sort();
+    assert_eq!(
+        said,
+        ["early", "over the second: 1", "take1", "{\"back\":2}"]
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "[s[1].innerText, s[5], m[0].name, m[1].localName].join()"
+        ),
+        "b,,q,button"
+    );
+}
+
+#[test]
+fn the_roots_overflow_is_the_viewports_and_clips_nothing() {
+    // A root with no height of its own, as pages that pin their body have it.
+    let mut live = open(
+        "<!doctype html><html style='position:absolute;overflow-y:auto'><body style='margin:0;position:fixed'><div id=d style='position:absolute;width:100px;height:100px;background:#f00'></div>",
+        &[],
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "[document.elementFromPoint(50, 50).id, getComputedStyle(document.documentElement).overflowY].join()"
+        ),
+        "d,auto"
+    );
+    let pixel = live.page().render_scaled(0.0, 1);
+    let at = (50 * 800 + 50) * 4;
+    assert_eq!(&pixel.data()[at..at + 4], &[255, 0, 0, 255]);
+}
+
+#[test]
+fn the_console_reads_new_lines_and_names_the_picked_element() {
+    let mut live = open(
+        "<body style='margin:0'><p id=p class='a b' title='T' style='margin:0;width:120px;height:30px'>Hello</p><script>console.log('one'); console.warn('two')</script>",
+        &[],
+    );
+    let (lines, all) = live.console_since(0);
+    assert_eq!(
+        (lines.as_slice(), all),
+        (&["one".to_owned(), "warning: two".to_owned()][..], 2)
+    );
+    eval(&mut live, "console.log('three')");
+    assert_eq!(live.console_since(all), (vec!["three".to_owned()], 3));
+    assert_eq!(live.console_since(3).0, Vec::<String>::new());
+    assert_eq!(eval(&mut live, "typeof $0"), "undefined");
+    let node = live.page().select("p").unwrap()[0];
+    live.inspect(Some(node));
+    assert_eq!(eval(&mut live, "$0.id + $0.textContent"), "pHello");
+    live.inspect(None);
+    assert_eq!(eval(&mut live, "typeof $0"), "undefined");
+}
+
+#[test]
 fn frames_show_pages_and_exchange_messages() {
     let inside = "<html><body style='margin:0;background:#0f0'><button id=b style='position:absolute;left:0;top:0;width:60px;height:30px'>b</button>
         <input id=i style='position:absolute;left:0;top:40px;width:60px;height:20px'><a href='/next' style='position:absolute;left:0;top:70px'>link</a>
@@ -2419,4 +2525,200 @@ fn clicks_focus_without_a_ring() {
     let state =
         "[document.activeElement === l, l.matches(':focus'), l.matches(':focus-visible')].join()";
     assert_eq!(eval(live, state), "true,true,false");
+}
+
+#[test]
+fn drawings_keep_the_capitals_of_their_names() {
+    let mut live = open(
+        "<svg><clipPath id=c><rect/></clipPath><linearGradient id=\"g\"/></svg><p>x",
+        &[],
+    );
+    let names = "[c.localName, c.tagName, g.nodeName, document.querySelector('clipPath') === c, document.querySelector('p').tagName, c.namespaceURI].join()";
+    assert_eq!(
+        eval(&mut live, names),
+        "clipPath,clipPath,linearGradient,true,P,http://www.w3.org/2000/svg"
+    );
+}
+
+#[test]
+fn boxes_made_before_content_belong_to_their_element() {
+    let html = "<style>body{margin:0} #a::before{content:'';display:block;height:40px} #a::after{content:'end'}</style><div id=a>text</div>";
+    let mut live = open(html, &[]);
+    // The page's tree has only what it was given.
+    assert_eq!(
+        eval(
+            &mut live,
+            "[a.childNodes.length, a.textContent, a.innerHTML].join('|')"
+        ),
+        "1|text|text"
+    );
+    // A box made before the content is hit as its element.
+    assert_eq!(
+        eval(&mut live, "document.elementFromPoint(5, 5) === a"),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "Math.round(a.getBoundingClientRect().height) > 40"
+        ),
+        "true"
+    );
+    // Taking the rule away takes the box away.
+    eval(
+        &mut live,
+        "document.querySelector('style').textContent = 'body{margin:0}'",
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "Math.round(a.getBoundingClientRect().height) < 40"
+        ),
+        "true"
+    );
+}
+
+/// Turns the page until an expression is true, for what arrives from other threads.
+fn waited(live: &mut LivePage, condition: &str) -> bool {
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(10) {
+        live.turn();
+        if eval(live, condition) == "true" {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn workers_run_beside_the_page_and_talk_in_messages() {
+    let html = "<script>
+        const code = `self.onmessage = (e) => postMessage({ doubled: e.data.n * 2, bytes: e.data.b.length,
+            document: typeof document, window: typeof window, self: self === globalThis,
+            scope: self instanceof WorkerGlobalScope, name, protocol: location.protocol, map: e.data.m.get('k') });`;
+        var said = null, worker = new Worker(URL.createObjectURL(new Blob([code])), { name: 'echo' });
+        worker.onmessage = (e) => { said = e.data; };
+        worker.postMessage({ n: 21, b: new Uint8Array(3), m: new Map([['k', 'v']]) });
+        </script>";
+    let mut live = open(html, &[]);
+    assert!(waited(&mut live, "said !== null"));
+    assert_eq!(
+        eval(&mut live, "JSON.stringify(said)"),
+        r#"{"doubled":42,"bytes":3,"document":"undefined","window":"undefined","self":true,"scope":true,"name":"echo","protocol":"blob:","map":"v"}"#
+    );
+}
+
+#[test]
+fn workers_load_from_their_site_import_scripts_and_run_modules() {
+    let files = [
+        (
+            "https://site.test/dir/work.js",
+            "importScripts('lib.js'); postMessage(add(2, 3) + ' ' + typeof fetch);",
+        ),
+        (
+            "https://site.test/dir/lib.js",
+            "function add(a, b) { return a + b; }",
+        ),
+        (
+            "https://site.test/dir/mod.js",
+            "import { twice } from './twice.js'; postMessage(twice(4));",
+        ),
+        (
+            "https://site.test/dir/twice.js",
+            "export const twice = (n) => n * 2;",
+        ),
+    ];
+    let html = "<script>
+        var heard = [];
+        new Worker('work.js').onmessage = (e) => heard.push(e.data);
+        new Worker('mod.js', { type: 'module' }).onmessage = (e) => heard.push(e.data);
+        var refused = '';
+        try { new Worker('https://other.test/x.js'); } catch (e) { refused = e.name; }
+        </script>";
+    let mut live = open(html, &files);
+    assert!(waited(&mut live, "heard.length === 2"));
+    assert_eq!(eval(&mut live, "heard.sort().join()"), "5 function,8");
+    assert_eq!(eval(&mut live, "refused"), "SecurityError");
+}
+
+#[test]
+fn what_a_worker_does_not_handle_reaches_its_page_and_it_can_be_ended() {
+    let html = "<script>
+        var errors = [], ticks = 0;
+        const make = (code) => new Worker(URL.createObjectURL(new Blob([code])));
+        make('throw new Error(\"boom\")').onerror = (e) => { errors.push(e.message); e.preventDefault(); };
+        make('self.onmessage = () => { null.x; }').addEventListener('error', (e) => errors.push(e.message.split(':')[0]));
+        var later = make('self.onmessage = () => {}; setTimeout(() => {}, 0);');
+        var ticker = make('setInterval(() => postMessage(1), 5)');
+        ticker.onmessage = () => { ticks++; if (ticks === 3) ticker.terminate(); };
+        </script>";
+    let mut live = open(html, &[]);
+    eval(
+        &mut live,
+        "(() => { const w = new Worker(URL.createObjectURL(new Blob(['self.onmessage = () => { null.x; }']))); w.onerror = (e) => errors.push('handler ' + e.message.split(':')[0]); w.postMessage(0); })()",
+    );
+    assert!(waited(&mut live, "errors.length >= 2 && ticks >= 3"));
+    assert!(eval(&mut live, "errors.join('|')").contains("Uncaught Error: boom"));
+    assert!(eval(&mut live, "errors.join('|')").contains("handler Uncaught TypeError"));
+    // Ended, it says nothing more.
+    let before = eval(&mut live, "ticks");
+    std::thread::sleep(Duration::from_millis(60));
+    live.turn();
+    assert_eq!(eval(&mut live, "ticks"), before);
+    assert_eq!(eval(&mut live, "typeof later.terminate"), "function");
+}
+
+#[test]
+fn media_says_plainly_when_nothing_here_can_play_it() {
+    // The program that plays is not beside the tests, as it is not where it was never built.
+    let html = "<video id=v src='https://site.test/a.mp4'></video><script>
+        var v = document.getElementById('v'), events = [], outcome = '';
+        for (const type of ['loadstart', 'error', 'play']) v.addEventListener(type, () => events.push(type));
+        v.muted = true;
+        v.play().then(() => { outcome = 'played'; }, (e) => { outcome = e.name; });
+        </script>";
+    let mut live = open(html, &[]);
+    assert!(waited(&mut live, "outcome !== ''"));
+    assert_eq!(eval(&mut live, "outcome"), "NotSupportedError");
+    assert_eq!(
+        eval(
+            &mut live,
+            "[v.canPlayType('video/mp4'), v.paused, v.readyState, isNaN(v.duration), v.error && v.error.code, events.join()].join(' ')"
+        ),
+        " true 0 true 4 loadstart,error"
+    );
+    // Sound waits for someone to do something on the page.
+    assert_eq!(
+        eval(
+            &mut live,
+            "var said = ''; const a = document.createElement('audio'); a.src = 'https://site.test/a.mp3'; a.play().catch((e) => { said = e.name; }); 0"
+        ),
+        "0"
+    );
+    assert!(waited(&mut live, "said !== ''"));
+    assert_eq!(eval(&mut live, "said"), "NotAllowedError");
+    assert_eq!(
+        eval(
+            &mut live,
+            "[HTMLMediaElement.HAVE_ENOUGH_DATA, v.buffered.length, typeof v.videoWidth].join()"
+        ),
+        "4,0,number"
+    );
+}
+
+#[test]
+fn what_someone_does_is_trusted_and_what_pages_make_is_not() {
+    let html = "<button id=b style='width:100px;height:40px'>go</button><script>
+        var seen = [];
+        b.addEventListener('click', (e) => { seen.push('click ' + e.isTrusted); const made = new Event('made'); seen.push('made ' + made.isTrusted); });
+        b.addEventListener('mousedown', (e) => seen.push('down ' + e.isTrusted));
+        </script>";
+    let mut live = open(html, &[]);
+    live.click(20.0, 20.0);
+    eval(&mut live, "b.click(); 0");
+    assert_eq!(
+        eval(&mut live, "seen.join()"),
+        "down true,click true,made false,click false,made false"
+    );
 }

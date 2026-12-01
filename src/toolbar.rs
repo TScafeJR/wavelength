@@ -23,8 +23,18 @@ const MIN_TAB: f32 = 48.0;
 /// Tabs narrower than this are drawn tighter.
 const SMALL_TAB: f32 = 110.0;
 
+/// The wave that moves in the address bar while a page loads, drawn by `tools/wave.py`.
+const WAVE: &[u8] = include_bytes!("../assets/wave.webp");
+
+/// The address the wave is given at, as the address bar's style names it.
+pub(crate) fn wave_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| format!("data:image/webp;base64,{}", crate::mcp::base64(WAVE)))
+}
+
 const TOOLBAR_STYLE: &str = "
 html { background: var(--ground); }
+.wave { flex: none; width: 22px; height: 14px; background: no-repeat center / 22px 14px; }
 body { overflow: hidden; }
 .tabs { display: flex; align-items: center; height: 44px; padding: 6px 8px 0; }
 .tab { position: relative; flex: none; display: flex; align-items: center; height: 32px; border-radius: 6px; padding: 0 6px 0 12px;
@@ -182,6 +192,17 @@ pub struct Toolbar {
     page: Page,
     state: Option<State>,
     drawn: Option<(u32, Image)>,
+    /// Whether the picture is out of date, and only where the address is.
+    stale: Option<Stale>,
+}
+
+/// How much of the picture of the interface is out of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// Only the row the address is in.
+    Address,
+    /// All of it.
+    All,
 }
 
 /// The height of the interface, with or without the bookmarks bar.
@@ -194,7 +215,8 @@ impl Toolbar {
     pub fn new(dark: bool) -> Self {
         let class = if dark { "dark" } else { "light" };
         let html = format!(
-            "<!doctype html><html class={class}><style>{STYLE}{TOOLBAR_STYLE}</style><body></body>"
+            "<!doctype html><html class={class}><style>{STYLE}{TOOLBAR_STYLE}.wave {{ background-image: url({}) }}</style><body></body>",
+            wave_url()
         );
         let viewport = Viewport {
             width: 1,
@@ -205,6 +227,7 @@ impl Toolbar {
             page: Page::open(&html, "wavelength://window", viewport, &mut loader),
             state: None,
             drawn: None,
+            stale: None,
         }
     }
 
@@ -237,6 +260,11 @@ impl Toolbar {
             let node = self.page.select("body")?.first().copied();
             let node = node.ok_or_else(|| Error::Window("the interface has no body".to_owned()))?;
             self.page.mutate(|doc| doc.set_inner_html(node, &body));
+            // The wave moves only while a page loads, and is read again for the next time.
+            match body.contains("class=wave") {
+                true => self.page.take_pictures(&mut |_| None),
+                false => self.page.forget_picture(wave_url()),
+            }
         }
         let field = self.field();
         self.page.focus(field);
@@ -248,7 +276,11 @@ impl Toolbar {
             self.page.select_text(field, state.selection);
         }
         self.state = Some(state);
-        self.drawn = None;
+        // While an address is typed, the rest of the picture stays as it is.
+        self.stale = match (same, self.stale) {
+            (true, None | Some(Stale::Address)) => Some(Stale::Address),
+            _ => Some(Stale::All),
+        };
         Ok(true)
     }
 
@@ -256,7 +288,8 @@ impl Toolbar {
     pub fn animate(&mut self, now: f64) -> bool {
         let changed = self.page.animate(now);
         if changed {
-            self.drawn = None;
+            // Only the cursor in the address blinks.
+            self.stale.get_or_insert(Stale::Address);
         }
         changed
     }
@@ -281,13 +314,27 @@ impl Toolbar {
     /// The interface as a picture, with `scale` pixels to a CSS pixel.
     pub fn image(&mut self, scale: u32) -> &Image {
         let current = matches!(&self.drawn, Some((drawn, _)) if *drawn == scale);
-        if !current {
+        if !current || self.stale == Some(Stale::All) {
             self.drawn = None;
         }
-        if self.drawn.is_none() {
-            let mut image = self.page.render_scaled(0.0, scale);
-            self.lay_icons(&mut image, scale);
-            self.drawn = Some((scale, image));
+        let stale = self.stale.take();
+        // The row of the address is painted alone when nothing else changed, which is what
+        // happens with every letter that is typed.
+        let row = self.page.select(".bar").ok();
+        let row = row.and_then(|rows| self.page.bounds(*rows.first()?));
+        match (&mut self.drawn, stale, row) {
+            (Some((_, image)), Some(Stale::Address), Some(row)) => {
+                let (top, bottom) = (row.y.floor().max(0.0), (row.y + row.height).ceil());
+                let band = self.page.render_band(top, (bottom - top) as u32, scale);
+                let rows = band.height() as usize;
+                image.copy_rows(&band, 0, top as usize * scale as usize, rows);
+            }
+            (Some(_), None, _) => {}
+            _ => {
+                let mut image = self.page.render_scaled(0.0, scale);
+                self.lay_icons(&mut image, scale);
+                self.drawn = Some((scale, image));
+            }
         }
         match &self.drawn {
             Some((_, image)) => image,
@@ -513,7 +560,7 @@ fn address(state: &State, mark: &str, star_mark: &str) -> String {
         Some(Signal::Took(took)) => {
             format!("<span class=took>{}</span>", pages::duration(took))
         }
-        Some(Signal::Loading) => "<span class=took>Loading</span>".to_owned(),
+        Some(Signal::Loading) => "<span class=wave title=Loading></span>".to_owned(),
         _ => String::new(),
     };
     let star = match state.star {
@@ -564,6 +611,74 @@ mod tests {
             hover: None,
             pressed: false,
         }
+    }
+
+    #[test]
+    fn typing_paints_only_the_address_and_looks_the_same() -> Result<()> {
+        let typing = |address: &str| State {
+            editing: true,
+            address: address.to_owned(),
+            selection: Selection::at(address.len()),
+            ..state()
+        };
+        // One letter after another, each painted over the picture before.
+        let mut typed = Toolbar::new(false);
+        for address in ["", "e", "ex", "exa"] {
+            assert!(typed.show(typing(address))?);
+            typed.image(2);
+        }
+        assert_eq!(typed.stale, None);
+        typed.show(typing("exam"))?;
+        assert_eq!(typed.stale, Some(Stale::Address));
+        // The same as painting all of it at once.
+        let mut whole = Toolbar::new(false);
+        whole.show(typing("exam"))?;
+        assert_eq!(whole.stale, Some(Stale::All));
+        assert!(typed.image(2).data() == whole.image(2).data());
+        // What is not the address is painted whole.
+        typed.show(State {
+            hover: Some(Action::Reload),
+            ..typing("exam")
+        })?;
+        assert_eq!(typed.stale, Some(Stale::All));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wave_moves_in_the_address_bar_while_a_page_loads() -> Result<()> {
+        let loading = |signal: Signal| {
+            let mut state = state();
+            state.tabs[0].signal = signal;
+            state
+        };
+        let mut toolbar = Toolbar::new(false);
+        toolbar.show(loading(Signal::Loading))?;
+        let wave = toolbar.page.select(".wave")?.first().copied();
+        let rect = wave.and_then(|wave| toolbar.page.bounds(wave));
+        let rect = rect.ok_or_else(|| Error::Window("no wave".to_owned()))?;
+        assert_eq!((rect.width, rect.height), (22.0, 14.0));
+        // Something of the wave's colours is drawn there, and it changes as time goes on.
+        let colourful = |image: &Image| {
+            let (x0, y0) = (rect.x as u32 * 2, rect.y as u32 * 2);
+            (0..44u32)
+                .flat_map(|x| (0..28u32).map(move |y| (x0 + x, y0 + y)))
+                .any(|(x, y)| {
+                    image.pixel(x, y).is_some_and(|[r, g, b, _]| {
+                        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+                        high - low > 80
+                    })
+                })
+        };
+        toolbar.animate(0.0);
+        let first = toolbar.image(2).clone();
+        assert!(colourful(&first));
+        assert!(toolbar.animate(100.0));
+        assert!(toolbar.image(2).data() != first.data());
+        // Once the page has arrived, nothing moves.
+        toolbar.show(loading(Signal::Took(Duration::from_millis(80))))?;
+        assert!(!toolbar.animate(200.0));
+        assert!(!toolbar.animate(300.0));
+        Ok(())
     }
 
     #[test]
@@ -658,7 +773,10 @@ mod tests {
         let folder = std::env::var("WAVELENGTH_STATES").map_err(|e| Error::Usage(e.to_string()))?;
         let mut many = state();
         many.tabs = (0..14).map(|index| many.tabs[index % 2].clone()).collect();
+        let mut loading = state();
+        loading.tabs[0].signal = Signal::Loading;
         let states = [
+            ("loading", loading),
             (
                 "editing",
                 State {

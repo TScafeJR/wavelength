@@ -2,23 +2,29 @@
 
 FIXTURES := $(wildcard fixtures/*.html)
 REPORT   := report
-BIN      := target/release/wavelength
+# Where cargo builds, which may be shared by every checkout (`build.target-dir` in a cargo
+# config, or CARGO_TARGET_DIR). The programs built beside the browser go there too, so that it
+# finds them next to itself.
+TARGET   := $(or $(shell cargo metadata --no-deps --format-version 1 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p'),target)
+BIN      := $(TARGET)/release/wavelength
 VERSION  := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 
 # The browser window needs a display, and JavaScript a large prebuilt library, so they
 # are only built in on macOS. Override with `make build FEATURES=--features=window`.
 ifeq ($(shell uname),Darwin)
 FEATURES := --features window,js
-LISTENER := target/release/wavelength-listen
-DRAWER   := target/release/wavelength-pdf
+LISTENER := $(TARGET)/release/wavelength-listen
+DRAWER   := $(TARGET)/release/wavelength-pdf
+PICTURE  := $(TARGET)/release/wavelength-picture
+MEDIA    := $(TARGET)/release/wavelength-media
 endif
 
 # The macOS app bundle. Override APP_DIR to install somewhere else,
 # for example `make build APP_DIR=~/Applications`.
 APP_NAME := Wavelength.app
-APP      := target/$(APP_NAME)
+APP      := $(TARGET)/$(APP_NAME)
 APP_DIR  := /Applications
-ICONSET  := target/icon.iconset
+ICONSET  := $(TARGET)/icon.iconset
 
 .DEFAULT_GOAL := help
 .PHONY: help build binary browse app install uninstall icon debug test parity compare report render fmt lint check clean
@@ -32,13 +38,13 @@ else
 build: binary
 endif
 
-binary: $(LISTENER) $(DRAWER) ## Build only the optimised binary at target/release/wavelength
+binary: $(LISTENER) $(DRAWER) $(PICTURE) $(MEDIA) ## Build only the optimised binary at target/release/wavelength
 	cargo build --release --locked $(FEATURES)
 
 # What listens to the microphone for pages that take speech. It is a program of its
 # own because it needs Apple's frameworks. Without a Swift compiler it is left out.
-target/release/wavelength-listen: macos/listen.swift macos/listen.plist
-	@mkdir -p target/release
+$(TARGET)/release/wavelength-listen: macos/listen.swift macos/listen.plist
+	@mkdir -p $(TARGET)/release
 	@if command -v swiftc >/dev/null 2>&1; then \
 		swiftc -O -o $@ macos/listen.swift -Xlinker -sectcreate -Xlinker __TEXT \
 			-Xlinker __info_plist -Xlinker macos/listen.plist && \
@@ -48,21 +54,43 @@ target/release/wavelength-listen: macos/listen.swift macos/listen.plist
 	fi
 
 # What draws PDFs, with Apple's PDFKit. Without a Swift compiler it is left out, too.
-target/release/wavelength-pdf: macos/pdf.swift
-	@mkdir -p target/release
+$(TARGET)/release/wavelength-pdf: macos/pdf.swift
+	@mkdir -p $(TARGET)/release
 	@if command -v swiftc >/dev/null 2>&1; then \
 		swiftc -O -o $@ macos/pdf.swift && codesign --force --sign - $@; \
 	else \
 		echo "no Swift compiler: PDFs will not be shown"; \
 	fi
 
+# What decodes AVIF and HEIC pictures, with Apple's ImageIO. Without a Swift compiler those
+# pictures are not shown.
+$(TARGET)/release/wavelength-picture: macos/picture.swift
+	@mkdir -p $(TARGET)/release
+	@if command -v swiftc >/dev/null 2>&1; then \
+		swiftc -O -o $@ macos/picture.swift && codesign --force --sign - $@; \
+	else \
+		echo "no Swift compiler: AVIF and HEIC pictures will not be shown"; \
+	fi
+
+# What plays video and sound, with Apple's AVFoundation. Without a Swift compiler media
+# elements do not play.
+$(TARGET)/release/wavelength-media: macos/media.swift
+	@mkdir -p $(TARGET)/release
+	@if command -v swiftc >/dev/null 2>&1; then \
+		swiftc -O -o $@ macos/media.swift && codesign --force --sign - $@; \
+	else \
+		echo "no Swift compiler: video and sound will not play"; \
+	fi
+
 app: binary ## Assemble the macOS app bundle at target/Wavelength.app
-	rm -rf target/$(APP_NAME)
+	rm -rf $(TARGET)/$(APP_NAME)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
 	sed 's/__VERSION__/$(VERSION)/g' macos/Info.plist > $(APP)/Contents/Info.plist
 	cp macos/launcher $(BIN) $(APP)/Contents/MacOS/
 	@if [ -f $(LISTENER) ]; then cp $(LISTENER) $(APP)/Contents/MacOS/; fi
 	@if [ -f $(DRAWER) ]; then cp $(DRAWER) $(APP)/Contents/MacOS/; fi
+	@if [ -f $(PICTURE) ]; then cp $(PICTURE) $(APP)/Contents/MacOS/; fi
+	@if [ -f $(MEDIA) ]; then cp $(MEDIA) $(APP)/Contents/MacOS/; fi
 	cp macos/icon.icns $(APP)/Contents/Resources/icon.icns
 	@# Signed without an identity, which is enough for the system to remember what it may use.
 	codesign --force --deep --sign - $(APP)

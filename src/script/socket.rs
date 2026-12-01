@@ -2,20 +2,13 @@
 //!
 //! Encrypted ones go through [`super::tls`].
 
-use std::collections::VecDeque;
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use wreq::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap};
+use wreq::ws::message::{CloseCode, CloseFrame, Message};
 
-use super::tls;
-use crate::net::user_agent;
+use crate::net::{LANGUAGES, describe, network, user_agent};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The largest message accepted, in bytes.
 const MAX_MESSAGE: usize = 32 * 1024 * 1024;
-const MAX_HANDSHAKE: usize = 32 * 1024;
 
 /// Something that happened to a socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,108 +32,72 @@ pub enum Event {
     },
 }
 
-/// A message on its way out.
-enum Outgoing {
-    Frame(u8, Vec<u8>),
-}
-
-/// How to cut a connection.
-enum Line {
-    Waiting,
-    Abandoned,
-    Tcp(TcpStream),
-}
-
-impl Line {
-    fn cut(&mut self) {
-        match self {
-            Self::Tcp(stream) => {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            Self::Waiting | Self::Abandoned => {}
-        }
-        *self = Self::Abandoned;
-    }
-}
-
 /// A page's end of a socket. Dropping it cuts the connection.
 pub struct Socket {
-    outgoing: Sender<Outgoing>,
-    line: Arc<Mutex<Line>>,
+    outgoing: tokio::sync::mpsc::UnboundedSender<Message>,
 }
-
-impl Drop for Socket {
-    fn drop(&mut self) {
-        lock(&self.line).cut();
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-const TEXT: u8 = 1;
-const BINARY: u8 = 2;
-const CLOSE: u8 = 8;
-const PING: u8 = 9;
-const PONG: u8 = 10;
 
 impl Socket {
     /// Starts connecting. `headers` are added to the handshake; events go to `report`.
+    ///
+    /// The connection is made by the browser's one network client, as Chrome makes it, and
+    /// over HTTP/1.1, as Chrome makes a new WebSocket's.
     pub fn open(
         url: &str,
         protocols: Vec<String>,
         headers: Vec<(String, String)>,
-        report: impl Fn(Event) + Send + 'static,
+        report: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
-        let (outgoing, queue) = channel();
-        let line = Arc::new(Mutex::new(Line::Waiting));
-        let socket = Self {
-            outgoing: outgoing.clone(),
-            line: Arc::clone(&line),
-        };
+        let (outgoing, queue) = tokio::sync::mpsc::unbounded_channel();
         let url = url.to_owned();
-        std::thread::spawn(move || {
-            let event = match run(&url, &protocols, &headers, &line, outgoing, queue, &report) {
-                Ok(closed) => closed,
-                Err(error) => Event::Closed {
-                    code: 1006,
-                    reason: String::new(),
-                    clean: false,
-                    error: Some(format!("{url}: {error}")),
-                },
-            };
-            lock(&line).cut();
-            report(event);
-        });
-        socket
+        let broken = |error: String| Event::Closed {
+            code: 1006,
+            reason: String::new(),
+            clean: false,
+            error: Some(error),
+        };
+        match network() {
+            Some(network) => {
+                let client = network.client.clone();
+                network.runtime.spawn(async move {
+                    let ran = run(&client, &url, protocols, &headers, queue, &report).await;
+                    report(ran.unwrap_or_else(|error| broken(format!("{url}: {error}"))));
+                });
+            }
+            None => report(broken(format!("{url}: the network could not be set up"))),
+        }
+        Self { outgoing }
     }
 
     /// Sends text.
     pub fn send_text(&self, text: &str) {
-        let _ = self
-            .outgoing
-            .send(Outgoing::Frame(TEXT, text.as_bytes().to_vec()));
+        let _ = self.outgoing.send(Message::text(text.to_owned()));
     }
 
     /// Sends bytes.
     pub fn send_binary(&self, bytes: Vec<u8>) {
-        let _ = self.outgoing.send(Outgoing::Frame(BINARY, bytes));
+        let _ = self.outgoing.send(Message::binary(bytes));
     }
 
     /// Asks the other side to close.
     pub fn close(&self, code: Option<u16>, reason: &str) {
-        let mut body = Vec::new();
-        if let Some(code) = code {
-            body.extend(code.to_be_bytes());
-            body.extend(reason.as_bytes());
-        }
-        body.truncate(125);
-        let _ = self.outgoing.send(Outgoing::Frame(CLOSE, body));
+        let frame = code.map(|code| {
+            // A close frame holds no more than 123 bytes of reason, cut where a character ends.
+            let mut end = reason.len().min(123);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason[..end].to_owned().into(),
+            }
+        });
+        let _ = self.outgoing.send(Message::close(frame));
     }
 }
 
-/// The parts of a `ws:` or `wss:` address: whether it is encrypted, host, port and path.
+/// Whether an address is one a socket may be opened to: `ws:` or `wss:`, with a sound host and
+/// path.
 fn parse(url: &str) -> Option<(bool, String, u16, String)> {
     let (scheme, rest) = url.split_once("://")?;
     let secure = match scheme.to_ascii_lowercase().as_str() {
@@ -169,286 +126,141 @@ fn parse(url: &str) -> Option<(bool, String, u16, String)> {
     sound.then(|| (secure, host.to_owned(), port, path))
 }
 
-type Ends = (Box<dyn Read + Send>, Box<dyn Write + Send>);
-
-fn connect(secure: bool, host: &str, port: u16) -> Result<(Ends, Line), String> {
-    let name = host.trim_start_matches('[').trim_end_matches(']');
-    let addresses = (name, port)
-        .to_socket_addrs()
-        .map_err(|error| error.to_string())?;
-    let mut failure = "no address".to_owned();
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                let copy = || stream.try_clone().map_err(|error| error.to_string());
-                let line = Line::Tcp(copy()?);
-                if secure {
-                    let (reader, writer) = tls::open(stream, name)?;
-                    return Ok(((Box::new(reader), Box::new(writer)), line));
-                }
-                return Ok(((Box::new(copy()?), Box::new(stream)), line));
-            }
-            Err(error) => failure = error.to_string(),
+/// The handshake's headers as Chrome sends them: its own, then the page's, in Chrome's order
+/// and with its capitals. The client adds the key, the version and the upgrade.
+fn handshake_headers(page: &[(String, String)]) -> Result<(HeaderMap, OrigHeaderMap), String> {
+    const ORDER: [&str; 13] = [
+        "Host",
+        "Connection",
+        "Pragma",
+        "Cache-Control",
+        "User-Agent",
+        "Upgrade",
+        "Origin",
+        "Sec-WebSocket-Version",
+        "Accept-Encoding",
+        "Accept-Language",
+        "Cookie",
+        "Sec-WebSocket-Key",
+        "Sec-WebSocket-Protocol",
+    ];
+    let mut named = vec![
+        ("Pragma".to_owned(), "no-cache".to_owned()),
+        ("Cache-Control".to_owned(), "no-cache".to_owned()),
+        ("User-Agent".to_owned(), user_agent().to_owned()),
+        (
+            "Accept-Encoding".to_owned(),
+            "gzip, deflate, br, zstd".to_owned(),
+        ),
+        ("Accept-Language".to_owned(), LANGUAGES.to_owned()),
+    ];
+    for (name, value) in page {
+        if value.bytes().all(|b| b >= b' ')
+            && !named.iter().any(|(own, _)| own.eq_ignore_ascii_case(name))
+        {
+            named.push((name.clone(), value.clone()));
         }
     }
-    Err(failure)
-}
-
-fn run(
-    url: &str,
-    protocols: &[String],
-    headers: &[(String, String)],
-    line: &Mutex<Line>,
-    outgoing: Sender<Outgoing>,
-    queue: Receiver<Outgoing>,
-    report: &dyn Fn(Event),
-) -> Result<Event, String> {
-    let (secure, host, port, path) = parse(url).ok_or("not a WebSocket address")?;
-    let ((mut reader, mut writer), connection) = connect(secure, &host, port)?;
-    {
-        let mut line = lock(line);
-        let abandoned = matches!(*line, Line::Abandoned);
-        *line = connection;
-        if abandoned {
-            line.cut();
-            return Err("closed".to_owned());
-        }
-    }
-    let key = base64(&random::<16>()?);
-    let default = if secure { 443 } else { 80 };
-    let authority = if port == default {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
-    let agent = user_agent();
-    let mut request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {agent}\r\n\
-         Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: {key}\r\n"
-    );
-    if !protocols.is_empty() {
-        request.push_str(&format!(
-            "Sec-WebSocket-Protocol: {}\r\n",
-            protocols.join(", ")
-        ));
-    }
-    for (name, value) in headers {
-        if value.bytes().all(|b| b >= b' ') {
-            request.push_str(&format!("{name}: {value}\r\n"));
-        }
-    }
-    request.push_str("\r\n");
-    let failed = |error: std::io::Error| error.to_string();
-    writer.write_all(request.as_bytes()).map_err(failed)?;
-    writer.flush().map_err(failed)?;
-
-    let mut input = Input {
-        reader: &mut *reader,
-        ahead: VecDeque::new(),
-    };
-    let (protocol, cookies) = input.handshake(&key, protocols)?;
-    report(Event::Open(protocol, cookies));
-
-    std::thread::spawn(move || {
-        while let Ok(Outgoing::Frame(kind, body)) = queue.recv() {
-            let sent = random::<4>()
-                .map_err(std::io::Error::other)
-                .and_then(|mask| writer.write_all(&frame(kind, &body, mask)))
-                .and_then(|()| writer.flush());
-            // Nothing may follow a close frame.
-            if sent.is_err() || kind == CLOSE {
-                break;
-            }
-        }
-        // Held until the connection is over, so that the answer can still be delivered.
-        while queue.recv().is_ok() {}
-    });
-    input.messages(&outgoing, report)
-}
-
-struct Input<'a> {
-    reader: &'a mut dyn Read,
-    ahead: VecDeque<u8>,
-}
-
-impl Input<'_> {
-    fn byte(&mut self) -> Result<u8, String> {
-        if let Some(byte) = self.ahead.pop_front() {
-            return Ok(byte);
-        }
-        let mut buffer = [0; 8192];
-        let count = self
-            .reader
-            .read(&mut buffer)
-            .map_err(|error| error.to_string())?;
-        if count == 0 {
-            return Err("connection lost".to_owned());
-        }
-        self.ahead.extend(&buffer[1..count]);
-        Ok(buffer[0])
-    }
-
-    fn bytes(&mut self, count: usize) -> Result<Vec<u8>, String> {
-        let ready = self.ahead.len().min(count);
-        let mut out: Vec<u8> = self.ahead.drain(..ready).collect();
-        out.resize(count, 0);
-        self.reader
-            .read_exact(&mut out[ready..])
-            .map_err(|_| "connection lost".to_owned())?;
-        Ok(out)
-    }
-
-    /// Reads the server's answer. Returns the protocol it chose and the cookies it set.
-    fn handshake(
-        &mut self,
-        key: &str,
-        protocols: &[String],
-    ) -> Result<(String, Vec<String>), String> {
-        let mut text = Vec::new();
-        while !text.ends_with(b"\r\n\r\n") {
-            if text.len() >= MAX_HANDSHAKE {
-                return Err("answer too long".to_owned());
-            }
-            text.push(self.byte()?);
-        }
-        let text = String::from_utf8_lossy(&text);
-        let mut lines = text.lines();
-        let status = lines.next().unwrap_or_default();
-        if status.split_whitespace().nth(1) != Some("101") {
-            return Err(format!("refused: {status}"));
-        }
-        let headers: Vec<(String, &str)> = lines
-            .filter_map(|line| line.split_once(':'))
-            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim()))
-            .collect();
-        let get = |name: &str| {
-            let found = headers.iter().find(|(key, _)| key == name);
-            found.map_or("", |(_, value)| value)
-        };
-        let upgrades = get("upgrade").eq_ignore_ascii_case("websocket")
-            && get("connection")
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"));
-        if !upgrades || get("sec-websocket-accept") != accept(key) {
-            return Err("not a WebSocket server".to_owned());
-        }
-        if !get("sec-websocket-extensions").is_empty() {
-            return Err("unknown extension".to_owned());
-        }
-        let protocol = get("sec-websocket-protocol").to_owned();
-        if !protocol.is_empty() && !protocols.contains(&protocol) {
-            return Err("unknown protocol".to_owned());
-        }
-        let cookies = headers
+    let place = |name: &str| {
+        ORDER
             .iter()
-            .filter(|(name, _)| name == "set-cookie")
-            .map(|(_, value)| (*value).to_owned())
-            .collect();
-        Ok((protocol, cookies))
+            .position(|known| known.eq_ignore_ascii_case(name))
+            .unwrap_or(ORDER.len())
+    };
+    named.sort_by_key(|(name, _)| place(name));
+    let (mut headers, mut order) = (HeaderMap::new(), OrigHeaderMap::new());
+    // The names the client adds itself still go where Chrome puts them, spelt as it spells them.
+    let mut spelt: Vec<String> = ORDER.iter().map(|name| (*name).to_owned()).collect();
+    for (name, value) in named {
+        let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid header")?;
+        let value = HeaderValue::from_str(&value).map_err(|_| "invalid header")?;
+        headers.append(key, value);
+        if !spelt.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+            spelt.push(name);
+        }
     }
+    spelt.sort_by_key(|name| place(name));
+    for name in spelt {
+        order.insert(name);
+    }
+    Ok((headers, order))
+}
 
-    /// Reads messages until the connection is closed.
-    fn messages(
-        &mut self,
-        outgoing: &Sender<Outgoing>,
-        report: &dyn Fn(Event),
-    ) -> Result<Event, String> {
-        let mut message = Vec::new();
-        let mut kind = None;
-        loop {
-            let first = self.byte()?;
-            let second = self.byte()?;
-            let (last, opcode) = (first & 0x80 != 0, first & 0x0F);
-            if first & 0x70 != 0 || second & 0x80 != 0 {
-                return Err("malformed frame".to_owned());
-            }
-            let length = match second & 0x7F {
-                126 => u64::from(u16::from_be_bytes([self.byte()?, self.byte()?])),
-                127 => {
-                    let bytes = self.bytes(8)?;
-                    bytes
-                        .iter()
-                        .fold(0, |value, &byte| value << 8 | u64::from(byte))
-                }
-                short => u64::from(short),
-            };
-            if length > MAX_MESSAGE as u64 || message.len() as u64 + length > MAX_MESSAGE as u64 {
-                return Err("message too long".to_owned());
-            }
-            if opcode >= CLOSE && (!last || length > 125) {
-                return Err("malformed frame".to_owned());
-            }
-            let body = self.bytes(length as usize)?;
-            match (opcode, kind) {
-                (PING, _) => {
-                    let _ = outgoing.send(Outgoing::Frame(PONG, body));
-                }
-                (PONG, _) => {}
-                (CLOSE, _) => {
-                    let _ = outgoing.send(Outgoing::Frame(CLOSE, body.clone()));
-                    let code = match body[..] {
-                        [high, low, ..] => u16::from_be_bytes([high, low]),
-                        _ => 1005,
-                    };
-                    let reason = body.get(2..).unwrap_or_default();
-                    return Ok(Event::Closed {
-                        code,
-                        reason: String::from_utf8_lossy(reason).into_owned(),
-                        clean: true,
-                        error: None,
+/// Opens a socket and carries its messages until it closes.
+async fn run(
+    client: &wreq::Client,
+    url: &str,
+    protocols: Vec<String>,
+    headers: &[(String, String)],
+    mut queue: tokio::sync::mpsc::UnboundedReceiver<Message>,
+    report: &(dyn Fn(Event) + Send + Sync),
+) -> Result<Event, String> {
+    parse(url).ok_or("not a WebSocket address")?;
+    let (headers, order) = handshake_headers(headers)?;
+    let mut asked = client
+        .websocket(url)
+        .version(wreq::Version::HTTP_11)
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .headers(headers)
+        .orig_headers(order);
+    if !protocols.is_empty() {
+        asked = asked.protocols(protocols);
+    }
+    let answer = asked.send().await.map_err(|error| describe(&error))?;
+    // Extensions are not taken up, so a server that insists on one is not understood.
+    if answer
+        .headers()
+        .get("sec-websocket-extensions")
+        .is_some_and(|value| !value.is_empty())
+    {
+        return Err("unknown extension".to_owned());
+    }
+    let cookies = answer
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .collect();
+    let mut socket = answer
+        .into_websocket()
+        .await
+        .map_err(|error| describe(&error))?;
+    let protocol = socket
+        .protocol()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .unwrap_or_default();
+    report(Event::Open(protocol, cookies));
+    loop {
+        tokio::select! {
+            received = socket.recv() => match received {
+                None => return Err("connection lost".to_owned()),
+                Some(Err(error)) => return Err(describe(&error)),
+                Some(Ok(Message::Text(text))) => report(Event::Text(text.as_str().to_owned())),
+                Some(Ok(Message::Binary(bytes))) => report(Event::Binary(bytes.to_vec())),
+                // Pings are answered by the client.
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    let (code, reason) = frame.map_or((1005, String::new()), |frame| {
+                        (u16::from(frame.code), frame.reason.as_str().to_owned())
                     });
+                    // Taking what is left lets the client send its answer to the close.
+                    let rest = async { while let Some(Ok(_)) = socket.recv().await {} };
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rest).await;
+                    return Ok(Event::Closed { code, reason, clean: true, error: None });
                 }
-                (TEXT | BINARY, None) => {
-                    message = body;
-                    kind = Some(opcode);
-                }
-                (0, Some(_)) => message.extend(body),
-                _ => return Err("malformed frame".to_owned()),
-            }
-            if opcode < CLOSE
-                && last
-                && let Some(finished) = kind.take()
-            {
-                let message = std::mem::take(&mut message);
-                report(if finished == TEXT {
-                    Event::Text(String::from_utf8(message).map_err(|_| "text is not UTF-8")?)
-                } else {
-                    Event::Binary(message)
-                });
-            }
+            },
+            outgoing = queue.recv() => match outgoing {
+                Some(message) => socket.send(message).await.map_err(|error| describe(&error))?,
+                // The page let go of it.
+                None => return Err("closed".to_owned()),
+            },
         }
     }
 }
 
-/// Wraps a message in a frame, masked as everything a client sends must be.
-fn frame(kind: u8, body: &[u8], mask: [u8; 4]) -> Vec<u8> {
-    let mut out = vec![0x80 | kind];
-    match body.len() {
-        short @ 0..126 => out.push(0x80 | short as u8),
-        medium @ 126..65_536 => {
-            out.push(0x80 | 126);
-            out.extend((medium as u16).to_be_bytes());
-        }
-        long => {
-            out.push(0x80 | 127);
-            out.extend((long as u64).to_be_bytes());
-        }
-    }
-    out.extend(mask);
-    out.extend(body.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m));
-    out
-}
-
-fn random<const N: usize>() -> Result<[u8; N], String> {
-    let mut bytes = [0; N];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
-        .map_err(|error| error.to_string())?;
-    Ok(bytes)
-}
-
+/// What a server answers to a key, worked out here for tests that play the server.
+#[cfg(test)]
 /// What a server answers to a handshake key.
 pub(super) fn accept(key: &str) -> String {
     base64(&sha1(
@@ -456,6 +268,7 @@ pub(super) fn accept(key: &str) -> String {
     ))
 }
 
+#[cfg(test)]
 fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -476,6 +289,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// SHA-1, which the handshake uses only to show that the server understood it.
+#[cfg(test)]
 fn sha1(data: &[u8]) -> [u8; 20] {
     let mut state: [u32; 5] = [
         0x6745_2301,
@@ -530,25 +344,10 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
-
-    #[test]
-    fn the_handshake_matches_the_standard() {
-        assert_eq!(
-            accept("dGhlIHNhbXBsZSBub25jZQ=="),
-            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-        );
-        assert_eq!(base64(b"a"), "YQ==");
-        assert_eq!(base64(b"ab"), "YWI=");
-        let masked = frame(TEXT, b"Hello", [0x37, 0xfa, 0x21, 0x3d]);
-        assert_eq!(
-            masked,
-            [
-                0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58
-            ]
-        );
-        assert_eq!(frame(BINARY, &[0; 300], [0; 4])[..4], [0x82, 0xFE, 1, 44]);
-    }
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
 
     #[test]
     fn addresses_are_taken_apart() {

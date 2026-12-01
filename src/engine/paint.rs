@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::blend::Blend;
 use super::canvas::Bitmap;
 use super::cascade::StyleTree;
 use super::emoji;
@@ -103,6 +104,8 @@ pub struct Painter<'a> {
 pub struct Cache {
     glyphs: RefCell<HashMap<GlyphKey, Rc<Mask>>>,
     shadows: RefCell<HashMap<Vec<u32>, Rc<Mask>>>,
+    /// Small shapes, such as the paths of icons, by where exactly they are drawn.
+    shapes: RefCell<HashMap<Vec<u32>, Rc<Mask>>>,
 }
 
 impl std::fmt::Debug for Cache {
@@ -116,6 +119,10 @@ const CONTROL_RADIUS: f32 = 2.0;
 /// How many glyphs and shadows are kept before starting over.
 const MAX_GLYPHS: usize = 20_000;
 const MAX_SHADOWS: usize = 64;
+/// How many small shapes are kept, and how long and how large a shape may be to be one.
+const MAX_SHAPES: usize = 512;
+const MAX_SHAPE_SEGMENTS: usize = 4096;
+const MAX_SHAPE_AREA: usize = 96 * 96;
 /// Shadows covering more pixels than this are not kept.
 const MAX_SHADOW_AREA: i64 = 3_000_000;
 
@@ -300,23 +307,28 @@ impl<'a> Painter<'a> {
         // Large shapes are mostly covered completely, where the result can be looked up.
         let brush = (self.clip.masks.is_empty() && (color.a >= 1.0 || mask.data.len() > 4096))
             .then(|| Brush::new(color));
+        // A row of the shape over a row of the picture at a time.
+        let (masks, canvas) = (&self.clip.masks, &mut self.canvas);
+        let (span, across) = ((x1 - x0) as usize, canvas.width);
         for y in y0..y1 {
-            let row = (y - dy - mask.y) as usize * mask.width;
-            for x in x0..x1 {
-                let coverage = mask.data[row + (x - dx - mask.x) as usize];
+            let from = (y - dy - mask.y) as usize * mask.width + (x0 - dx - mask.x) as usize;
+            let coverages = &mask.data[from..from + span];
+            let start = (y as usize * across + x0 as usize) * 4;
+            let pixels = canvas.data[start..start + span * 4].chunks_exact_mut(4);
+            for ((&coverage, pixel), x) in coverages.iter().zip(pixels).zip(x0..) {
                 if coverage <= 0.0 {
                     continue;
                 }
                 if coverage >= 1.0
                     && let Some(brush) = &brush
                 {
-                    self.canvas.blend_brush(x as usize, y as usize, brush);
+                    brush.apply(pixel);
                     continue;
                 }
-                let coverage = coverage * self.clip_coverage(x, y);
+                let clip = masks.iter().fold(1.0, |clip, mask| clip * mask.get(x, y));
+                let coverage = coverage * clip;
                 if coverage > 0.0 {
-                    self.canvas
-                        .blend(x as usize, y as usize, color.scaled(coverage));
+                    Canvas::blend_pixel(pixel, color.scaled(coverage));
                 }
             }
         }
@@ -339,12 +351,49 @@ impl<'a> Painter<'a> {
             self.fill_device_rounded(rect, [(0.0, 0.0); 4], color);
             return;
         }
-        let mask = if sampled {
-            fill_sampled(&device, rule, self.bounds())
+        if sampled {
+            let mask = self.sampled_shape(&device, rule);
+            self.fill_mask(&mask, Premul::from_rgba(color));
         } else {
-            fill(&device, rule, self.bounds())
-        };
-        self.fill_mask(&mask, Premul::from_rgba(color));
+            let mask = fill(&device, rule, self.bounds());
+            self.fill_mask(&mask, Premul::from_rgba(color));
+        }
+    }
+
+    /// The coverage of a shape given in device pixels. An icon is drawn in the same place
+    /// each time its page is painted, so the coverage of small shapes is kept.
+    fn sampled_shape(&self, device: &Path, rule: FillRule) -> Rc<Mask> {
+        let bounds = self.bounds();
+        if device.segments.len() > MAX_SHAPE_SEGMENTS {
+            return Rc::new(fill_sampled(device, rule, bounds));
+        }
+        let mut key = Vec::with_capacity(device.segments.len() * 4 + 5);
+        key.push(u32::from(rule == FillRule::EvenOdd));
+        key.extend([bounds.0, bounds.1, bounds.2, bounds.3].map(|edge| edge as u32));
+        for segment in &device.segments {
+            let (kind, points): (u32, &[f32]) = match segment {
+                super::raster::Segment::Move(x, y) => (0, &[*x, *y]),
+                super::raster::Segment::Line(x, y) => (1, &[*x, *y]),
+                super::raster::Segment::Quad(a, b, x, y) => (2, &[*a, *b, *x, *y]),
+                super::raster::Segment::Cubic(a, b, c, d, x, y) => (3, &[*a, *b, *c, *d, *x, *y]),
+                super::raster::Segment::Close => (4, &[]),
+            };
+            key.push(kind);
+            key.extend(points.iter().map(|value| value.to_bits()));
+        }
+        let shapes = &self.scene.cache.shapes;
+        if let Some(found) = shapes.borrow().get(&key) {
+            return Rc::clone(found);
+        }
+        let mask = Rc::new(fill_sampled(device, rule, bounds));
+        if mask.width * mask.height <= MAX_SHAPE_AREA {
+            let mut shapes = shapes.borrow_mut();
+            if shapes.len() >= MAX_SHAPES {
+                shapes.clear();
+            }
+            shapes.insert(key, Rc::clone(&mask));
+        }
+        mask
     }
 
     /// Fills a shape given in device pixels with colours that change from place to place.
@@ -677,7 +726,8 @@ impl<'a> Painter<'a> {
             self.filter_backdrop(frag);
         }
         // A translucent group is painted on its own surface and then blended as a whole.
-        let grouped = style.opacity < 1.0 || !style.filters.is_empty();
+        let blend = style.blend;
+        let grouped = style.opacity < 1.0 || !style.filters.is_empty() || blend != Blend::Normal;
         let group = grouped.then(|| {
             let layer = Canvas::new(self.canvas.width, self.canvas.height);
             std::mem::replace(&mut self.canvas, layer)
@@ -752,8 +802,16 @@ impl<'a> Painter<'a> {
                     };
                     if source.a > 0.0 {
                         let coverage = style.opacity * self.clip_coverage(x, y);
-                        self.canvas
-                            .blend(x as usize, y as usize, source.scaled(coverage));
+                        let (x, y) = (x as usize, y as usize);
+                        match blend {
+                            Blend::Normal => self.canvas.blend(x, y, source.scaled(coverage)),
+                            // Mixed with what is under it, as the element says.
+                            mode => {
+                                let below = self.canvas.pixel(x, y);
+                                let mixed = mode.composite(below, source.scaled(coverage));
+                                self.canvas.put(x, y, mixed);
+                            }
+                        }
                     }
                 }
             }
@@ -1327,15 +1385,24 @@ impl<'a> Painter<'a> {
         style: &ComputedStyle,
     ) {
         let (width, height) = ((rect.2 - rect.0) as f32, (rect.3 - rect.1) as f32);
-        let Some(steps) = self.transform.pixel_steps() else {
-            return;
-        };
         if width <= 0.0 || height <= 0.0 {
             return;
         }
-        let device = steps.rect(rect);
-        let scale = steps.scale as f32;
+        // Under a transform that does not line up with pixels, each pixel is taken back into the
+        // box to find its colour, and the box's clip gives its edges.
+        let steps = self.transform.pixel_steps();
+        let back = match steps {
+            Some(_) => None,
+            None => match super::canvas::inverse(&self.transform) {
+                Some(back) => Some(back),
+                None => return,
+            },
+        };
         let saved = self.push_clip(rect, radii);
+        let device = steps
+            .as_ref()
+            .map_or_else(|| self.bounds(), |steps| steps.rect(rect));
+        let scale = steps.as_ref().map_or(1.0, |steps| steps.scale as f32);
         // Resolves stops to positions from 0 to 1 along a line of the given length.
         let resolve_stops =
             |stops: &[super::style::GradientStop], length: f32| -> Vec<(f32, Premul)> {
@@ -1402,9 +1469,10 @@ impl<'a> Painter<'a> {
             if t <= first.0 {
                 return first.1;
             }
+            // Exactly on a stop is past it, as Chrome takes it: a hard stop shows its later colour.
             for pair in stops.windows(2) {
                 let ((p0, c0), (p1, c1)) = (pair[0], pair[1]);
-                if t <= p1 {
+                if t < p1 {
                     let span = p1 - p0;
                     let k = if span <= 0.0 { 1.0 } else { (t - p0) / span };
                     return Premul {
@@ -1440,11 +1508,15 @@ impl<'a> Painter<'a> {
         self.canvas
             .touch((x_range.start, y_range.start, x_range.end, y_range.end));
         // The CSS position of a device pixel's centre, from the box's top left corner.
-        let position_of = |x: i32, y: i32| {
-            (
+        let position_of = |x: i32, y: i32| match &back {
+            None => (
                 ((x - device.0) as f32 + 0.5) / scale,
                 ((y - device.1) as f32 + 0.5) / scale,
-            )
+            ),
+            Some(back) => {
+                let (u, v) = back.apply(x as f32 + 0.5, y as f32 + 0.5);
+                (u - rect.0 as f32, v - rect.1 as f32)
+            }
         };
         match image {
             CssImage::None | CssImage::Url(_) => {}
@@ -1466,17 +1538,49 @@ impl<'a> Painter<'a> {
                         }
                     }
                 };
+                // Exact along the axes, so that a pixel on a stop falls on it.
+                let exact = |value: f32| match value {
+                    _ if value.abs() < 1e-6 => 0.0,
+                    _ if (value.abs() - 1.0).abs() < 1e-6 => value.signum(),
+                    _ => value,
+                };
                 let (sin, cos) = radians.sin_cos();
+                let (sin, cos) = (exact(sin), exact(cos));
                 let length = (width * sin).abs() + (height * cos).abs();
                 let stops = resolve_stops(stops, length);
+                let colour_at = |x: i32, y: i32| {
+                    let (px, py) = position_of(x, y);
+                    let (px, py) = (px - width / 2.0, py - height / 2.0);
+                    let t = (px * sin - py * cos + length / 2.0) / length.max(1e-6);
+                    color_at(&stops, t)
+                };
+                // Straight down or across, as most gradients go, every pixel of a row or of a
+                // column has one colour, which is worked out once and not for each pixel.
+                let upright = back.is_none() && (sin == 0.0 || cos == 0.0);
+                let columns: Vec<Premul> = match upright && cos == 0.0 {
+                    true => x_range
+                        .clone()
+                        .map(|x| colour_at(x, y_range.start))
+                        .collect(),
+                    false => Vec::new(),
+                };
                 for y in y_range {
-                    for x in x_range.clone() {
-                        let (px, py) = position_of(x, y);
-                        let (px, py) = (px - width / 2.0, py - height / 2.0);
-                        let t = (px * sin - py * cos) / length.max(1e-6) + 0.5;
-                        let color = dither(color_at(&stops, t), x, y);
+                    let row = (upright && sin == 0.0).then(|| colour_at(x_range.start, y));
+                    if row.is_some_and(|row| row.a <= 0.0) {
+                        continue;
+                    }
+                    for (x, column) in x_range.clone().zip(0..) {
+                        let color = match (row, columns.get(column)) {
+                            (Some(row), _) => row,
+                            (None, Some(column)) => *column,
+                            (None, None) => colour_at(x, y),
+                        };
+                        if color.a <= 0.0 {
+                            continue;
+                        }
                         let coverage = self.clip_coverage(x, y);
-                        if color.a > 0.0 && coverage > 0.0 {
+                        if coverage > 0.0 {
+                            let color = dither(color, x, y);
                             self.canvas
                                 .blend(x as usize, y as usize, color.scaled(coverage));
                         }
@@ -1512,9 +1616,13 @@ impl<'a> Painter<'a> {
                         let (px, py) = position_of(x, y);
                         let (px, py) = (px - cx, py - cy);
                         let t = ((px / rx.max(1e-6)).powi(2) + (py / ry.max(1e-6)).powi(2)).sqrt();
-                        let color = dither(color_at(&stops, t), x, y);
+                        let color = color_at(&stops, t);
+                        if color.a <= 0.0 {
+                            continue;
+                        }
                         let coverage = self.clip_coverage(x, y);
-                        if color.a > 0.0 && coverage > 0.0 {
+                        if coverage > 0.0 {
+                            let color = dither(color, x, y);
                             self.canvas
                                 .blend(x as usize, y as usize, color.scaled(coverage));
                         }
@@ -2237,7 +2345,8 @@ impl<'a> Painter<'a> {
         ));
         for y in mask.y..mask.y + mask.height as i32 {
             for x in mask.x..mask.x + mask.width as i32 {
-                let coverage = mask.get(x, y) * self.clip_coverage(x, y);
+                // A picture's edge is often the edge of what clips it too, and then counts once.
+                let coverage = mask.get(x, y).min(self.clip_coverage(x, y));
                 if coverage <= 0.0 {
                     continue;
                 }
@@ -2713,8 +2822,16 @@ pub(crate) fn blurred_mask(
         let total: f32 = weights.iter().sum();
         weights.into_iter().map(|weight| weight / total).collect()
     };
+    // Most of a shadow is rows the same as the one above and columns the same as the one to
+    // their left: its padding, and the flat middle of a box. Those blur the same, so they are
+    // copied rather than worked out again, which gives exactly the same result.
     let mut pass = vec![0.0f32; width * height];
     for y in 0..height {
+        let row = y * width..(y + 1) * width;
+        if y > 0 && data[row.clone()] == data[row.start - width..row.start] {
+            pass.copy_within(row.start - width..row.start, row.start);
+            continue;
+        }
         for x in 0..width {
             let mut sum = 0.0;
             for (index, weight) in kernel.iter().enumerate() {
@@ -2726,8 +2843,15 @@ pub(crate) fn blurred_mask(
             pass[y * width + x] = sum;
         }
     }
+    let same_as_left: Vec<bool> = (0..width)
+        .map(|x| x > 0 && (0..height).all(|y| pass[y * width + x] == pass[y * width + x - 1]))
+        .collect();
     for y in 0..height {
         for x in 0..width {
+            if same_as_left[x] {
+                data[y * width + x] = data[y * width + x - 1];
+                continue;
+            }
             let mut sum = 0.0;
             for (index, weight) in kernel.iter().enumerate() {
                 let sample = y as i64 + index as i64 - radius as i64;

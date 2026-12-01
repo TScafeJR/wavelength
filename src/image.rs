@@ -4,6 +4,7 @@ mod gif;
 mod ico;
 mod jpeg;
 mod movie;
+mod system;
 mod vp8;
 mod vp8_tables;
 mod vp8l;
@@ -107,6 +108,13 @@ impl Image {
         writer.finish().map_err(failed)
     }
 
+    /// The image as the bytes of a PNG file.
+    pub fn png(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes, "picture")?;
+        Ok(bytes)
+    }
+
     /// Reads a PNG file, converting it to 8-bit RGBA.
     pub fn load(path: &Path) -> Result<Self> {
         Self::read(
@@ -115,7 +123,8 @@ impl Image {
         )
     }
 
-    /// Decodes a PNG, JPEG, WebP, GIF or icon file held in memory. Of one that moves, only the
+    /// Decodes a PNG, JPEG, WebP, GIF, icon, AVIF or HEIC file held in memory. The last two
+    /// are decoded by the system. Of one that moves, only the
     /// first picture.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let failed = |error: &str| Error::Image(format!("image data: {error}"));
@@ -138,6 +147,7 @@ impl Image {
                 ..,
             ] => webp::decode(bytes).map_err(failed),
             [0, 0, 1, 0, ..] => ico::decode(bytes).map_err(failed),
+            _ if system::is_heif(bytes) => system::decode(bytes).map_err(failed),
             _ => Self::read(Cursor::new(bytes), "image data"),
         }
     }

@@ -11,6 +11,12 @@ const MOST_FILES: usize = 1000;
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Dialogs>>> = const { RefCell::new(None) };
+    static STAND_IN: RefCell<Option<Rc<dyn Asker>>> = const { RefCell::new(None) };
+}
+
+/// Answers for the pages opened on this thread from now on, where no person is there to.
+pub fn stand_in(asker: Rc<dyn Asker>) {
+    STAND_IN.with(|stand_in| *stand_in.borrow_mut() = Some(asker));
 }
 
 /// Asks for the pages of the window.
@@ -36,6 +42,9 @@ impl Dialogs {
 
 /// What asks for pages that are opened now, if anything does.
 pub fn asker() -> Option<Rc<dyn Asker>> {
+    if let Some(stand_in) = STAND_IN.with(|stand_in| stand_in.borrow().clone()) {
+        return Some(stand_in);
+    }
     let current = CURRENT.with(|current| current.borrow().clone());
     current.map(|dialogs| dialogs as Rc<dyn Asker>)
 }

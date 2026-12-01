@@ -116,6 +116,8 @@ pub struct Context {
     pub opened: bool,
     /// What asks people things for the page.
     pub asker: Option<Rc<dyn Asker>>,
+    /// The line to the page that started this one, where this is a worker.
+    pub worker: Option<super::workers::Link>,
 }
 
 /// Whom a message goes to.
@@ -233,6 +235,7 @@ impl Context {
             may_leave: true,
             opened: false,
             asker: None,
+            worker: None,
         }
     }
 }
@@ -271,6 +274,8 @@ pub struct Host {
     pub scroll: Cell<(f32, f32)>,
     /// Console output, oldest first.
     pub console: RefCell<VecDeque<String>>,
+    /// How many lines the console was ever given.
+    pub logged: Cell<u64>,
     /// Where a script asked to navigate.
     pub navigation: RefCell<Option<Request>>,
     /// How many requests are under way.
@@ -290,6 +295,21 @@ pub struct Host {
     /// What ends each `fetch()` that is under way, and whether the page is busy with it.
     fetches: RefCell<HashMap<u32, (Stop, bool)>>,
     started: Instant,
+    /// The workers the page has started.
+    pub workers: super::workers::Workers,
+    /// What media elements play, by element.
+    players: RefCell<HashMap<NodeId, Playing>>,
+}
+
+/// A media element's player, and what is known of what it plays.
+struct Playing {
+    player: crate::player::Player,
+    /// The size of the video, once it is known.
+    size: Option<(u32, u32)>,
+    /// The size its pictures were last asked for at.
+    asked: (u32, u32),
+    /// Whether it said it cannot play what it was given.
+    failed: bool,
 }
 
 const MAX_CONSOLE: usize = 500;
@@ -315,6 +335,7 @@ impl Host {
             fonts: RefCell::default(),
             scroll: Cell::new((0.0, 0.0)),
             console: RefCell::default(),
+            logged: Cell::new(0),
             navigation: RefCell::default(),
             in_flight: Cell::new(0),
             fetches: RefCell::default(),
@@ -327,7 +348,63 @@ impl Host {
             sender,
             receiver,
             started: Instant::now(),
+            workers: super::workers::Workers::default(),
+            players: RefCell::default(),
         }
+    }
+
+    /// Whether media is still finding out what it plays: how long, and how large.
+    pub fn media_loading(&self) -> bool {
+        self.players
+            .borrow()
+            .values()
+            .any(|playing| playing.size.is_none() && !playing.failed)
+    }
+
+    /// Brings what media elements play up to date: puts their latest pictures in the page,
+    /// asks for pictures as large as each is shown, and says what each player said, by
+    /// element.
+    pub fn turn_media(&self) -> Vec<(NodeId, String)> {
+        let mut said = Vec::new();
+        let mut players = self.players.borrow_mut();
+        if players.is_empty() {
+            return said;
+        }
+        let scale = super::display().map_or(2, |display| display.scale.max(1)) as f32;
+        let mut page = self.page.borrow_mut();
+        for (&node, playing) in players.iter_mut() {
+            for line in playing.player.news() {
+                let parts: Vec<&str> = line.split('\t').collect();
+                if let ["meta", _, width, height] = parts[..]
+                    && let (Ok(width), Ok(height)) = (width.parse(), height.parse())
+                    && width > 0
+                    && height > 0
+                {
+                    playing.size = Some((width, height));
+                }
+                playing.failed |= line.starts_with("error");
+                said.push((node, line));
+            }
+            if let Some(size) = playing.size
+                && let Some(frame) = playing.player.take_frame()
+            {
+                page.show_frame(node, frame.image, size);
+            }
+            // As many pixels as the element covers, and no more.
+            let shown = page.bounds(node).map_or((0, 0), |rect| {
+                (
+                    (rect.width * scale).ceil() as u32,
+                    (rect.height * scale).ceil() as u32,
+                )
+            });
+            if shown != playing.asked && shown.0 > 0 && shown.1 > 0 {
+                playing.asked = shown;
+                playing
+                    .player
+                    .tell(&format!("size\t{}\t{}", shown.0, shown.1));
+            }
+        }
+        said
     }
 
     /// The address of the page.
@@ -347,6 +424,7 @@ impl Host {
             console.pop_front();
         }
         console.push_back(line);
+        self.logged.set(self.logged.get() + 1);
     }
 
     /// Loads something now, on this thread.
@@ -410,6 +488,7 @@ impl Host {
         }
         context.listener = None;
         context.opened = false;
+        context.worker = None;
         context.around = self.around();
         context.inert |= !scripts;
         context
@@ -693,6 +772,8 @@ impl Host {
         for (_, (stop, _)) in self.fetches.borrow_mut().drain() {
             stop.stop();
         }
+        self.workers.end_all();
+        self.players.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
         self.speech.hush();
         let profile = &self.context.profile;
@@ -796,7 +877,12 @@ fn get(target: &str) -> Request {
     }
 }
 
-fn load(page: &str, request: Request, mode: Mode, transport: &Transport) -> Result<Reply, String> {
+pub(super) fn load(
+    page: &str,
+    request: Request,
+    mode: Mode,
+    transport: &Transport,
+) -> Result<Reply, String> {
     // A local page may load its own scripts and styles, but not read files as data.
     if mode == Mode::Resource && page.starts_with("file://") && request.url.starts_with("file://") {
         let file = net::fetch(&request.url).map_err(|error| error.to_string())?;
@@ -820,7 +906,13 @@ pub(super) fn load_for(
     std::thread::scope(|scope| {
         let running: Vec<_> = targets
             .iter()
-            .map(|target| scope.spawn(move || load(page, get(target), mode, transport)))
+            .map(|target| {
+                scope.spawn(move || {
+                    let mut request = get(target);
+                    request.destination = net::destination_of(target);
+                    load(page, request, mode, transport)
+                })
+            })
             .collect();
         running
             .into_iter()
@@ -1278,13 +1370,19 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         })
     }),
     ("style", |h, a| {
-        h.page.borrow_mut().update();
+        // Only the width and the height need the page laid out; the rest are styles, which
+        // scripts read often while changing the page.
+        let sized = matches!(a.text(1), "width" | "height");
+        match sized {
+            true => h.page.borrow_mut().update(),
+            false => h.page.borrow_mut().update_styles(),
+        }
         on_node(h, a, |page, node| {
             if !page.document().is_connected(node) {
                 return None;
             }
-            let bounds = page.bounds(node).map(|r| (r.width, r.height));
-            computed(page.style(node), a.text(1), bounds).map(Value::Text)
+            let bounds = sized.then(|| page.bounds(node).map(|r| (r.width, r.height)));
+            computed(page.style(node), a.text(1), bounds.flatten()).map(Value::Text)
         })
     }),
     ("viewport", |h, _| {
@@ -1451,6 +1549,114 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
     ("log", |h, a| {
         h.log(a.text(0).to_owned());
         None
+    }),
+    // What an element shows as text, or nothing where it is not shown.
+    ("innerText", |h, a| {
+        h.page.borrow_mut().update_styles();
+        let page = h.page.borrow();
+        let node = a.node(0, &page)?;
+        Some(page.rendered_text(node).map_or(Value::Null, Value::Text))
+    }),
+    ("isWorker", |h, _| {
+        Some(Value::Bool(h.context.worker.is_some()))
+    }),
+    // Media elements play over the network, from what the page names.
+    ("mediaAvailable", |_, _| {
+        Some(Value::Bool(crate::player::available()))
+    }),
+    ("mediaOpen", |h, a| {
+        let node = a.node(0, &h.page.borrow())?;
+        let address = a.text(1);
+        let web = address.starts_with("https://") || address.starts_with("http://");
+        let opened = web.then(|| crate::player::Player::open(address)).flatten();
+        let Some(player) = opened else {
+            h.players.borrow_mut().remove(&node);
+            return Some(Value::Bool(false));
+        };
+        let playing = Playing {
+            player,
+            size: None,
+            asked: (0, 0),
+            failed: false,
+        };
+        h.players.borrow_mut().insert(node, playing);
+        Some(Value::Bool(true))
+    }),
+    ("mediaTell", |h, a| {
+        let node = a.node(0, &h.page.borrow())?;
+        if let Some(playing) = h.players.borrow_mut().get_mut(&node) {
+            playing.player.tell(a.text(1));
+        }
+        None
+    }),
+    ("mediaClose", |h, a| {
+        let node = a.node(0, &h.page.borrow())?;
+        h.players.borrow_mut().remove(&node);
+        None
+    }),
+    // A worker's script comes from the page's own site, or the page gives it, as it does
+    // what is behind a `blob:` or `data:` address.
+    ("workerStart", |h, a| {
+        let (url, page) = (a.text(0).to_owned(), h.url());
+        let source = match a.0.get(1) {
+            Some(Value::Text(source)) => Some(source.clone()),
+            _ => None,
+        };
+        let same_site = crate::policy::origin(&url).is_some()
+            && crate::policy::origin(&url) == crate::policy::origin(&page);
+        if source.is_none() && !same_site {
+            return Some(Value::Null);
+        }
+        let spec = super::workers::Spec {
+            url,
+            source,
+            module: matches!(a.0.get(2), Some(Value::Bool(true))),
+            name: a.text(3).to_owned(),
+            page,
+            transport: Arc::clone(&h.context.transport),
+            profile: Arc::clone(&h.context.profile),
+            tab: Arc::clone(&h.context.tab),
+        };
+        let id = h.workers.start(spec)?;
+        Some(Value::Number(f64::from(id)))
+    }),
+    ("workerPost", |h, a| {
+        h.workers.post(a.number(0) as u32, a.text(1).to_owned());
+        None
+    }),
+    ("workerTerminate", |h, a| {
+        h.workers.terminate(a.number(0) as u32);
+        None
+    }),
+    // A worker's own side.
+    ("workerReply", |h, a| {
+        let news = super::workers::FromWorker::Message(a.text(0).to_owned());
+        h.context.worker.as_ref()?.send(news);
+        None
+    }),
+    ("workerError", |h, a| {
+        let news = super::workers::FromWorker::Error(a.text(0).to_owned());
+        h.context.worker.as_ref()?.send(news);
+        None
+    }),
+    ("workerClose", |h, _| {
+        h.context.worker.as_ref()?.close();
+        None
+    }),
+    ("workerName", |h, _| {
+        let link = h.context.worker.as_ref()?;
+        Some(Value::Text(link.name.clone()))
+    }),
+    // `importScripts()` waits for what it asks for, which only a worker may do.
+    ("importScript", |h, a| {
+        h.context.worker.as_ref()?;
+        let request = get(a.text(0));
+        match load(&h.url(), request, Mode::Resource, &h.context.transport) {
+            Ok(reply) if (200..300).contains(&reply.status) => Some(Value::Text(
+                String::from_utf8_lossy(&reply.body).into_owned(),
+            )),
+            _ => Some(Value::Null),
+        }
     }),
     ("url", |h, _| Some(Value::Text(h.url()))),
     ("setUrl", |h, a| {
@@ -2268,12 +2474,13 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
     }),
     ("load", |h, a| {
         let node = a.node(0, &h.page.borrow())?;
-        let purpose = match a.text(1) {
-            "stylesheet" => Purpose::Stylesheet(node),
-            "script" => Purpose::Script(node),
-            _ => Purpose::Picture(node),
+        let (purpose, destination) = match a.text(1) {
+            "stylesheet" => (Purpose::Stylesheet(node), "style"),
+            "script" => (Purpose::Script(node), "script"),
+            _ => (Purpose::Picture(node), "image"),
         };
         let mut request = get(a.text(2));
+        request.destination = destination;
         let mut mode = Mode::Resource;
         // Asked for with permission to be read, as `crossorigin` does.
         if let credentials @ ("anonymous" | "use-credentials") = a.text(3) {
@@ -2361,8 +2568,10 @@ fn computed(style: &ComputedStyle, name: &str, size: Option<(f32, f32)>) -> Opti
             LineHeight::Px(value) => px(value),
         },
         "opacity" => style.opacity.to_string(),
-        "overflow-x" | "overflow" => overflow(style.overflow_x),
-        "overflow-y" => overflow(style.overflow_y),
+        "overflow-x" | "overflow" => {
+            overflow(style.viewport_overflow.map_or(style.overflow_x, |(x, _)| x))
+        }
+        "overflow-y" => overflow(style.viewport_overflow.map_or(style.overflow_y, |(_, y)| y)),
         "z-index" => style.z_index.map_or("auto".to_owned(), |z| z.to_string()),
         "direction" => "ltr".to_owned(),
         "text-align" => match style.text_align {

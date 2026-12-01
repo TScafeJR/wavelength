@@ -4,7 +4,7 @@
 //! Nothing here is told when a control changes. The window is asked what its controls show each
 //! time the browser turns, and what differs from before is what people changed.
 
-use crate::settings::{Search, Settings, Theme};
+use crate::settings::{Search, Settings, Step, Theme};
 
 /// The number of the menu's entry that opens the settings.
 pub const MENU: usize = 1;
@@ -26,6 +26,12 @@ pub struct Chosen {
     pub scripts: bool,
     /// Whether the pages that were visited are remembered.
     pub history: bool,
+    /// Whether letters move through pages as they do in Vim.
+    pub vim: bool,
+    /// Which of [`Step::ALL`] is chosen.
+    pub scroll: usize,
+    /// The letters put over links, or an empty string for the usual ones.
+    pub hints: String,
 }
 
 impl Chosen {
@@ -48,6 +54,12 @@ impl Chosen {
             bar,
             scripts: !settings.no_scripts,
             history: !settings.no_history,
+            vim: settings.vim,
+            scroll: Step::ALL
+                .iter()
+                .position(|(step, ..)| *step == settings.scroll)
+                .unwrap_or_default(),
+            hints: settings.hints.clone(),
         }
     }
 }
@@ -94,6 +106,17 @@ fn changes(before: &Chosen, now: &Chosen) -> Vec<Asked> {
     if now.history != before.history {
         asked.push(Asked::Set("history", on(now.history)));
     }
+    if now.vim != before.vim {
+        asked.push(Asked::Set("vim", on(now.vim)));
+    }
+    if now.scroll != before.scroll
+        && let Some((_, kept, _)) = Step::ALL.get(now.scroll)
+    {
+        asked.push(Asked::Set("scroll", (*kept).to_owned()));
+    }
+    if now.hints != before.hints {
+        asked.push(Asked::Set("hints", now.hints.clone()));
+    }
     asked
 }
 
@@ -126,11 +149,13 @@ impl Preferences {
     }
 
     /// Looks at the window: takes what people changed in it, and shows in it what changed
-    /// elsewhere. `now` is what is chosen at the moment.
-    pub fn turn(&mut self, now: &Chosen) -> Vec<Asked> {
+    /// elsewhere. `now` is what is chosen at the moment, which is only asked for while the
+    /// window is open.
+    pub fn turn(&mut self, now: impl FnOnce() -> Chosen) -> Vec<Asked> {
         let Some(window) = self.window.as_ref().filter(|window| window.is_open()) else {
             return Vec::new();
         };
+        let now = &now();
         window.close_on_keys();
         let mut asked = window.pressed();
         let read = window.read(&self.shown);
@@ -155,8 +180,8 @@ mod system {
     use objc2::rc::Retained;
     use objc2_app_kit::{
         NSAlert, NSAlertFirstButtonReturn, NSApplication, NSBezelStyle, NSButton, NSButtonType,
-        NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSEventType,
-        NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSMenuItem,
+        NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSEventType,
+        NSFont, NSGridCellPlacement, NSGridRowAlignment, NSGridView, NSImage, NSMenuItem,
         NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSStackView, NSStackViewGravity,
         NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTextField,
         NSUserInterfaceLayoutOrientation, NSView, NSViewController, NSWindow, NSWindowStyleMask,
@@ -164,14 +189,14 @@ mod system {
     use objc2_foundation::{NSArray, NSEdgeInsets, NSSize, NSString};
 
     use super::{Asked, Chosen, MENU};
-    use crate::settings::{Search, Theme};
+    use crate::settings::{Search, Step, Theme};
 
     /// How long after the last key what was typed is taken.
     const TYPING: Duration = Duration::from_millis(900);
     /// The size of every pane, so that the window keeps its size between them.
     const PANE: NSSize = NSSize {
         width: 560.0,
-        height: 190.0,
+        height: 250.0,
     };
     /// The width of the controls.
     const CONTROLS: f64 = 280.0;
@@ -238,8 +263,12 @@ mod system {
         history: Retained<NSButton>,
         forget: Retained<NSButton>,
         sign_out: Retained<NSButton>,
-        /// What is being typed for the home page, and when it last changed.
+        vim: Retained<NSButton>,
+        scroll: Retained<NSPopUpButton>,
+        hints: Retained<NSTextField>,
+        /// What is being typed for the home page and for the letters, and when it last changed.
         typing: RefCell<Option<(String, Instant)>>,
+        typing_hints: RefCell<Option<(String, Instant)>>,
         /// The folder that was chosen since the controls were last read.
         folder: RefCell<Option<String>>,
         /// When the key that last closed the window was pressed.
@@ -364,6 +393,7 @@ mod system {
             let forget = button("Forget History…", mtm);
             let sign_out = button("Sign Out Everywhere…", mtm);
 
+            let scroll = choices(&Step::ALL.map(|(.., label)| label), mtm);
             let field: Retained<NSView> =
                 Retained::into_super(Retained::into_super(Retained::clone(&home)));
             let general = pane(
@@ -373,6 +403,7 @@ mod system {
                     ("New tabs open:", field, true),
                     ("Search with:", view_of_menu(&search), false),
                     ("Save files in:", view_of_menu(&downloads), true),
+                    ("Scroll step:", view_of_menu(&scroll), false),
                 ],
                 mtm,
             );
@@ -393,9 +424,38 @@ mod system {
             rows.push(("Site data:", view_of_button(&sign_out), false));
             let privacy = pane("Privacy", "hand.raised", &rows, mtm);
 
+            let vim = checkbox("Move through pages with Vim keys", mtm);
+            let hints = NSTextField::new(mtm);
+            hints.setPlaceholderString(Some(&text(crate::vim::LETTERS)));
+            let help = NSTextField::wrappingLabelWithString(&text(crate::vim::BRIEF), mtm);
+            help.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            help.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            let letters: Retained<NSView> =
+                Retained::into_super(Retained::into_super(Retained::clone(&hints)));
+            let note = NSTextField::wrappingLabelWithString(
+                &text("Still being tried out. These may change or go away."),
+                mtm,
+            );
+            note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            let experimental = pane(
+                "Experimental",
+                "flask",
+                &[
+                    ("", Retained::into_super(Retained::into_super(note)), true),
+                    ("Vim:", view_of_button(&vim), false),
+                    ("Link letters:", letters, true),
+                    (
+                        "Keys:",
+                        Retained::into_super(Retained::into_super(help)),
+                        true,
+                    ),
+                ],
+                mtm,
+            );
+
             let tabs = NSTabViewController::new(mtm);
             tabs.setTabStyle(NSTabViewControllerTabStyle::Toolbar);
-            for item in [general, appearance, privacy] {
+            for item in [general, appearance, privacy, experimental] {
                 tabs.addTabViewItem(&item);
             }
             let window = NSWindow::windowWithContentViewController(&tabs);
@@ -413,6 +473,10 @@ mod system {
                 history,
                 forget,
                 sign_out,
+                vim,
+                scroll,
+                hints,
+                typing_hints: RefCell::new(None),
                 typing: RefCell::new(None),
                 folder: RefCell::new(None),
                 closed_by: Cell::new(0.0),
@@ -467,6 +531,10 @@ mod system {
                 item.setImage(symbol("folder", "Folder").as_deref());
             }
             self.downloads.selectItemAtIndex(0);
+            self.vim.setState(state(now.vim));
+            self.scroll.selectItemAtIndex(now.scroll as isize);
+            self.hints.setStringValue(&text(&now.hints));
+            *self.typing_hints.borrow_mut() = None;
             self.bar.setState(state(now.bar));
             self.history.setState(state(now.history));
             if let Some(scripts) = &self.scripts {
@@ -479,27 +547,8 @@ mod system {
         pub fn read(&self, before: &Chosen) -> Chosen {
             let on = |button: &NSButton| button.state() == NSControlStateValueOn;
             let index = |menu: &NSPopUpButton| usize::try_from(menu.indexOfSelectedItem()).ok();
-            let typed = self.home.stringValue().to_string();
-            let mut typing = self.typing.borrow_mut();
-            let home = match typing.as_ref() {
-                _ if typed == before.home => {
-                    *typing = None;
-                    typed
-                }
-                Some((last, since))
-                    if *last == typed
-                        && (since.elapsed() >= TYPING || !self.window.isKeyWindow()) =>
-                {
-                    *typing = None;
-                    typed
-                }
-                Some((last, _)) if *last == typed => before.home.clone(),
-                _ => {
-                    *typing = Some((typed, Instant::now()));
-                    before.home.clone()
-                }
-            };
-            drop(typing);
+            let home = self.typed(&self.home, &self.typing, &before.home);
+            let hints = self.typed(&self.hints, &self.typing_hints, &before.hints);
             if self.downloads.indexOfSelectedItem() != 0 {
                 self.downloads.selectItemAtIndex(0);
                 *self.folder.borrow_mut() = self.choose_folder();
@@ -513,6 +562,39 @@ mod system {
                 bar: on(&self.bar),
                 scripts: self.scripts.as_deref().map_or(before.scripts, on),
                 history: on(&self.history),
+                vim: on(&self.vim),
+                scroll: index(&self.scroll).unwrap_or(before.scroll),
+                hints,
+            }
+        }
+
+        /// What a field holds, given what it held before. What is typed is only taken once it
+        /// has been left alone for a moment, or the window is no longer typed in.
+        fn typed(
+            &self,
+            field: &NSTextField,
+            typing: &RefCell<Option<(String, Instant)>>,
+            before: &str,
+        ) -> String {
+            let typed = field.stringValue().to_string();
+            let mut typing = typing.borrow_mut();
+            match typing.as_ref() {
+                _ if typed == before => {
+                    *typing = None;
+                    typed
+                }
+                Some((last, since))
+                    if *last == typed
+                        && (since.elapsed() >= TYPING || !self.window.isKeyWindow()) =>
+                {
+                    *typing = None;
+                    typed
+                }
+                Some((last, _)) if *last == typed => before.to_owned(),
+                _ => {
+                    *typing = Some((typed, Instant::now()));
+                    before.to_owned()
+                }
             }
         }
 

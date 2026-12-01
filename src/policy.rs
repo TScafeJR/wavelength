@@ -146,6 +146,19 @@ pub fn perform<R: AsRef<Reply>>(
             Credentials::Omit
         };
         let include = include && mode == Mode::Cors;
+        // What every request of Chrome says of where it comes from and goes.
+        let how = match mode {
+            Mode::Cors => "cors",
+            Mode::Resource => "no-cors",
+        };
+        crate::net::fetch_metadata(&mut outgoing, Some(page), how);
+        let sends = !matches!(request.method.as_str(), "GET" | "HEAD");
+        if !cross && mode == Mode::Cors && sends {
+            outgoing.headers.push((
+                "Origin".to_owned(),
+                own.clone().unwrap_or_else(|| "null".to_owned()),
+            ));
+        }
         if cross && mode == Mode::Cors {
             let from = own.clone().unwrap_or_else(|| "null".to_owned());
             let unusual: Vec<String> = request

@@ -25,6 +25,8 @@
 //! assert_eq!(page.render().pixel(8, 8), Some([0, 128, 128, 255]));
 //! ```
 
+#[cfg(feature = "window")]
+pub mod agent;
 pub mod autohint;
 pub mod brotli;
 #[cfg(feature = "window")]
@@ -77,15 +79,32 @@ mod disk;
 #[cfg(feature = "window")]
 mod favicon;
 #[cfg(feature = "window")]
+mod find;
+#[cfg(feature = "window")]
+#[cfg_attr(
+    not(feature = "js"),
+    allow(
+        dead_code,
+        reason = "without scripts there is no console to read or page to ask"
+    )
+)]
+mod inspect;
+#[cfg(feature = "window")]
 mod keep;
+#[cfg(feature = "window")]
+mod mcp;
 #[cfg(feature = "window")]
 mod pages;
 #[cfg(feature = "window")]
 mod pdf;
+#[cfg(feature = "js")]
+mod player;
 #[cfg(feature = "window")]
 mod preferences;
 #[cfg(feature = "window")]
 mod prompt;
+#[cfg(feature = "window")]
+mod reading;
 #[cfg(feature = "window")]
 mod settings;
 #[cfg(feature = "window")]
@@ -98,3 +117,5 @@ mod toolbar;
 mod trie;
 #[cfg(any(feature = "window", feature = "js"))]
 mod view;
+#[cfg(feature = "window")]
+mod vim;

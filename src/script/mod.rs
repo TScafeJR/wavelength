@@ -12,8 +12,8 @@ mod socket;
 pub mod speech;
 #[cfg(test)]
 mod tests;
-mod tls;
 mod v8;
+mod workers;
 
 use std::cell::Ref;
 use std::rc::Rc;
@@ -127,6 +127,26 @@ impl LivePage {
         Ok(live)
     }
 
+    /// Runs a worker's script, in the global scope the platform script made for it.
+    pub(crate) fn run_worker(
+        &self,
+        url: &str,
+        source: &str,
+        module: bool,
+    ) -> std::result::Result<(), String> {
+        let ran = match module {
+            true => self.engine.run_module(url, Some(source)),
+            false => self.engine.run(url, source),
+        };
+        self.engine.report_rejections();
+        ran
+    }
+
+    /// Gives a worker a message from its page.
+    pub(crate) fn worker_message(&self, text: String) {
+        self.engine.hook("workerMessage", &[Value::Text(text)]);
+    }
+
     /// The page as it is now.
     pub fn page(&self) -> Ref<'_, Page> {
         // While someone is looking at it, it is up to date.
@@ -204,6 +224,21 @@ impl LivePage {
     /// What scripts wrote to the console, and their errors.
     pub fn console(&self) -> Vec<String> {
         self.host.console.borrow().iter().cloned().collect()
+    }
+
+    /// The console's lines after the first `seen` it was ever given, as far as they are still
+    /// kept, and how many it was given in all.
+    pub fn console_since(&self, seen: u64) -> (Vec<String>, u64) {
+        let (console, all) = (self.host.console.borrow(), self.host.logged.get());
+        let fresh = (all.saturating_sub(seen) as usize).min(console.len());
+        let lines = console.iter().skip(console.len() - fresh).cloned();
+        (lines.collect(), all)
+    }
+
+    /// Names an element `$0` for scripts run from the console, or nothing.
+    pub fn inspect(&mut self, node: Option<NodeId>) {
+        let number = node.map_or(-1.0, |node| node.index() as f64);
+        self.engine.hook("inspect", &[Value::Number(number)]);
     }
 
     /// What the page wants of the browser.
@@ -523,6 +558,21 @@ impl LivePage {
             );
             worked = true;
         }
+        for (node, line) in self.host.turn_media() {
+            let node = Value::Number(node.index() as f64);
+            self.engine.hook("mediaNews", &[node, Value::Text(line)]);
+            worked = true;
+        }
+        for (id, news) in self.host.workers.news() {
+            let (kind, text) = match news {
+                workers::FromWorker::Message(text) => ("message", text),
+                workers::FromWorker::Error(text) => ("error", text),
+            };
+            let (id, kind) = (Value::Number(f64::from(id)), Value::Text(kind.to_owned()));
+            self.engine
+                .hook("workerNews", &[id, kind, Value::Text(text)]);
+            worked = true;
+        }
         worked |= self.engine.run_imports();
         // One timer per entry, so that promises settle in between.
         const MAX_TIMERS: usize = 200;
@@ -572,7 +622,9 @@ impl LivePage {
     /// Whether something is being loaded, here or in a frame.
     pub(crate) fn is_busy(&self) -> bool {
         let mut views = self.frames.iter().filter_map(|frame| frame.view.as_ref());
-        self.host.in_flight.get() > 0 || views.any(|view| view.is_busy())
+        self.host.in_flight.get() > 0
+            || self.host.media_loading()
+            || views.any(|view| view.is_busy())
     }
 
     fn run_document_scripts(&self) {

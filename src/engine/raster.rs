@@ -1152,8 +1152,9 @@ impl Brush {
         Self::Mixed(tables)
     }
 
+    /// Blends the colour over one pixel's four bytes.
     #[inline]
-    fn apply(&self, pixel: &mut [u8]) {
+    pub fn apply(&self, pixel: &mut [u8]) {
         match self {
             Self::Opaque(bytes) => pixel.copy_from_slice(bytes),
             Self::Mixed(tables) => {
@@ -1222,7 +1223,12 @@ impl Canvas {
     #[inline]
     pub fn blend(&mut self, x: usize, y: usize, source: Premul) {
         let offset = (y * self.width + x) * 4;
-        let pixel = &mut self.data[offset..offset + 4];
+        Self::blend_pixel(&mut self.data[offset..offset + 4], source);
+    }
+
+    /// Blends a colour over one pixel's four bytes.
+    #[inline]
+    pub fn blend_pixel(pixel: &mut [u8], source: Premul) {
         if source.a >= 1.0 {
             pixel[0] = quantize(source.r);
             pixel[1] = quantize(source.g);
@@ -1238,6 +1244,17 @@ impl Canvas {
     }
 
     /// The premultiplied colour of a pixel.
+    /// Sets one pixel to a colour, whatever was there.
+    pub fn put(&mut self, x: usize, y: usize, color: Premul) {
+        let offset = (y * self.width + x) * 4;
+        let pixel = &mut self.data[offset..offset + 4];
+        pixel[0] = quantize(color.r);
+        pixel[1] = quantize(color.g);
+        pixel[2] = quantize(color.b);
+        pixel[3] = quantize(color.a);
+    }
+
+    /// One pixel's colour, premultiplied by its alpha.
     pub fn pixel(&self, x: usize, y: usize) -> Premul {
         let offset = (y * self.width + x) * 4;
         let pixel = &self.data[offset..offset + 4];

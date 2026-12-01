@@ -153,8 +153,11 @@ impl Layout<'_> {
                 .margin_or_zero()
                 .horizontal();
             let (mut item_min, item_max) = self.item_min_max(node, item);
-            // A scrollable item, or one with an explicit minimum, may shrink below its content.
-            if item_style.overflow_x.clips() || item_style.min_width != Size::Auto {
+            // A scrollable item, or one with an explicit minimum, may shrink below its content,
+            // though not below a width of its own.
+            if (item_style.overflow_x.clips() || item_style.min_width != Size::Auto)
+                && item_style.width == Size::Auto
+            {
                 let extra = self.model(&item_style, Lu::ZERO).pb_w();
                 item_min = self
                     .border_box_size(item_style.min_width, &item_style, None, extra)
@@ -282,7 +285,26 @@ impl Layout<'_> {
                     }
                 }
             };
-            let base = match definite {
+            // An item in a row with an aspect ratio and a definite height, its own or stretched to
+            // a container of definite height, is as wide as that height makes it.
+            let from_ratio = || {
+                let ratio = item_style.aspect_ratio.filter(|ratio| *ratio > 0.0)?;
+                if column {
+                    return None;
+                }
+                let extra_h = item_model.pb_h();
+                let own = self.border_box_size(item_style.height, &item_style, content_h, extra_h);
+                let stretched = (align_of(&item_style) == Align::Stretch
+                    && item_style.height == Size::Auto
+                    && item_model.margin[0].is_some()
+                    && item_model.margin[2].is_some())
+                .then_some(content_h)
+                .flatten()
+                .map(|height| (height - margin.vertical()).clamp_min_zero());
+                let height = own.or(stretched)?;
+                Some((height - extra_h).clamp_min_zero().scale(ratio) + extra_main)
+            };
+            let base = match definite.or_else(from_ratio) {
                 Some(size) => size,
                 None => content_main(&mut laid),
             };

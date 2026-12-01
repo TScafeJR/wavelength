@@ -488,6 +488,8 @@ fn entity(name: &str) -> Option<char> {
         "rdquo" => Some('\u{201d}'),
         "laquo" => Some('\u{ab}'),
         "raquo" => Some('\u{bb}'),
+        "lsaquo" => Some('\u{2039}'),
+        "rsaquo" => Some('\u{203a}'),
         "times" => Some('\u{d7}'),
         "euro" => Some('\u{20ac}'),
         "pound" => Some('\u{a3}'),

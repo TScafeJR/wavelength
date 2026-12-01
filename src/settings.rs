@@ -69,6 +69,36 @@ impl Search {
     }
 }
 
+/// How far a key scrolls a page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Step {
+    /// A little.
+    Small,
+    /// A few lines.
+    #[default]
+    Medium,
+    /// A good part of the window.
+    Large,
+}
+
+impl Step {
+    /// Every step, with the name it is kept by and the one people read.
+    pub const ALL: [(Self, &str, &str); 3] = [
+        (Self::Small, "small", "Small"),
+        (Self::Medium, "medium", "Medium"),
+        (Self::Large, "large", "Large"),
+    ];
+
+    /// The step in pixels.
+    pub fn pixels(self) -> f32 {
+        match self {
+            Self::Small => 24.0,
+            Self::Medium => 48.0,
+            Self::Large => 120.0,
+        }
+    }
+}
+
 /// The words that are looked up when something is typed that is not an address: several words,
 /// or anything after a question mark.
 fn words(typed: &str) -> Option<&str> {
@@ -107,6 +137,12 @@ pub struct Settings {
     pub no_history: bool,
     /// The folder downloads go to, or an empty string for the usual one.
     pub downloads: String,
+    /// Whether letters move through pages and tabs as they do in Vim.
+    pub vim: bool,
+    /// How far a key scrolls a page.
+    pub scroll: Step,
+    /// The letters put over links to follow them, or an empty string for the usual ones.
+    pub hints: String,
     /// Lines of a newer version, which are kept as they are.
     others: Vec<(String, String)>,
     path: Option<PathBuf>,
@@ -194,6 +230,18 @@ impl Settings {
                 .find(|(_, kept, _)| *kept == value)
                 .map(|(search, ..)| self.search = *search),
             "scripts" => on(value).map(|on| self.no_scripts = !on),
+            "vim" => on(value).map(|on| self.vim = on),
+            "scroll" => Step::ALL
+                .iter()
+                .find(|(_, kept, _)| *kept == value)
+                .map(|(step, ..)| self.scroll = *step),
+            "hints" => {
+                self.hints = match value.trim() {
+                    "" => String::new(),
+                    typed => crate::vim::letters(typed).unwrap_or_default(),
+                };
+                Some(())
+            }
             "history" => on(value).map(|on| self.no_history = !on),
             "home" => {
                 let typed = value.trim();
@@ -223,6 +271,9 @@ impl Settings {
         if name == "downloads" && !typed.is_empty() && !expand(typed).is_dir() {
             return Change::Refused(format!("There is no folder at {typed}."));
         }
+        if name == "hints" && !typed.is_empty() && crate::vim::letters(typed).is_none() {
+            return Change::Refused("Links need at least two different letters.".to_owned());
+        }
         let change = self.take(name, value);
         if change == Change::Made {
             self.others.retain(|(other, _)| other != name);
@@ -242,6 +293,7 @@ impl Settings {
         };
         let theme = Theme::ALL.map(|(theme, kept, _)| (kept, theme == self.theme));
         let search = Search::ALL.map(|(search, kept, _)| (kept, search == self.search));
+        let scroll = Step::ALL.map(|(step, kept, _)| (kept, step == self.scroll));
         let mut lines = vec![
             ("theme".to_owned(), name_of(&theme)),
             ("home".to_owned(), self.home.clone()),
@@ -249,6 +301,9 @@ impl Settings {
             ("scripts".to_owned(), on(!self.no_scripts).to_owned()),
             ("history".to_owned(), on(!self.no_history).to_owned()),
             ("downloads".to_owned(), self.downloads.clone()),
+            ("vim".to_owned(), on(self.vim).to_owned()),
+            ("scroll".to_owned(), name_of(&scroll)),
+            ("hints".to_owned(), self.hints.clone()),
         ];
         lines.extend(self.others.iter().cloned());
         let mut out = format!("{FIRST_LINE}\n");
@@ -269,6 +324,14 @@ impl Settings {
     pub fn address_for(&self, typed: &str) -> String {
         let looked_up = words(typed).and_then(|words| self.search.address(words));
         looked_up.unwrap_or_else(|| from_input(typed))
+    }
+
+    /// The letters that are put over links.
+    pub fn hint_letters(&self) -> &str {
+        match self.hints.as_str() {
+            "" => crate::vim::LETTERS,
+            chosen => chosen,
+        }
     }
 
     /// The folder downloads go to, if one was chosen and is still there.
@@ -359,6 +422,25 @@ mod tests {
         assert_eq!(settings.set("search", "off"), Change::Made);
         // As it was before there was anything to look words up with.
         assert_eq!(settings.address_for("rust lang"), from_input("rust lang"));
+    }
+
+    #[test]
+    fn keys_are_chosen_and_kept() {
+        let path = file("keys");
+        let mut settings = Settings::at(Some(path.clone()));
+        assert!(!settings.vim && settings.scroll == Step::Medium);
+        assert_eq!(settings.hint_letters(), crate::vim::LETTERS);
+        assert_eq!(settings.set("vim", "on"), Change::Made);
+        assert_eq!(settings.set("scroll", "large"), Change::Made);
+        assert_eq!(settings.set("scroll", "huge"), Change::Unknown);
+        assert_eq!(settings.set("hints", " JK l "), Change::Made);
+        assert!(matches!(settings.set("hints", "a"), Change::Refused(_)));
+        let again = Settings::at(Some(path.clone()));
+        assert!(again.vim && again.scroll == Step::Large);
+        assert_eq!(again.hint_letters(), "jkl");
+        assert_eq!(settings.set("hints", ""), Change::Made);
+        assert_eq!(settings.hint_letters(), crate::vim::LETTERS);
+        let _ = path.parent().map(std::fs::remove_dir_all);
     }
 
     #[test]

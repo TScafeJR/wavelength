@@ -13,6 +13,8 @@ pub struct Media {
     kind: Kind,
     /// The sizes it was last shown at.
     shown: RefCell<Vec<Shown>>,
+    /// The size it is to have, where its picture is smaller, as a video's frames are.
+    sized: Option<(u32, u32)>,
 }
 
 type Shown = ((u32, u32), Rc<Image>);
@@ -51,7 +53,12 @@ const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
 impl Media {
     /// Decodes a picture file. One that nothing here understands is `None`.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let kind = match (Movie::decode(bytes), Image::decode(bytes)) {
+        Self::decoded(bytes, Image::decode(bytes).ok())
+    }
+
+    /// A picture whose still image has been decoded already, perhaps on another thread.
+    pub fn decoded(bytes: &[u8], image: Option<Image>) -> Option<Self> {
+        let kind = match (Movie::decode(bytes), image.ok_or(())) {
             (Some(movie), Ok(_)) => Kind::Moving(Box::new(Moving {
                 movie: RefCell::new(movie),
                 start: Cell::new(None),
@@ -63,6 +70,7 @@ impl Media {
         Some(Self {
             kind,
             shown: RefCell::default(),
+            sized: None,
         })
     }
 
@@ -71,11 +79,24 @@ impl Media {
         Self {
             kind: Kind::Raster(image),
             shown: RefCell::default(),
+            sized: None,
+        }
+    }
+
+    /// A frame of a video, its picture made smaller than the video is.
+    pub fn frame(image: Image, size: (u32, u32)) -> Self {
+        Self {
+            sized: Some(size),
+            ..Self::raster(image)
         }
     }
 
     /// The natural width and height, where it has them, and their ratio.
     pub fn natural(&self) -> NaturalSize {
+        if let Some((width, height)) = self.sized {
+            let (width, height) = (width as f32, height as f32);
+            return (Some(width), Some(height), Some(width / height.max(1.0)));
+        }
         match &self.kind {
             Kind::Raster(image) => {
                 let (width, height) = (image.width() as f32, image.height() as f32);
@@ -160,10 +181,7 @@ impl Media {
 
 impl From<Image> for Media {
     fn from(image: Image) -> Self {
-        Self {
-            kind: Kind::Raster(image),
-            shown: RefCell::default(),
-        }
+        Self::raster(image)
     }
 }
 

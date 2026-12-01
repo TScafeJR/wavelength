@@ -99,6 +99,13 @@ impl std::error::Error for MutationError {}
 pub struct Changes {
     /// Nodes whose style, and whose descendants' styles, may no longer hold.
     pub restyle: Vec<NodeId>,
+    /// Elements whose `style` attribute changed. Their descendants' styles hold unless what
+    /// they inherit from them changes.
+    pub declared: Vec<NodeId>,
+    /// Nodes put in or taken out, with what they hold.
+    pub moved: Vec<NodeId>,
+    /// Attributes other than `style` that changed: the element, the name and what it was.
+    pub attributes: Vec<(NodeId, String, String)>,
     /// Elements whose list of children changed, which selectors may count.
     pub regrouped: Vec<NodeId>,
     /// Elements whose later siblings may match differently through `+` and `~`.
@@ -109,13 +116,21 @@ pub struct Changes {
     pub stylesheets: bool,
     /// Shadow roots whose stylesheets have to be read again.
     pub scopes: Vec<NodeId>,
+    /// Whether anything selectors can see changed. Changing an element's `style` attribute
+    /// changes only what it declares itself, unless a selector asks about that attribute.
+    pub seen: bool,
 }
 
 impl Changes {
     /// Whether nothing changed.
     pub fn is_empty(&self) -> bool {
         // The other lists only ever grow together with these.
-        self.restyle.is_empty() && !self.layout && !self.stylesheets && self.scopes.is_empty()
+        self.restyle.is_empty()
+            && self.declared.is_empty()
+            && self.attributes.is_empty()
+            && !self.layout
+            && !self.stylesheets
+            && self.scopes.is_empty()
     }
 }
 
@@ -195,6 +210,11 @@ pub struct Document {
     /// The address of the page, and the stylesheets that others import.
     address: Option<String>,
     imports: crate::css::Imports,
+    /// The boxes made before and after what is in elements, for `::before` and `::after`: an
+    /// element of their own with their text in it, by the element and whether it is the one
+    /// after. They have the element as their parent but are not among its children, so that
+    /// nothing that walks the tree finds them.
+    generated: HashMap<(NodeId, bool), NodeId>,
 }
 
 impl Default for Document {
@@ -225,12 +245,82 @@ impl Document {
             sheets: HashMap::new(),
             address: None,
             imports: crate::css::Imports::new(),
+            generated: HashMap::new(),
         }
     }
 
     /// The document root.
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The element made before, or after, what is in an element, if it has one.
+    pub fn generated(&self, owner: NodeId, after: bool) -> Option<NodeId> {
+        self.generated.get(&(owner, after)).copied()
+    }
+
+    /// The elements that have boxes made before or after what is in them.
+    pub fn generating(&self) -> Vec<(NodeId, bool)> {
+        self.generated.keys().copied().collect()
+    }
+
+    /// Makes the box before or after what is in an element hold `text`, or takes it away.
+    /// Returns the element made for it and the text in it.
+    pub fn set_generated(
+        &mut self,
+        owner: NodeId,
+        after: bool,
+        text: Option<&str>,
+    ) -> Option<(NodeId, NodeId)> {
+        let Some(text) = text else {
+            self.generated.remove(&(owner, after));
+            return None;
+        };
+        if let Some(&made) = self.generated.get(&(owner, after)) {
+            let inner = *self.nodes[made.0].children.first()?;
+            if let NodeData::Text(own) = &mut self.nodes[inner.0].data
+                && own != text
+            {
+                text.clone_into(own);
+            }
+            return Some((made, inner));
+        }
+        let (made, inner) = (NodeId(self.nodes.len()), NodeId(self.nodes.len() + 1));
+        let name = if after { "::after" } else { "::before" };
+        self.nodes.push(Node {
+            parent: Some(owner),
+            children: vec![inner],
+            data: NodeData::Element(Element {
+                name: name.to_owned(),
+                attributes: Vec::new(),
+            }),
+        });
+        self.nodes.push(Node {
+            parent: Some(made),
+            children: Vec::new(),
+            data: NodeData::Text(text.to_owned()),
+        });
+        self.generated.insert((owner, after), made);
+        Some((made, inner))
+    }
+
+    /// The node of the tree a node stands for: itself, or for a box made before or after what
+    /// is in an element, that element.
+    pub fn real(&self, id: NodeId) -> NodeId {
+        let mut id = id;
+        while let Some(parent) = self.node(id).parent {
+            let made = self
+                .element(id)
+                .is_some_and(|element| element.name.starts_with("::"))
+                || self
+                    .element(parent)
+                    .is_some_and(|element| element.name.starts_with("::"));
+            if !made {
+                break;
+            }
+            id = parent;
+        }
+        id
     }
 
     /// The number of nodes ever created, which is also one past the largest [`NodeId`].
@@ -758,12 +848,15 @@ impl Document {
             return;
         };
         let existing = element.attributes.iter_mut().find(|(key, _)| key == name);
-        match existing {
+        let before = match existing {
             Some((_, current)) if current == value => return,
-            Some((_, current)) => value.clone_into(current),
-            None => element.attributes.push((name.to_owned(), value.to_owned())),
-        }
-        self.attribute_changed(id, name);
+            Some((_, current)) => Some(std::mem::replace(current, value.to_owned())),
+            None => {
+                element.attributes.push((name.to_owned(), value.to_owned()));
+                None
+            }
+        };
+        self.attribute_changed(id, name, before);
     }
 
     /// Removes an attribute of an element, if it has it.
@@ -771,10 +864,10 @@ impl Document {
         let NodeData::Element(element) = &mut self.nodes[id.0].data else {
             return;
         };
-        let before = element.attributes.len();
-        element.attributes.retain(|(key, _)| key != name);
-        if element.attributes.len() != before {
-            self.attribute_changed(id, name);
+        let at = element.attributes.iter().position(|(key, _)| key == name);
+        if let Some(at) = at {
+            let (_, before) = element.attributes.remove(at);
+            self.attribute_changed(id, name, Some(before));
         }
     }
 
@@ -927,6 +1020,8 @@ impl Document {
         let mut changes = std::mem::take(&mut self.changes);
         for list in [
             &mut changes.restyle,
+            &mut changes.declared,
+            &mut changes.moved,
             &mut changes.regrouped,
             &mut changes.followed,
             &mut changes.scopes,
@@ -966,8 +1061,12 @@ impl Document {
             return;
         }
         self.changes.layout = true;
+        // What `:has()` makes of nodes coming and going is worked out from the nodes.
         for &id in moved {
-            self.note_restyle(id);
+            if self.changes.restyle.last() != Some(&id) {
+                self.changes.restyle.push(id);
+            }
+            self.changes.moved.push(id);
         }
         if self.changes.regrouped.last() != Some(&parent) {
             self.changes.regrouped.push(parent);
@@ -1004,7 +1103,7 @@ impl Document {
         }
     }
 
-    fn attribute_changed(&mut self, id: NodeId, name: &str) {
+    fn attribute_changed(&mut self, id: NodeId, name: &str, before: Option<String>) {
         if !self.is_connected(id) {
             return;
         }
@@ -1023,9 +1122,15 @@ impl Document {
                 self.note_restyle(parent);
             }
         }
-        self.note_restyle(id);
-        if self.changes.followed.last() != Some(&id) {
-            self.changes.followed.push(id);
+        // Whether selectors see the change is worked out by those that know them, from what
+        // the attribute was.
+        // Whether any other attribute reaches past its element depends on the selectors.
+        if name == "style" {
+            self.note_declared(id);
+        } else {
+            self.changes
+                .attributes
+                .push((id, name.to_owned(), before.unwrap_or_default()));
         }
         // These shape boxes without going through a style.
         const SIZING: &[&str] = &[
@@ -1140,8 +1245,16 @@ impl Document {
     }
 
     fn note_restyle(&mut self, id: NodeId) {
+        self.changes.seen = true;
         if self.changes.restyle.last() != Some(&id) {
             self.changes.restyle.push(id);
+        }
+    }
+
+    /// Notes that what an element declares in its own `style` attribute changed.
+    fn note_declared(&mut self, id: NodeId) {
+        if self.changes.declared.last() != Some(&id) {
+            self.changes.declared.push(id);
         }
     }
 
@@ -1256,8 +1369,10 @@ mod tests {
 
         doc.set_attribute(b, "class", "x");
         let changes = doc.take_changes();
-        assert_eq!((changes.restyle, changes.layout), (vec![b], false));
-        assert_eq!(changes.followed, [b]);
+        // Who a class change reaches is worked out from what it was.
+        assert_eq!((changes.restyle, changes.layout), (vec![], false));
+        assert_eq!(changes.attributes, [(b, "class".to_owned(), String::new())]);
+        assert!(changes.followed.is_empty());
         doc.set_attribute(b, "class", "x");
         assert!(doc.take_changes().is_empty());
 

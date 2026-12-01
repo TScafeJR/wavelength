@@ -1105,7 +1105,29 @@ impl<'a> SelectorParser<'a> {
         while let Some(character) = self.peek() {
             if character == '\\' {
                 self.bump();
-                name.push(self.peek()?);
+                let first = self.peek()?;
+                if first.is_ascii_hexdigit() {
+                    // Up to six hex digits name a character, and one space may end them.
+                    let mut code = 0u32;
+                    let mut digits = 0;
+                    while digits < 6
+                        && let Some(digit) = self.peek().and_then(|c| c.to_digit(16))
+                    {
+                        code = code * 16 + digit;
+                        self.bump();
+                        digits += 1;
+                    }
+                    if self.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n')) {
+                        self.bump();
+                    }
+                    name.push(
+                        char::from_u32(code)
+                            .filter(|_| code != 0)
+                            .unwrap_or('\u{fffd}'),
+                    );
+                    continue;
+                }
+                name.push(first);
             } else if is_identifier_character(character) {
                 name.push(character);
             } else {
@@ -1475,6 +1497,122 @@ impl Selector {
         self.compounds.iter().any(Compound::looks_ahead)
     }
 
+    /// The selectors inside its `:has()`, at any depth, which say what the element has.
+    pub fn has_arguments(&self, out: &mut Vec<Self>) {
+        for compound in &self.compounds {
+            for pseudo in &compound.pseudos {
+                match pseudo {
+                    Pseudo::Has(list) => {
+                        for (_, selector) in list {
+                            out.push(selector.clone());
+                            selector.has_arguments(out);
+                        }
+                    }
+                    Pseudo::Is(list, _)
+                    | Pseudo::Not(list)
+                    | Pseudo::HostContext(list)
+                    | Pseudo::Host(Some(list)) => {
+                        list.iter().for_each(|selector| selector.has_arguments(out));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Collects every attribute the selector looks at, at any depth.
+    pub fn attributes_into(&self, out: &mut std::collections::HashSet<String>) {
+        for compound in &self.compounds {
+            out.extend(compound.own_attributes().map(str::to_ascii_lowercase));
+            compound
+                .inner_selectors()
+                .for_each(|inner| inner.attributes_into(out));
+        }
+    }
+
+    /// Collects the attributes that decide whether elements other than the one the selector
+    /// is about match it: those its compounds before the last look at, and any looked at
+    /// inside a pseudo-class.
+    pub fn context_attributes_into(&self, out: &mut std::collections::HashSet<String>) {
+        let last = self.compounds.len().saturating_sub(1);
+        for (index, compound) in self.compounds.iter().enumerate() {
+            if index < last {
+                out.extend(compound.own_attributes().map(str::to_ascii_lowercase));
+            }
+            compound
+                .inner_selectors()
+                .for_each(|inner| inner.attributes_into(out));
+        }
+    }
+
+    /// Collects the classes that decide whether elements other than the one the selector is
+    /// about match it: those of its compounds before the last, and any inside a pseudo-class.
+    pub fn context_classes_into(&self, out: &mut std::collections::HashSet<String>) {
+        let last = self.compounds.len().saturating_sub(1);
+        let mut ids = std::collections::HashSet::new();
+        for (index, compound) in self.compounds.iter().enumerate() {
+            if index < last {
+                out.extend(compound.classes.iter().cloned());
+            }
+            for pseudo in &compound.pseudos {
+                match pseudo {
+                    Pseudo::Has(list) => list
+                        .iter()
+                        .for_each(|(_, selector)| selector.names_into(out, &mut ids)),
+                    Pseudo::Is(list, _)
+                    | Pseudo::Not(list)
+                    | Pseudo::HostContext(list)
+                    | Pseudo::Host(Some(list)) => {
+                        list.iter()
+                            .for_each(|selector| selector.names_into(out, &mut ids));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Collects the classes and ids the selector names, at any depth.
+    pub fn names_into(
+        &self,
+        classes: &mut std::collections::HashSet<String>,
+        ids: &mut std::collections::HashSet<String>,
+    ) {
+        for compound in &self.compounds {
+            classes.extend(compound.classes.iter().cloned());
+            ids.extend(compound.id.iter().cloned());
+            for pseudo in &compound.pseudos {
+                match pseudo {
+                    Pseudo::Has(list) => list
+                        .iter()
+                        .for_each(|(_, selector)| selector.names_into(classes, ids)),
+                    Pseudo::Is(list, _)
+                    | Pseudo::Not(list)
+                    | Pseudo::HostContext(list)
+                    | Pseudo::Host(Some(list)) => {
+                        list.iter()
+                            .for_each(|selector| selector.names_into(classes, ids));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Whether a node may be what the selector's last compound is about, ignoring the rest.
+    pub fn ends_may_match(&self, doc: &Document, node: NodeId) -> bool {
+        self.compounds
+            .last()
+            .is_none_or(|compound| compound.may_match(doc, node))
+    }
+
+    /// Whether the selector asks about an attribute, anywhere in it.
+    pub fn reads_attribute(&self, name: &str) -> bool {
+        self.compounds
+            .iter()
+            .any(|compound| compound.reads_attribute(name))
+    }
+
     /// The elements whose hovering, pressing or focus the selector asks about, with which.
     pub fn stateful_parts(&self) -> Vec<(State, Self)> {
         let mut parts = Vec::new();
@@ -1680,6 +1818,52 @@ impl Compound {
                 _ => {}
             }
         }
+    }
+
+    /// The attributes the compound itself looks at: those its attribute selectors name, and
+    /// those its pseudo-classes about forms and links look at.
+    fn own_attributes(&self) -> impl Iterator<Item = &str> {
+        let looked_at = self.pseudos.iter().flat_map(|pseudo| match pseudo {
+            Pseudo::Link => &["href"][..],
+            Pseudo::Checked => &["checked", "selected", "type"],
+            Pseudo::Disabled | Pseudo::Enabled => &["disabled", "type"],
+            Pseudo::ReadOnly(_) => &["readonly", "disabled", "contenteditable", "type"],
+            Pseudo::Required(_) => &["required", "type"],
+            Pseudo::PlaceholderShown => &["placeholder", "value", "type"],
+            Pseudo::Open => &["open"],
+            _ => &[],
+        });
+        let named = self.attributes.iter().map(|test| test.name.as_str());
+        named.chain(looked_at.copied())
+    }
+
+    /// The selector lists inside the compound's pseudo-classes.
+    fn inner_selectors(&self) -> impl Iterator<Item = &Selector> {
+        self.pseudos
+            .iter()
+            .flat_map(|pseudo| -> Box<dyn Iterator<Item = &Selector> + '_> {
+                match pseudo {
+                    Pseudo::Has(list) => Box::new(list.iter().map(|(_, selector)| selector)),
+                    Pseudo::Is(list, _)
+                    | Pseudo::Not(list)
+                    | Pseudo::HostContext(list)
+                    | Pseudo::Host(Some(list)) => Box::new(list.iter()),
+                    _ => Box::new(std::iter::empty()),
+                }
+            })
+    }
+
+    fn reads_attribute(&self, name: &str) -> bool {
+        self.own_attributes()
+            .any(|attribute| attribute.eq_ignore_ascii_case(name))
+            || self.pseudos.iter().any(|pseudo| match pseudo {
+                Pseudo::Has(list) => list.iter().any(|(_, s)| s.reads_attribute(name)),
+                Pseudo::Is(list, _)
+                | Pseudo::Not(list)
+                | Pseudo::HostContext(list)
+                | Pseudo::Host(Some(list)) => list.iter().any(|s| s.reads_attribute(name)),
+                _ => false,
+            })
     }
 
     fn looks_ahead(&self) -> bool {
@@ -2096,6 +2280,10 @@ mod tests {
         let matches = matcher("<div id='d' class='md:flex w-1/2'></div>");
         assert!(matches(".md\\:flex", "d"));
         assert!(matches(".w-1\\/2", "d"));
+        // Characters by their number, as `.\31 0` is the class `10`.
+        let matches = matcher("<div id='d' class='10 é'></div>");
+        assert!(matches(".\\31 0", "d"));
+        assert!(matches(".\\e9", "d"));
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub struct Page {
     /// How many times the page has come to look different without changing: pictures moving
     /// on and the cursor blinking.
     shown: u64,
+    /// Whether a video has had a new frame since the page was last animated.
+    framed: bool,
     /// Whether the page draws the same wherever it is scrolled to, as of a revision.
     still_scroll: std::cell::Cell<Option<(u64, bool)>>,
     /// Whether people last used the keyboard rather than the mouse.
@@ -101,6 +103,9 @@ pub struct Page {
     fragments: Option<BoxFragment>,
     /// How far each box that scrolls by itself is scrolled down.
     scrolls: HashMap<NodeId, f32>,
+    /// Whether styles have changed in ways that move boxes, and the page has not been laid
+    /// out again since.
+    layout_pending: bool,
     revision: u64,
     canvases: HashMap<NodeId, Bitmap>,
     paint_cache: Rc<paint::Cache>,
@@ -130,7 +135,7 @@ impl Page {
     ) -> Self {
         let document = html::parse(html);
         let mut stylesheets = HashMap::new();
-        let mut images = HashMap::new();
+        let mut pictures = Vec::new();
         for (id, is_stylesheet, resource) in resource_references(&document, base_url, viewport) {
             let Some(bytes) = url::data(&resource).or_else(|| loader(&resource)) else {
                 continue;
@@ -138,10 +143,11 @@ impl Page {
             if is_stylesheet {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 stylesheets.insert(id, css::absolute_urls(&text, &resource));
-            } else if let Some(picture) = Media::decode(&bytes) {
-                images.insert(id, Rc::new(picture));
+            } else {
+                pictures.push((id, bytes));
             }
         }
+        let images = decode_all(pictures);
         let mut page = Self::build(
             document,
             Some(base_url.to_owned()),
@@ -190,6 +196,13 @@ impl Page {
             .collect()
     }
 
+    /// Forgets a picture the page's styles asked for, so that it is asked for again when it is
+    /// next wanted, and does not move while it is not.
+    #[cfg(feature = "window")]
+    pub(crate) fn forget_picture(&mut self, address: &str) {
+        self.pictures.remove(address);
+    }
+
     /// Gives the page a picture its styles asked for, or says that there is none.
     pub fn add_picture(&mut self, address: &str, bytes: Option<&[u8]>) {
         let picture = bytes.and_then(Media::decode).map(Rc::new);
@@ -199,7 +212,7 @@ impl Page {
     }
 
     /// Gives the page the pictures its styles ask for, as far as `loader` has them.
-    fn take_pictures(&mut self, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>) {
+    pub(crate) fn take_pictures(&mut self, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>) {
         for (address, absolute) in self.wanted_pictures() {
             if let Some(bytes) = url::data(&absolute).or_else(|| loader(&absolute)) {
                 self.add_picture(&address, Some(&bytes));
@@ -311,9 +324,11 @@ impl Page {
     pub fn add_image(&mut self, node: NodeId, bytes: &[u8]) -> bool {
         match Media::decode(bytes) {
             Some(picture) => {
-                self.update();
+                self.update_styles();
                 self.images.insert(node, Rc::new(picture));
-                self.relayout();
+                // Pictures often arrive many at once, so the page is laid out again once, when
+                // it is next looked at.
+                self.layout_pending = true;
                 self.revision += 1;
                 true
             }
@@ -441,8 +456,26 @@ impl Page {
         if self.caret.is_some() {
             self.caret = Some(on);
         }
-        self.shown += u64::from(moved | blinked);
-        moved | blinked
+        let framed = std::mem::take(&mut self.framed);
+        self.shown += u64::from(moved | blinked | framed);
+        moved | blinked | framed
+    }
+
+    /// Shows a video's latest frame, which is smaller than the video it is a frame of where
+    /// the video is shown smaller.
+    pub fn show_frame(&mut self, node: NodeId, image: Image, size: (u32, u32)) {
+        let frame = Media::frame(image, size);
+        let same_size = self
+            .images
+            .get(&node)
+            .is_some_and(|before| before.natural() == frame.natural());
+        self.images.insert(node, Rc::new(frame));
+        // A frame of a new size, or the first, moves what is around the video.
+        if !same_size {
+            self.layout_pending = true;
+            self.revision += 1;
+        }
+        self.framed = true;
     }
 
     /// What the page looks like as of now: when it is the same, it draws the same.
@@ -530,6 +563,7 @@ impl Page {
             fields: HashMap::new(),
             caret: None,
             shown: 0,
+            framed: false,
             still_scroll: std::cell::Cell::new(None),
             by_keyboard: true,
             caret_moved: None,
@@ -541,6 +575,7 @@ impl Page {
             flow: None,
             fragments: None,
             scrolls: HashMap::new(),
+            layout_pending: false,
             revision: 0,
             canvases: HashMap::new(),
             paint_cache: Rc::default(),
@@ -548,6 +583,16 @@ impl Page {
         page.read_faces();
         page.restyle_all();
         page
+    }
+
+    /// Reads the stylesheets again and computes every style, leaving layout for later. Query
+    /// containers keep the sizes they had until then.
+    fn restyle_later(&mut self) {
+        let size = (self.viewport.width as f32, self.viewport.height as f32);
+        self.engine = Rc::new(StyleEngine::new(&self.document, &self.stylesheets, size));
+        self.read_faces();
+        self.tree = self.engine.compute(&self.document, &self.containers);
+        self.layout_pending = true;
     }
 
     /// Reads the stylesheets again, then computes every style and lays the page out.
@@ -786,7 +831,7 @@ impl Page {
 
     /// Whether the document has changed since the last [`Page::update`].
     pub fn has_changes(&self) -> bool {
-        self.document.has_changes()
+        self.layout_pending || self.document.has_changes()
     }
 
     /// A number that goes up whenever the page may look different.
@@ -799,13 +844,31 @@ impl Page {
     ///
     /// Stylesheets that a new `link` element refers to are not loaded by this.
     pub fn update(&mut self) {
+        self.refresh(true);
+    }
+
+    /// Brings styles up to date with the document, and leaves laying the page out until
+    /// something asks where its boxes are. Scripts that read styles between changes then do
+    /// not lay the whole page out for each read.
+    pub fn update_styles(&mut self) {
+        self.refresh(false);
+    }
+
+    fn refresh(&mut self, lay_out: bool) {
         let changes = self.document.take_changes();
         if changes.is_empty() {
+            if lay_out && self.layout_pending {
+                self.revision += 1;
+                self.lay_out_again();
+            }
             return;
         }
         self.revision += 1;
         if changes.stylesheets {
-            self.restyle();
+            match lay_out {
+                true => self.restyle(),
+                false => self.restyle_later(),
+            }
             return;
         }
         if !changes.scopes.is_empty() {
@@ -818,14 +881,19 @@ impl Page {
         let mut affected = self.engine.affected(&self.document, &changes);
         let hosts = changes.scopes.iter();
         affected.extend(hosts.filter_map(|&root| self.document.host(root)));
-        let restyled =
-            self.engine
-                .update(&self.document, &mut self.tree, &affected, &self.containers);
-        if changes.layout || restyled.layout {
-            let measured = self.relayout();
-            if measured != self.containers {
-                self.containers = measured;
-                self.restyle_all();
+        let mut alone = self.engine.reattributed(&self.document, &changes, false);
+        alone.extend(&changes.declared);
+        let restyled = self.engine.update(
+            &self.document,
+            &mut self.tree,
+            &affected,
+            &alone,
+            &self.containers,
+        );
+        if changes.layout || restyled.layout || self.layout_pending {
+            match lay_out {
+                true => self.lay_out_again(),
+                false => self.layout_pending = true,
             }
             return;
         }
@@ -842,8 +910,58 @@ impl Page {
         }
     }
 
+    /// Puts the text the styles say in the boxes made before and after elements' content,
+    /// makes those that are new and gives each its style.
+    fn sync_generated(&mut self) {
+        for (owner, after) in self.document.generating() {
+            if !self.tree.generated.contains_key(&(owner, after)) {
+                self.document.set_generated(owner, after, None);
+            }
+        }
+        let wanted: Vec<((NodeId, bool), Rc<ComputedStyle>)> = self
+            .tree
+            .generated
+            .iter()
+            .map(|(&key, style)| (key, Rc::clone(style)))
+            .collect();
+        for ((owner, after), style) in wanted {
+            let element = self.document.element(owner);
+            let mut text = String::new();
+            for piece in style.content.iter().flat_map(|pieces| pieces.iter()) {
+                match piece {
+                    style::ContentPiece::Text(own) => text.push_str(own),
+                    style::ContentPiece::Attr(name) => {
+                        text.push_str(element.and_then(|e| e.attribute(name)).unwrap_or_default());
+                    }
+                    style::ContentPiece::Quote(open) => {
+                        text.push(if *open { '\u{201c}' } else { '\u{201d}' })
+                    }
+                }
+            }
+            let Some((made, inner)) = self.document.set_generated(owner, after, Some(&text)) else {
+                continue;
+            };
+            let initial = Rc::new(ComputedStyle::initial());
+            let length = self.tree.styles.len().max(inner.0 + 1);
+            self.tree.styles.resize_with(length, || Rc::clone(&initial));
+            self.tree.styles[inner.0] = Rc::new(ComputedStyle::inherit(&style));
+            self.tree.styles[made.0] = style;
+        }
+    }
+
+    /// Lays the page out again, and computes styles again if query containers changed size.
+    fn lay_out_again(&mut self) {
+        let measured = self.relayout();
+        if measured != self.containers {
+            self.containers = measured;
+            self.restyle_all();
+        }
+    }
+
     /// Lays the page out with the styles it has, returning the size of each query container.
     fn relayout(&mut self) -> HashMap<NodeId, (f32, f32)> {
+        self.layout_pending = false;
+        self.sync_generated();
         let image_sizes = self
             .images
             .iter()
@@ -915,6 +1033,89 @@ impl Page {
         (!text.is_empty()).then_some(text)
     }
 
+    /// What an element shows as text, as `innerText` gives it: what is hidden left out, lines
+    /// broken where blocks, paragraphs and `br` break them, cells apart by tabs, and white
+    /// space and letters as they are shown. Nothing where the element itself is not shown.
+    pub fn rendered_text(&self, node: NodeId) -> Option<String> {
+        use style::Display;
+        if !self.document.is_connected(node) {
+            return None;
+        }
+        let mut at = Some(node);
+        while let Some(id) = at {
+            if self.document.element(id).is_some() && self.style(id).display == Display::None {
+                return None;
+            }
+            at = self.document.node(id).parent;
+        }
+        let mut pieces = Vec::new();
+        self.rendered_pieces(node, &mut pieces);
+        Some(join_rendered(pieces))
+    }
+
+    fn rendered_pieces(&self, node: NodeId, out: &mut Vec<Rendered>) {
+        use style::Display;
+        let children = self.document.node(node).children.clone();
+        for (index, &child) in children.iter().enumerate() {
+            let style = self.style(child);
+            match &self.document.node(child).data {
+                NodeData::Text(text) => {
+                    if !style.visible {
+                        continue;
+                    }
+                    let text = crate::engine::layout::inline::transformed(text, style);
+                    let space = style.white_space();
+                    match (space.collapse, space.preserve_newlines) {
+                        (true, false) => out.push(Rendered::Collapsible(text)),
+                        // Lines kept, spaces in each collapsed, as `pre-line` shows them.
+                        (true, true) => {
+                            for (at, line) in text.split('\n').enumerate() {
+                                if at > 0 {
+                                    out.push(Rendered::Kept("\n".to_owned()));
+                                }
+                                out.push(Rendered::Collapsible(line.to_owned()));
+                            }
+                        }
+                        (false, _) => out.push(Rendered::Kept(text)),
+                    }
+                }
+                NodeData::Element(element) => {
+                    let breaks = match style.display {
+                        Display::None => continue,
+                        Display::Contents => 0,
+                        _ if element.name == "br" => {
+                            out.push(Rendered::Kept("\n".to_owned()));
+                            continue;
+                        }
+                        _ if element.name == "p" => 2,
+                        Display::Block
+                        | Display::FlowRoot
+                        | Display::Flex
+                        | Display::Grid
+                        | Display::ListItem
+                        | Display::Table
+                        | Display::TableCaption
+                        | Display::TableRow => 1,
+                        _ => 0,
+                    };
+                    // Cells in a row are apart by a tab.
+                    let cell = style.display == Display::TableCell;
+                    let earlier_cell = children[..index].iter().any(|&before| {
+                        self.document.element(before).is_some()
+                            && self.style(before).display == Display::TableCell
+                    });
+                    if cell && earlier_cell {
+                        out.push(Rendered::Kept("\t".to_owned()));
+                    }
+                    out.push(Rendered::Break(breaks));
+                    self.rendered_pieces(child, out);
+                    out.push(Rendered::Break(breaks));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The computed style of a node.
     pub fn style(&self, node: NodeId) -> &ComputedStyle {
         &self.tree.styles[node.index()]
@@ -930,7 +1131,7 @@ impl Page {
     pub fn content_height(&self) -> f32 {
         self.fragments
             .as_ref()
-            .map_or(0.0, |root| root.rect.bottom().to_f32())
+            .map_or(0.0, |root| layout::page_bottom(root).to_f32())
     }
 
     /// Paints the top of the page, as much as fits in the viewport.
@@ -955,7 +1156,7 @@ impl Page {
         let content = self
             .fragments
             .as_ref()
-            .map_or(0, |root| root.rect.bottom().round());
+            .map_or(0, |root| layout::page_bottom(root).round());
         self.paint(content.max(self.viewport.height as i32) as u32, 0.0, scale)
     }
 
@@ -1128,18 +1329,19 @@ impl Page {
 
     /// The node drawn at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.fragments.as_ref()?.hit_test(x, y)
+        let found = self.fragments.as_ref()?.hit_test(x, y)?;
+        Some(self.document.real(found))
     }
 
     /// The node drawn at a point in the viewport, with the page scrolled down by `scroll_y`.
     pub fn hit_test_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
-        layout::place(
+        let placed = layout::place(
             self.flow.as_ref()?,
             self.viewport.height,
             scroll_y,
             &self.scrolls,
-        )
-        .hit_test(x, y + scroll_y)
+        );
+        Some(self.document.real(placed.hit_test(x, y + scroll_y)?))
     }
 
     /// The nearest ancestor of `node`, or the node itself, that is an element named one of `names`.
@@ -1957,11 +2159,14 @@ fn resource_references(
                 ("href", true)
             }
             "img" => ("src", false),
+            // A video shows its poster until it has a picture of its own.
+            "video" => ("poster", false),
             _ => continue,
         };
-        let reference = match is_stylesheet {
-            true => element.attribute(attribute).map(str::to_owned),
-            false => image_source(document, id, viewport),
+        let reference = match (is_stylesheet, element.name.as_str()) {
+            (_, "video") => element.attribute(attribute).map(str::to_owned),
+            (true, _) => element.attribute(attribute).map(str::to_owned),
+            (false, _) => image_source(document, id, viewport),
         };
         let reference = reference.filter(|value| !value.is_empty());
         if let Some(resource) = reference.and_then(|reference| url::resolve(base_url, &reference)) {
@@ -2085,6 +2290,113 @@ fn best_source(srcset: &str, sizes: Option<&str>, media: css::Media) -> Option<S
     enough
         .or(found.last())
         .map(|(_, address)| (*address).to_owned())
+}
+
+/// Decodes pictures on as many threads as there are cores to spare, since a page may have
+/// dozens and some formats are slow to decode.
+fn decode_all(pictures: Vec<(NodeId, Vec<u8>)>) -> HashMap<NodeId, Rc<Media>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MOST_THREADS: usize = 8;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MOST_THREADS)
+        .min(pictures.len());
+    let next = AtomicUsize::new(0);
+    let decode = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some((_, bytes)) = pictures.get(at) else {
+                break;
+            };
+            done.push((at, crate::image::Image::decode(bytes).ok()));
+        }
+        done
+    };
+    let mut still: Vec<Option<crate::image::Image>> = Vec::new();
+    still.resize_with(pictures.len(), || None);
+    if threads > 1 {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(decode)).collect();
+            for worker in workers {
+                for (at, image) in worker.join().unwrap_or_default() {
+                    still[at] = image;
+                }
+            }
+        });
+    } else {
+        for (at, image) in decode() {
+            still[at] = image;
+        }
+    }
+    // What moves, and drawings, are read here, where the page that draws them lives.
+    pictures
+        .iter()
+        .zip(still)
+        .filter_map(|((id, bytes), image)| Some((*id, Rc::new(Media::decoded(bytes, image)?))))
+        .collect()
+}
+
+/// A part of what an element shows as text.
+enum Rendered {
+    /// Text whose runs of white space show as one space.
+    Collapsible(String),
+    /// Text shown as it is.
+    Kept(String),
+    /// At least this many line breaks, where text comes on both sides.
+    Break(u8),
+}
+
+/// Puts what an element shows as text together, as the standard's rendered text does.
+fn join_rendered(pieces: Vec<Rendered>) -> String {
+    let mut out = String::new();
+    // Whether the space the text ends in may go, at the end of a line.
+    let mut loose = false;
+    let mut breaks = 0u8;
+    for piece in pieces {
+        let (text, collapsible) = match piece {
+            Rendered::Break(count) => {
+                breaks = breaks.max(count);
+                continue;
+            }
+            Rendered::Collapsible(text) => {
+                let mut collapsed = String::with_capacity(text.len());
+                for c in text.chars() {
+                    match c {
+                        ' ' | '\t' | '\n' | '\r' | '\u{c}' if collapsed.ends_with(' ') => {}
+                        ' ' | '\t' | '\n' | '\r' | '\u{c}' => collapsed.push(' '),
+                        other => collapsed.push(other),
+                    }
+                }
+                (collapsed, true)
+            }
+            Rendered::Kept(text) => (text, false),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        if breaks > 0 && !out.is_empty() {
+            if loose && out.ends_with(' ') {
+                out.pop();
+            }
+            out.extend(std::iter::repeat_n('\n', usize::from(breaks)));
+        }
+        breaks = 0;
+        let at_line_start = out.is_empty() || out.ends_with('\n') || (loose && out.ends_with(' '));
+        let text = match collapsible && at_line_start {
+            true => text.trim_start_matches(' ').to_owned(),
+            false => text,
+        };
+        if text.is_empty() {
+            continue;
+        }
+        out.push_str(&text);
+        loose = collapsible;
+    }
+    if loose && out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2822,5 +3134,473 @@ mod tests {
             )
             .scrolls_rigidly()
         );
+    }
+
+    #[test]
+    fn gaps_go_by_their_old_grid_names_too() {
+        let html = "<style>body{margin:0}.f{display:flex;grid-column-gap:10px}.c{display:flex;flex-direction:column;grid-row-gap:24px}
+            i{display:block;width:20px;height:20px}</style><div class=f><i></i><i></i></div><div class=c><i></i><i></i></div>";
+        assert_eq!(
+            place(html, "i"),
+            [
+                (0.0, 0.0, 20.0, 20.0),
+                (30.0, 0.0, 20.0, 20.0),
+                (0.0, 20.0, 20.0, 20.0),
+                (0.0, 64.0, 20.0, 20.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn variables_side_by_side_stay_apart() {
+        let html =
+            "<style>i{display:block;height:10px;background:var(--image,none)var(--color)}</style>
+            <i style='--color: rgb(3, 93, 68)'></i>";
+        let page = Page::load(
+            html,
+            Viewport {
+                width: 100,
+                height: 40,
+            },
+        );
+        assert_eq!(page.render().pixel(50, 13), Some([3, 93, 68, 255]));
+    }
+
+    #[test]
+    fn pictures_sized_by_a_share_ask_for_no_width_at_their_narrowest() {
+        // A picture wider than its grid, at `width: 100%`, takes the grid's width.
+        let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='900' height='90'/>";
+        let html = format!(
+            "<div style='display:grid;grid-template-columns:1fr;width:200px'><img style='width:100%' src=\"data:image/svg+xml,{picture}\"></div>"
+        );
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let page = Page::open(&html, "about:blank", viewport, &mut |_| None);
+        let img = page.select("img").unwrap_or_default();
+        let bounds = img.first().and_then(|&node| page.bounds(node));
+        let size = bounds.map(|rect| (rect.width, rect.height));
+        assert_eq!(size, Some((200.0, 20.0)), "loaded, and as wide as the grid");
+    }
+
+    #[test]
+    fn grid_items_flow_down_columns_when_asked() {
+        // As Chrome places them: around those placed by hand, then down before across.
+        let html = "<style>.g{display:grid;width:400px;grid-template-columns:auto auto;grid-auto-flow:column}
+            i{display:block;width:40px;height:20px} .c3{grid-area:1/3/2/4} .c2{grid-area:1/2/2/3}</style>
+            <div class=g><i></i><i></i><i class=c3></i><i class=c2></i></div>
+            <div class=g style='grid-template-rows:auto auto'><i></i><i></i><i></i></div>";
+        let at: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, y, _, _)| (x, y))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (0.0, 0.0),
+                (300.0, 0.0),
+                (200.0, 0.0),
+                (100.0, 0.0),
+                (0.0, 20.0),
+                (0.0, 40.0),
+                (200.0, 20.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn negative_margins_pull_up_the_end_of_what_holds_them() {
+        // A box that keeps its children's margins ends at the last one's margin, however far up;
+        // one that passes it on does not.
+        let html =
+            "<div style='overflow:hidden'><p style='margin:0 0 -30px;height:100px'></p></div>
+            <div style='display:flow-root'><p style='margin:0 0 -130px;height:100px'></p></div>
+            <div><p style='margin:0 0 -30px;height:100px'></p></div>";
+        let heights: Vec<f32> = place(html, "body > div")
+            .into_iter()
+            .map(|(_, _, _, h)| h)
+            .collect();
+        assert_eq!(heights, [70.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn clipped_flex_items_of_a_set_width_keep_it_when_squeezed() {
+        // Overlapping badges beside a long text: the badges are not squeezed below their width.
+        let html = "<style>.c{display:flex;width:300px} .t{display:flex} .l{width:40px;height:10px;margin-right:-10px;flex:none;overflow:hidden}</style>
+            <div class=c><div class=t><div class=l></div><div class=l></div><div class=l></div></div>
+            <p style='margin:0'>words words words words words words words words words words words words</p></div>";
+        let widths: Vec<f32> = place(html, ".t")
+            .into_iter()
+            .map(|(_, _, w, _)| w)
+            .collect();
+        assert_eq!(widths, [90.0]);
+    }
+
+    #[test]
+    fn grid_items_placed_both_ways_go_first_and_dense_packing_fills_gaps() {
+        // As Chrome places them: the item set in both directions takes its cell before the one
+        // set in one, and dense packing goes back for the holes.
+        let html = "<style>.g{display:grid;grid-template-rows:20px 20px 20px;grid-auto-columns:40px;grid-auto-flow:column dense}
+            i{display:block} .big{grid-area:1/2/3/4} .col3{grid-column:3}</style>
+            <div class=g><i class=col3></i><i class=big></i><i></i><i></i><i></i><i></i></div>
+            <div class=g style='grid-auto-flow:row dense;grid-template-columns:40px 40px 40px;grid-template-rows:none;grid-auto-rows:20px'>
+            <i style='grid-column:span 2'></i><i style='grid-column:span 2'></i><i></i><i></i></div>";
+        let at: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, y, _, _)| (x, y))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (80.0, 40.0),
+                (40.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 20.0),
+                (0.0, 40.0),
+                (40.0, 40.0),
+                (0.0, 60.0),
+                (0.0, 80.0),
+                (80.0, 60.0),
+                (80.0, 80.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn items_across_tracks_grow_the_tracks_that_have_room() {
+        // As Chrome sizes them: a spanning item fills each track up to what its own items want
+        // first, and gives what is left to tracks nothing has sized yet.
+        let html = "<style>.g{display:grid;grid-template-columns:auto auto auto;gap:12px;width:max-content} i{display:block;height:20px}
+            .a{width:140px} .b{width:96px} .c{grid-column:1/3;width:248px} .d{width:30px} .e{grid-column:2/4;width:300px}</style>
+            <div class=g><i class=a></i><i class=b></i><i class=d></i><i class=c></i><i class=e></i></div>
+            <div class=g style='width:800px'><i class=a style='width:auto'></i><i style='grid-column:1/3;min-width:0'><b style='display:block;width:400px'></b></i></div>";
+        let lefts: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, _, w, _)| (x, w.round()))
+            .collect();
+        assert_eq!(
+            lefts,
+            [
+                (0.0, 140.0),
+                (152.0, 96.0),
+                (341.0, 30.0),
+                (0.0, 248.0),
+                (152.0, 300.0),
+                (0.0, 129.0),
+                (0.0, 659.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn flexible_rows_leave_the_gaps_an_item_crosses_out_of_what_it_needs() {
+        // As Chrome sizes them: an item across a 1fr row, a gap and a 279px row needs 216px of
+        // the 1fr row, not 232.
+        let html = "<style>.g{display:grid;grid-template-rows:1fr auto 1fr;grid-template-columns:100px 100px;gap:16px} i{display:block}
+            .a{grid-area:1/1/3/2;height:511px} .b{grid-area:1/2/2/3;height:100px} .c{grid-area:2/2/3/3;height:279px} .d{grid-area:3/1/4/3;height:50px}</style>
+            <div class=g><i class=a></i><i class=b></i><i class=c></i><i class=d></i></div>";
+        let tops: Vec<f32> = place(html, "i").into_iter().map(|(_, y, _, _)| y).collect();
+        assert_eq!(tops, [0.0, 0.0, 232.0, 527.0]);
+    }
+
+    #[test]
+    fn items_with_an_aspect_ratio_take_their_width_from_a_definite_height() {
+        // As Chrome lays them out: stretched to a container of definite height, a square is as
+        // wide as it is tall; in a container whose height comes from its content, it is not.
+        let html = "<style>.q{aspect-ratio:1;flex:none} .q p{margin:0;padding-top:80%}</style>
+            <div style='display:flex;height:200px;width:500px'><div class=q><p></p></div><div style='flex:1'>text</div></div>
+            <div style='display:flex;width:500px'><div class=q><p></p></div><div style='flex:1;height:120px'>text</div></div>";
+        let squares: Vec<(f32, f32)> = place(html, ".q")
+            .into_iter()
+            .map(|(_, _, w, h)| (w, h))
+            .collect();
+        assert_eq!(squares, [(200.0, 200.0), (0.0, 120.0)]);
+    }
+
+    #[test]
+    fn styles_can_be_brought_up_to_date_without_laying_the_page_out() {
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let mut page = Page::load("<div style='width:50px;height:10px'></div>", viewport);
+        let div = page.select("div").unwrap_or_default()[0];
+        let width = |page: &Page| page.bounds(div).map(|rect| rect.width);
+        page.document_mut()
+            .set_attribute(div, "style", "width:120px;height:10px;color:red");
+        page.update_styles();
+        // The style is new, the boxes are as they were, and the page knows it is behind.
+        assert_eq!(
+            page.style(div).color,
+            crate::values::Rgba::from_u8(255, 0, 0, 255)
+        );
+        assert_eq!(width(&page), Some(50.0));
+        assert!(page.has_changes());
+        page.update();
+        assert_eq!(width(&page), Some(120.0));
+        assert!(!page.has_changes());
+    }
+
+    #[test]
+    fn has_selectors_see_classes_change_but_not_style_attributes() {
+        // A change to what an element declares itself cannot change what `:has()` matches,
+        // so it restyles only that element; a class can, so it restyles the document.
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let html = "<style>.a:has(.x) { color: rgb(255, 0, 0) } p { color: rgb(0, 0, 255) }
+            .y { color: rgb(0, 255, 0) }</style>\
+            <div class=a><p>one</p></div><div class=b>two</div>";
+        let mut page = Page::load(html, viewport);
+        let (a, p, b) = match page.select(".a, p, .b").unwrap_or_default()[..] {
+            [a, p, b] => (a, p, b),
+            _ => panic!("three elements"),
+        };
+        let red = crate::values::Rgba::from_u8(255, 0, 0, 255);
+        let element = |name: &str, class: &str| crate::dom::Element {
+            name: name.to_owned(),
+            attributes: vec![("class".to_owned(), class.to_owned())],
+        };
+        page.document_mut()
+            .set_attribute(b, "style", "color: rgb(0, 128, 0)");
+        page.update_styles();
+        assert_eq!(
+            page.style(b).color,
+            crate::values::Rgba::from_u8(0, 128, 0, 255)
+        );
+        assert_ne!(page.style(a).color, red);
+        // A class no `:has()` names still restyles its element.
+        page.document_mut().set_attribute(p, "class", "y");
+        page.update_styles();
+        assert_eq!(
+            page.style(p).color,
+            crate::values::Rgba::from_u8(0, 255, 0, 255)
+        );
+        assert_ne!(page.style(a).color, red);
+        page.document_mut().set_attribute(p, "class", "x");
+        page.update_styles();
+        assert_eq!(page.style(a).color, red);
+        page.document_mut().set_attribute(p, "class", "");
+        page.update_styles();
+        assert_ne!(page.style(a).color, red);
+        // Elements coming and going: one no `:has()` is about, then one it is.
+        let other = page
+            .document_mut()
+            .append(b, NodeData::Element(element("i", "")));
+        page.update_styles();
+        assert_ne!(page.style(a).color, red);
+        let had = page
+            .document_mut()
+            .append(a, NodeData::Element(element("span", "x")));
+        page.update_styles();
+        assert_eq!(page.style(a).color, red);
+        page.document_mut().remove(had);
+        page.update_styles();
+        assert_ne!(page.style(a).color, red);
+        assert!(page.document().is_connected(other));
+    }
+
+    #[test]
+    fn what_children_see_of_a_changed_style_attribute_reaches_them() {
+        // A `style` attribute change restyles below it only what can see it; everything that
+        // can must still come out as a full restyle would have it.
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let html = "<style>.open .item { color: rgb(0, 0, 255) } .lean { transform: inherit }
+            .warm { color: rgb(1, 1, 1) } [data-lit] { color: rgb(2, 2, 2) }
+            [data-near] .item { color: rgb(3, 3, 3) }
+            .rem { padding-left: 1rem }</style>
+            <div id=p><span class=item>a</span><span class=lean>b</span><span class=rem>c</span>
+            <span id=v style='color: var(--c, rgb(1, 2, 3))'>d</span></div>";
+        let mut page = Page::load(html, viewport);
+        let one = |page: &Page, selector: &str| page.select(selector).unwrap_or_default()[0];
+        let (p, item, lean, rem, v) = (
+            one(&page, "#p"),
+            one(&page, ".item"),
+            one(&page, ".lean"),
+            one(&page, ".rem"),
+            one(&page, "#v"),
+        );
+        let html_element = one(&page, "html");
+        let rgb = |r, g, b| crate::values::Rgba::from_u8(r, g, b, 255);
+        let change = |page: &mut Page, node, name: &str, value: &str| {
+            page.document_mut().set_attribute(node, name, value);
+            page.update();
+        };
+        change(
+            &mut page,
+            p,
+            "style",
+            "color: rgb(255, 0, 0); transform: scale(2)",
+        );
+        assert_eq!(page.style(item).color, rgb(255, 0, 0), "inherited");
+        assert_ne!(
+            page.style(lean).transform,
+            page.style(rem).transform,
+            "leaning on it"
+        );
+        change(&mut page, p, "style", "--c: rgb(9, 9, 9)");
+        assert_eq!(page.style(v).color, rgb(9, 9, 9), "custom property");
+        change(&mut page, p, "data-lit", "");
+        assert_eq!(
+            page.style(item).color,
+            rgb(2, 2, 2),
+            "an attribute only its element sees"
+        );
+        change(&mut page, p, "data-near", "");
+        assert_eq!(
+            page.style(item).color,
+            rgb(3, 3, 3),
+            "an attribute others see"
+        );
+        page.document_mut().remove_attribute(p, "data-near");
+        page.document_mut().remove_attribute(p, "data-lit");
+        page.update();
+        change(&mut page, p, "class", "warm");
+        assert_eq!(
+            page.style(item).color,
+            rgb(1, 1, 1),
+            "a class only its element sees"
+        );
+        change(&mut page, p, "class", "open");
+        assert_eq!(page.style(item).color, rgb(0, 0, 255), "selector");
+        change(&mut page, p, "style", "display: flex");
+        assert_eq!(
+            page.style(item).display,
+            style::Display::Block,
+            "blockified"
+        );
+        let before = page.style(rem).padding_left;
+        change(&mut page, html_element, "style", "font-size: 32px");
+        assert_ne!(page.style(rem).padding_left, before, "rem");
+    }
+
+    #[test]
+    fn later_siblings_see_classes_and_attributes_through_combinators() {
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let html = "<style>.on + i { color: rgb(1, 2, 3) } [data-x] ~ u { color: rgb(4, 5, 6) }</style>\
+            <b></b><i></i><u></u>";
+        let mut page = Page::load(html, viewport);
+        let one = |page: &Page, selector: &str| page.select(selector).unwrap_or_default()[0];
+        let (b, i, u) = (one(&page, "b"), one(&page, "i"), one(&page, "u"));
+        let rgb = |r, g, b| crate::values::Rgba::from_u8(r, g, b, 255);
+        page.document_mut().set_attribute(b, "class", "on");
+        page.document_mut().set_attribute(b, "data-x", "");
+        page.update();
+        assert_eq!(page.style(i).color, rgb(1, 2, 3));
+        assert_eq!(page.style(u).color, rgb(4, 5, 6));
+        // What only `b` itself shows does not reach them.
+        page.document_mut().set_attribute(b, "style", "color: red");
+        page.update();
+        assert_eq!(page.style(i).color, rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn videos_take_the_size_of_their_frames_or_poster_or_the_size_every_browser_gives_them() {
+        let viewport = Viewport {
+            width: 800,
+            height: 400,
+        };
+        let poster = |width: u32, height: u32| {
+            let bytes = Image::new(width, height, [0, 0, 200, 255])
+                .encode()
+                .unwrap_or_default();
+            let encoded: String = bytes.iter().map(|byte| format!("%{byte:02X}")).collect();
+            format!("data:image/png,{encoded}")
+        };
+        let html = format!(
+            "<video></video><video poster='{}'></video><video width=100 poster='{}'></video>",
+            poster(64, 32),
+            poster(40, 20)
+        );
+        let mut page = Page::open(&html, "about:blank", viewport, &mut |_| None);
+        let sizes = |page: &Page| -> Vec<(f32, f32)> {
+            let videos = page.select("video").unwrap_or_default();
+            let bounds = videos.into_iter().filter_map(|node| page.bounds(node));
+            bounds.map(|rect| (rect.width, rect.height)).collect()
+        };
+        assert_eq!(sizes(&page), [(300.0, 150.0), (64.0, 32.0), (100.0, 50.0)]);
+        // Once it plays, its frames say how large it is, however small they come.
+        let first = page.select("video").unwrap_or_default()[0];
+        page.show_frame(first, Image::new(16, 9, [9, 9, 9, 255]), (640, 360));
+        page.update();
+        assert_eq!(sizes(&page)[0], (640.0, 360.0));
+        assert!(page.animate(0.0), "a new frame is something to draw");
+        assert!(!page.animate(1.0));
+    }
+
+    #[test]
+    fn pictures_decoded_together_all_arrive() {
+        let png = |color: [u8; 4], side: u32| {
+            let bytes = Image::new(side, side, color).encode().unwrap_or_default();
+            let encoded: String = bytes.iter().map(|byte| format!("%{byte:02X}")).collect();
+            format!("data:image/png,{encoded}")
+        };
+        let html = format!(
+            "<img src='{}'><img src='{}'><img src='{}'><img src='not a picture'>",
+            png([255, 0, 0, 255], 3),
+            png([0, 255, 0, 255], 5),
+            png([0, 0, 255, 255], 7)
+        );
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let page = Page::open(&html, "about:blank", viewport, &mut |_| None);
+        let widths: Vec<f32> = page
+            .select("img")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|node| page.bounds(node).map(|rect| rect.width))
+            .collect();
+        assert_eq!(widths[..3], [3.0, 5.0, 7.0]);
+    }
+
+    #[test]
+    fn gradients_are_painted_on_boxes_moved_off_whole_pixels() {
+        // Carousels centre their slides by percentages, which leaves them between pixels.
+        // The colours are Chrome's, to within its dithering.
+        let html = "<style>body{margin:0;background:#fff} div{position:absolute;width:140px;height:100px;transform:translate(0.5px,0)}</style>
+            <div style='left:20px;top:20px;background-image:linear-gradient(#c2410c,#1d2026)'></div>
+            <div style='left:200px;top:20px;background-image:linear-gradient(90deg,#035d44 0 30%,#e9c46a 30% 60%,#3bd3fd 60%)'></div>";
+        let viewport = Viewport {
+            width: 400,
+            height: 140,
+        };
+        let image = Page::load(html, viewport).render();
+        let near = |at: (u32, u32), chrome: [u8; 3]| {
+            let pixel = image.pixel(at.0, at.1).unwrap_or_default();
+            let close = (0..3).all(|i| pixel[i].abs_diff(chrome[i]) <= 2);
+            assert!(close, "{at:?}: {pixel:?} where Chrome has {chrome:?}");
+        };
+        near((60, 20), [193, 64, 12]);
+        near((60, 60), [127, 51, 22]);
+        near((60, 110), [44, 35, 35]);
+        // Half of the first column is covered, and a pixel on a hard stop takes the later colour.
+        near((20, 60), [191, 153, 139]);
+        near((242, 60), [233, 196, 106]);
+        near((241, 60), [3, 93, 68]);
+    }
+
+    #[test]
+    fn pages_scroll_as_far_as_what_overflows_the_root() {
+        // Sites often make the root as tall as the window; what goes past it still scrolls.
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let tall = "<style>html{height:100%} body{margin:0;height:100%}</style><div style='height:1500px'></div>
+            <div style='position:fixed;top:0;height:5000px'></div>";
+        assert_eq!(Page::load(tall, viewport).content_height(), 1500.0);
+        let clipped =
+            "<style>html{height:100%;overflow:hidden}</style><div style='height:1500px'></div>";
+        assert_eq!(Page::load(clipped, viewport).content_height(), 200.0);
     }
 }

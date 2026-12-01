@@ -1,12 +1,12 @@
 //! Fetching pages and their resources.
 //!
-//! HTTP and HTTPS go through the system's `curl` program, which keeps TLS and
-//! the rest of the network stack out of this crate. Requests carry a generic
-//! user agent and no cookies, and nothing is stored between them.
+//! HTTP and HTTPS go through one client, kept for as long as the browser runs, that makes its
+//! connections the way Chrome does: the same TLS handshake, from BoringSSL as Chrome's is, the
+//! same HTTP/2 settings, and headers in Chrome's order. Sites that tell browsers from programs
+//! look at all of it. Connections are kept and shared between requests.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -52,9 +52,10 @@ pub fn user_agent() -> &'static str {
 
 /// The brands the browser names in client hints, as `sec-ch-ua` lists them.
 pub fn brands() -> String {
-    let (chrome, own) = (chrome_version(), env!("CARGO_PKG_VERSION"));
-    let own = own.split('.').next().unwrap_or("0");
-    format!("\"Chromium\";v=\"{chrome}\", \"Wavelength\";v=\"{own}\", \"Not_A Brand\";v=\"99\"")
+    // As browsers built on Chromium name themselves: at Chromium's version, as Edge does,
+    // rather than at a version of their own that sites would not recognise.
+    let chrome = chrome_version();
+    format!("\"Chromium\";v=\"{chrome}\", \"Wavelength\";v=\"{chrome}\", \"Not_A Brand\";v=\"99\"")
 }
 
 /// The system the browser names in client hints.
@@ -70,9 +71,6 @@ pub fn platform() -> &'static str {
 
 /// The languages pages are asked for in.
 pub const LANGUAGES: &str = "en-US,en;q=0.9";
-
-const TIMEOUT_SECONDS: &str = "30";
-const MAX_BYTES: &str = "33554432";
 
 /// A fetched resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -282,33 +280,19 @@ fn load_if(
             url: request.url,
         });
     }
-    // A document is asked for the way browsers ask for one.
-    let has = |request: &Request, name: &str| {
-        request
-            .headers
-            .iter()
-            .any(|(own, _)| own.eq_ignore_ascii_case(name))
-    };
-    let site = match initiator {
-        None => "none",
-        Some(from) if policy::origin(from) == policy::origin(&request.url) => "same-origin",
-        Some(from) if same_site(from, &request.url) => "same-site",
-        Some(_) => "cross-site",
-    };
-    let navigation = [
-        (
-            "Accept",
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-        ),
-        ("Upgrade-Insecure-Requests", "1"),
-        ("Sec-Fetch-Dest", "document"),
-        ("Sec-Fetch-Mode", "navigate"),
-        ("Sec-Fetch-Site", site),
-    ];
-    for (name, value) in navigation {
-        if !has(&request, name) {
-            request.headers.push((name.to_owned(), value.to_owned()));
+    // A document is asked for the way browsers ask for one, as someone going to it would.
+    if request.destination.is_empty() || request.destination == "document" {
+        request.destination = "document";
+        for (name, value) in [
+            ("Upgrade-Insecure-Requests", "1"),
+            ("Sec-Fetch-User", "?1"),
+            ("Priority", "u=0, i"),
+        ] {
+            if !has(&request, name) {
+                request.headers.push((name.to_owned(), value.to_owned()));
+            }
         }
+        fetch_metadata(&mut request, initiator, "navigate");
     }
     let mut own = true;
     for _ in 0..=MAX_REDIRECTS {
@@ -367,6 +351,84 @@ fn load_if(
     )))
 }
 
+fn has(request: &Request, name: &str) -> bool {
+    request
+        .headers
+        .iter()
+        .any(|(own, _)| own.eq_ignore_ascii_case(name))
+}
+
+/// Where something at an address goes, as far as its name tells: the destination
+/// `Sec-Fetch-Dest` names for what a page loads without saying.
+pub fn destination_of(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let end = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match end.as_str() {
+        "css" => "style",
+        "js" | "mjs" => "script",
+        "woff" | "woff2" | "ttf" | "otf" | "eot" => "font",
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "svg" | "ico" | "bmp" => "image",
+        _ => "",
+    }
+}
+
+/// Says of a request what Chrome says of every one: what it accepts, where it comes from and
+/// how, and which page asked. `from` is the page, or nothing for an address someone typed;
+/// `mode` is `navigate`, `cors` or `no-cors`. What the request says already stays.
+pub fn fetch_metadata(request: &mut Request, from: Option<&str>, mode: &'static str) {
+    let site = match from {
+        None => "none",
+        Some(from) if policy::origin(from) == policy::origin(&request.url) => "same-origin",
+        Some(from) if same_site(from, &request.url) => "same-site",
+        Some(_) => "cross-site",
+    };
+    let destination = match request.destination {
+        "" => "empty",
+        other => other,
+    };
+    let accept = match destination {
+        "document" => {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+        }
+        "image" => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "style" => "text/css,*/*;q=0.1",
+        _ => "*/*",
+    };
+    // As much of the page as its default policy lets go: all of it within its own origin,
+    // its origin to others, and nothing from a secure page to an insecure one.
+    let referrer = from
+        .filter(|from| from.starts_with("http"))
+        .and_then(|from| {
+            let downgrade = from.starts_with("https:") && request.url.starts_with("http:");
+            match (
+                downgrade,
+                policy::origin(from) == policy::origin(&request.url),
+            ) {
+                (true, _) => None,
+                (false, true) => Some(from.split('#').next().unwrap_or(from).to_owned()),
+                (false, false) => policy::origin(from).map(|origin| format!("{origin}/")),
+            }
+        });
+    let mut said = vec![
+        ("Accept", accept.to_owned()),
+        ("Sec-Fetch-Site", site.to_owned()),
+        ("Sec-Fetch-Mode", mode.to_owned()),
+        ("Sec-Fetch-Dest", destination.to_owned()),
+    ];
+    if let Some(referrer) = referrer {
+        said.push(("Referer", referrer));
+    }
+    for (name, value) in said {
+        if !has(request, name) {
+            request.headers.push((name.to_owned(), value));
+        }
+    }
+}
+
 /// Whether cookies go with a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Credentials {
@@ -394,6 +456,9 @@ pub struct Request {
     pub credentials: Credentials,
     /// Whether the reply may go on for as long as it likes.
     pub streams: bool,
+    /// Where what is asked for goes, as `Sec-Fetch-Dest` says it: `document` for a page, then
+    /// `image`, `style`, `script` and `font`. Nothing is what a script asks for, or a page.
+    pub destination: &'static str,
     /// Ends it.
     pub stop: Stop,
 }
@@ -402,10 +467,20 @@ pub struct Request {
 #[derive(Debug, Clone, Default)]
 pub struct Stop(Arc<Mutex<Stopped>>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Stopped {
     yes: bool,
-    running: Option<Child>,
+    /// Tells what waits on the network that it is to end.
+    told: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for Stopped {
+    fn default() -> Self {
+        Self {
+            yes: false,
+            told: tokio::sync::watch::channel(false).0,
+        }
+    }
 }
 
 // Whether a request can be ended is no part of what it asks for.
@@ -426,9 +501,7 @@ impl Stop {
     pub fn stop(&self) {
         let mut state = self.lock();
         state.yes = true;
-        if let Some(child) = &mut state.running {
-            let _ = child.kill();
-        }
+        state.told.send_replace(true);
     }
 
     /// Whether it has been ended.
@@ -436,29 +509,16 @@ impl Stop {
         self.lock().yes
     }
 
-    fn run(&self, mut child: Child) {
-        let mut state = self.lock();
-        if state.yes {
-            let _ = child.kill();
-        }
-        if let Some(mut before) = state.running.replace(child) {
-            let _ = before.kill();
-            let _ = before.wait();
-        }
+    /// What hears that the request has been ended.
+    fn told(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.lock().told.subscribe()
     }
+}
 
-    /// Ends what is running now.
-    fn end(&self) {
-        if let Some(mut child) = self.lock().running.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    /// Waits for what is running to end. Returns whether it went well.
-    fn finish(&self) -> bool {
-        let child = self.lock().running.take();
-        child.is_some_and(|mut child| child.wait().is_ok_and(|status| status.success()))
+/// Finishes once a request has been ended, and never if nobody can end it any more.
+async fn stopped(mut told: tokio::sync::watch::Receiver<bool>) {
+    if told.wait_for(|stopped| *stopped).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -570,50 +630,108 @@ impl Opened {
     }
 }
 
-/// The body of a reply on its way from `curl`.
+/// The body of a reply as it arrives, a part at a time.
 struct Arriving {
-    output: ChildStdout,
-    report: BufReader<ChildStderr>,
-    stop: Stop,
-    /// What `curl` reads the headers from.
-    _headers: Option<PrivateFile>,
-    over: bool,
+    parts: tokio::sync::mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
+    part: Vec<u8>,
+    at: usize,
 }
 
 impl Read for Arriving {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-        if self.over {
-            return Ok(0);
+        while self.at >= self.part.len() {
+            match self.parts.blocking_recv() {
+                Some(Ok(part)) => (self.part, self.at) = (part, 0),
+                Some(Err(error)) => return Err(std::io::Error::other(error)),
+                None => return Ok(0),
+            }
         }
-        let count = self.output.read(into)?;
-        if count > 0 {
-            return Ok(count);
-        }
-        self.over = true;
-        if self.stop.finish() {
-            return Ok(0);
-        }
-        let mut report = Vec::new();
-        let _ = self.report.read_to_end(&mut report);
-        let report = String::from_utf8_lossy(&report).into_owned();
-        Err(std::io::Error::other(reason(&report).to_owned()))
+        let count = into.len().min(self.part.len() - self.at);
+        into[..count].copy_from_slice(&self.part[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
     }
 }
 
-impl Drop for Arriving {
-    fn drop(&mut self) {
-        if !self.over {
-            self.stop.end();
-        }
-    }
+/// How long a request may take, unless it streams, and how long making a connection may.
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most a reply that does not stream may bring.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// What every request goes through: one client, so that connections are kept and shared
+/// between requests, and one that makes them as Chrome does from the first byte on, which
+/// sites that tell browsers from programs look at.
+pub(crate) struct Network {
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) client: wreq::Client,
 }
 
-/// What `curl` says went wrong.
-fn reason(report: &str) -> &str {
-    report
-        .lines()
-        .find(|line| line.starts_with("curl:"))
-        .unwrap_or("no response")
+pub(crate) fn network() -> Option<&'static Network> {
+    static NETWORK: std::sync::OnceLock<Option<Network>> = std::sync::OnceLock::new();
+    NETWORK
+        .get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("network")
+                .enable_all()
+                .build()
+                .ok()?;
+            let system = if cfg!(target_os = "macos") {
+                wreq_util::Platform::MacOS
+            } else if cfg!(windows) {
+                wreq_util::Platform::Windows
+            } else {
+                wreq_util::Platform::Linux
+            };
+            // Chrome's handshake and HTTP/2, with the headers left to each request, because a
+            // browser's differ between a page, a picture and what a script asks for.
+            let emulation = wreq_util::Emulation::builder()
+                .profile(wreq_util::Profile::Chrome149)
+                .platform(system)
+                .headers(false)
+                .build();
+            let client = wreq::Client::builder()
+                .emulation(emulation)
+                .redirect(wreq::redirect::Policy::none())
+                .gzip(true)
+                .deflate(true)
+                .brotli(true)
+                .zstd(true)
+                .connect_timeout(TIMEOUT)
+                .build()
+                .ok()?;
+            Some(Network { runtime, client })
+        })
+        .as_ref()
+}
+
+/// Where a header goes among the rest: the order Chrome sends them in.
+fn rank(name: &str) -> usize {
+    const ORDER: [&str; 15] = [
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "upgrade-insecure-requests",
+        "user-agent",
+        "accept",
+        // What a page adds itself, such as its content type and origin, comes about here.
+        "",
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-user",
+        "sec-fetch-dest",
+        "referer",
+        "accept-encoding",
+        "accept-language",
+        "cookie",
+    ];
+    match name {
+        "priority" => ORDER.len(),
+        _ => ORDER
+            .iter()
+            .position(|known| *known == name)
+            .unwrap_or(ORDER.len() - 9),
+    }
 }
 
 /// Sends one HTTP request without following redirects, and waits for all of the reply.
@@ -623,8 +741,8 @@ pub fn send(request: &Request) -> Result<Reply> {
 
 /// Sends one HTTP request without following redirects, and waits for the reply to begin.
 ///
-/// Anything in the request that is not well formed is refused, because it
-/// comes from a script and ends up on a command line.
+/// Anything in the request that is not well formed is refused, because it may come from a
+/// script.
 pub fn open(request: &Request) -> Result<Opened> {
     let refuse = |what: &str| Err(Error::Network(format!("{}: {what}", request.url)));
     if !(request.url.starts_with("http://") || request.url.starts_with("https://")) {
@@ -632,37 +750,6 @@ pub fn open(request: &Request) -> Result<Opened> {
     }
     if request.method.is_empty() || !request.method.bytes().all(|b| b.is_ascii_uppercase()) {
         return refuse("invalid method");
-    }
-    let mut command = Command::new("curl");
-    command
-        .args(["--silent", "--show-error", "--compressed", "--globoff"])
-        .args(["--proto", "=http,https", "--user-agent", user_agent()])
-        .args(["--no-buffer", "--suppress-connect-headers"])
-        .args(["--dump-header", "/dev/stderr"]);
-    match request.streams {
-        true => command.args(["--connect-timeout", TIMEOUT_SECONDS]),
-        false => command.args(["--max-time", TIMEOUT_SECONDS, "--max-filesize", MAX_BYTES]),
-    };
-    match request.method.as_str() {
-        "HEAD" => command.arg("--head"),
-        method => command.args(["--request", method]),
-    };
-    let mut headers = String::new();
-    // What every request of a browser says of it, unless the request says otherwise.
-    let has = |name: &str| {
-        request
-            .headers
-            .iter()
-            .any(|(own, _)| own.eq_ignore_ascii_case(name))
-    };
-    let mut usual = vec![("Accept-Language", LANGUAGES.to_owned())];
-    if request.url.starts_with("https://") {
-        usual.push(("sec-ch-ua", brands()));
-        usual.push(("sec-ch-ua-mobile", "?0".to_owned()));
-        usual.push(("sec-ch-ua-platform", format!("\"{}\"", platform())));
-    }
-    for (name, value) in usual.into_iter().filter(|(name, _)| !has(name)) {
-        headers.push_str(&format!("{name}: {value}\n"));
     }
     for (name, value) in &request.headers {
         let token = !name.is_empty()
@@ -672,144 +759,137 @@ pub fn open(request: &Request) -> Result<Opened> {
         if !token || value.bytes().any(|b| b < b' ' && b != b'\t') {
             return refuse("invalid header");
         }
-        // With nothing after the colon `curl` would leave the header out.
-        if value.is_empty() {
-            headers.push_str(&format!("{name};\n"));
-        } else {
-            headers.push_str(&format!("{name}: {value}\n"));
-        }
     }
-    // Headers may hold secrets, and other people on the machine can read command lines. They
-    // go through a pipe, or through a file nobody else can read when the body needs the pipe.
-    let mut kept = None;
-    let input = match &request.body {
-        Some(body) => {
-            let file = PrivateFile::create(headers.as_bytes())?;
-            command.arg("--header").arg(file.argument());
-            kept = Some(file);
-            body.clone()
-        }
-        None => {
-            command.args(["--header", "@-"]);
-            headers.into_bytes()
-        }
+    let Some(network) = network() else {
+        return refuse("the network could not be set up");
     };
-    if request.body.is_some() {
-        command.args(["--data-binary", "@-"]);
-        if !request
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        {
-            // Otherwise curl claims the body is a form.
-            command.args(["--header", "Content-Type:"]);
+    // What every request of a browser says of it, unless the request says otherwise, in the
+    // order Chrome says it.
+    let mut named: Vec<(String, String)> = request
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    let mut usual = vec![
+        ("user-agent", user_agent().to_owned()),
+        ("accept-encoding", "gzip, deflate, br, zstd".to_owned()),
+        ("accept-language", LANGUAGES.to_owned()),
+    ];
+    if request.url.starts_with("https://") {
+        usual.push(("sec-ch-ua", brands()));
+        usual.push(("sec-ch-ua-mobile", "?0".to_owned()));
+        usual.push(("sec-ch-ua-platform", format!("\"{}\"", platform())));
+    }
+    for (name, value) in usual {
+        if !named.iter().any(|(own, _)| own == name) {
+            named.push((name.to_owned(), value));
         }
     }
-    let mut child = command
-        .arg("--")
-        .arg(&request.url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Network(format!("could not run curl: {e}")))?;
-    let failed = || Error::Network(format!("{}: could not talk to curl", request.url));
-    let (stdin, output, report) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    request.stop.run(child);
-    let mut arriving = Arriving {
-        output: output.ok_or_else(failed)?,
-        report: BufReader::new(report.ok_or_else(failed)?),
-        stop: request.stop.clone(),
-        _headers: kept,
-        over: false,
+    named.sort_by_key(|(name, _)| rank(name));
+    let mut headers = wreq::header::HeaderMap::new();
+    let mut order = wreq::header::OrigHeaderMap::new();
+    for (name, value) in named {
+        let parsed = (
+            wreq::header::HeaderName::from_bytes(name.as_bytes()),
+            wreq::header::HeaderValue::from_bytes(value.as_bytes()),
+        );
+        let (Ok(name), Ok(value)) = parsed else {
+            return refuse("invalid header");
+        };
+        order.insert(name.clone());
+        headers.append(name, value);
+    }
+    let Ok(method) = wreq::Method::from_bytes(request.method.as_bytes()) else {
+        return refuse("invalid method");
     };
-    if let Some(mut stdin) = stdin {
-        // On a thread of its own, so that neither side can block on a full pipe.
-        std::thread::spawn(move || {
-            let _ = std::io::Write::write_all(&mut stdin, &input);
-        });
+    let mut asked = network
+        .client
+        .request(method, request.url.as_str())
+        .headers(headers)
+        .orig_headers(order);
+    if let Some(body) = &request.body {
+        asked = asked.body(body.clone());
     }
-    // The headers are over at the empty line after those of the last response.
-    let mut head = String::new();
-    loop {
-        let mut line = Vec::new();
-        let count = arriving.report.read_until(b'\n', &mut line);
-        let ended = !count.is_ok_and(|count| count > 0);
-        let line = String::from_utf8_lossy(&line);
-        head.push_str(&line);
-        let blank = line.trim_end().is_empty();
-        if ended || (blank && parse_reply(&request.url, &head, Vec::new()).is_some_and(is_final)) {
-            break;
+    if !request.streams {
+        asked = asked.timeout(TIMEOUT);
+    }
+    let told = request.stop.told();
+    let answered = network.runtime.block_on(async move {
+        tokio::select! {
+            sent = asked.send() => sent.map_err(|error| describe(&error)),
+            () = stopped(told) => Err("stopped".to_owned()),
         }
-    }
-    let reply = parse_reply(&request.url, &head, Vec::new())
-        .ok_or_else(|| Error::Network(format!("{}: {}", request.url, reason(&head))))?;
+    });
+    let response = answered.map_err(|error| Error::Network(format!("{}: {error}", request.url)))?;
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.as_str().to_owned(), value)
+        })
+        .collect();
+    let reply = Reply {
+        status: response.status().as_u16(),
+        url: request.url.clone(),
+        headers,
+        body: Vec::new(),
+    };
+    // The body arrives on the network's threads, and is handed over a part at a time.
+    let (sender, parts) = tokio::sync::mpsc::channel(16);
+    let (most, told) = match request.streams {
+        true => (usize::MAX, request.stop.told()),
+        false => (MAX_BYTES, request.stop.told()),
+    };
+    network.runtime.spawn(async move {
+        use futures_util::StreamExt;
+        let mut body = std::pin::pin!(response.bytes_stream());
+        let mut ended = std::pin::pin!(stopped(told));
+        let mut brought = 0usize;
+        loop {
+            let next = tokio::select! {
+                next = body.next() => next.map(|part| part.map_err(Some)),
+                () = &mut ended => Some(Err(None)),
+            };
+            let part = match next {
+                None => break,
+                Some(Ok(part)) => {
+                    brought += part.len();
+                    match brought > most {
+                        true => Err("the reply is too large".to_owned()),
+                        false => Ok(part.to_vec()),
+                    }
+                }
+                Some(Err(Some(error))) => Err(describe(&error)),
+                Some(Err(None)) => Err("stopped".to_owned()),
+            };
+            let failed = part.is_err();
+            // Nobody reads it any more, or it is over.
+            if sender.send(part).await.is_err() || failed {
+                break;
+            }
+        }
+    });
     Ok(Opened {
         reply,
-        rest: Some(Box::new(arriving)),
+        rest: Some(Box::new(Arriving {
+            parts,
+            part: Vec::new(),
+            at: 0,
+        })),
     })
 }
 
-/// Whether no other response to the same request follows.
-fn is_final(reply: Reply) -> bool {
-    !(100..200).contains(&reply.status)
-}
-
-/// A temporary file that only this user can read, removed when it is dropped.
-struct PrivateFile(std::path::PathBuf);
-
-impl PrivateFile {
-    fn create(content: &[u8]) -> Result<Self> {
-        use std::io::Write;
-        let failed = |e: std::io::Error| Error::Network(format!("temporary file: {e}"));
-        let mut random = [0u8; 16];
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut source| source.read_exact(&mut random))
-            .map_err(failed)?;
-        let name: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("wavelength-{name}"));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path).map_err(failed)?;
-        let kept = Self(path);
-        file.write_all(content).map_err(failed)?;
-        Ok(kept)
+/// What went wrong with a request, said as plainly as the client says it.
+pub(crate) fn describe(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(deeper) = cause {
+        text.push_str(": ");
+        text.push_str(&deeper.to_string());
+        cause = deeper.source();
     }
-
-    /// What `curl` is told, to read it.
-    fn argument(&self) -> std::ffi::OsString {
-        let mut argument = std::ffi::OsString::from("@");
-        argument.push(&self.0);
-        argument
-    }
-}
-
-impl Drop for PrivateFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Reads the last block of headers in what curl reported.
-fn parse_reply(url: &str, report: &str, body: Vec<u8>) -> Option<Reply> {
-    let lines: Vec<&str> = report.lines().map(str::trim_end).collect();
-    // Interim responses such as `100 Continue` come first.
-    let start = lines.iter().rposition(|line| line.starts_with("HTTP/"))?;
-    let status = lines[start].split_whitespace().nth(1)?.parse().ok()?;
-    let headers = lines[start + 1..]
-        .iter()
-        .take_while(|line| !line.is_empty())
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
-        .collect();
-    Some(Reply {
-        status,
-        url: url.to_owned(),
-        headers,
-        body,
-    })
+    text
 }
 
 /// How many requests [`fetch_all`] runs at once.
@@ -841,7 +921,10 @@ pub fn fetch_all_for(
                             policy::origin(page).is_none() || policy::may_request(page, url)
                         })
                     };
-                    let request = Request::get(target);
+                    let mut request = Request::get(target);
+                    // As far as its name says; what it does not is asked for as anything.
+                    request.destination = destination_of(target);
+                    fetch_metadata(&mut request, page, "no-cors");
                     let loaded = load_if(request, own.and(profile), own, &allowed);
                     let body = loaded.ok().map(|response| response.body);
                     if let Ok(mut results) = results.lock() {
@@ -915,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_that_could_confuse_curl_are_refused() {
+    fn requests_that_are_not_well_formed_are_refused() {
         let request = |method: &str, url: &str, header: (&str, &str)| Request {
             method: method.to_owned(),
             url: url.to_owned(),
@@ -936,14 +1019,108 @@ mod tests {
     }
 
     #[test]
-    fn the_last_header_block_is_the_reply() {
-        let report =
-            "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 201 \r\nContent-Type: a/b\r\nX: 1:2\r\n\r\n";
-        let reply = parse_reply("u", report, b"x".to_vec()).unwrap_or_default();
-        assert_eq!(reply.status, 201);
-        assert_eq!(reply.header("content-type"), Some("a/b"));
-        assert_eq!(reply.header("x"), Some("1:2"));
-        assert_eq!(parse_reply("u", "curl: (6) no host", Vec::new()), None);
+    fn requests_say_where_they_come_from_as_chrome_says_it() {
+        let said = |url: &str, destination: &'static str, from: Option<&str>, mode| {
+            let mut request = Request::get(url);
+            request.destination = destination;
+            fetch_metadata(&mut request, from, mode);
+            let value = |name: &str| {
+                request
+                    .headers
+                    .iter()
+                    .find(|(own, _)| own == name)
+                    .map(|(_, value)| value.clone())
+            };
+            (
+                value("Sec-Fetch-Site"),
+                value("Sec-Fetch-Dest"),
+                value("Referer"),
+                value("Accept").map(|accept| accept.chars().take(9).collect::<String>()),
+            )
+        };
+        let some = |text: &str| Some(text.to_owned());
+        let page = "https://a.example.com/dir/page?q=1#part";
+        assert_eq!(
+            said(
+                "https://a.example.com/x.png",
+                "image",
+                Some(page),
+                "no-cors"
+            ),
+            (
+                some("same-origin"),
+                some("image"),
+                some("https://a.example.com/dir/page?q=1"),
+                some("image/avi")
+            )
+        );
+        assert_eq!(
+            said(
+                "https://cdn.example.com/s.css",
+                "style",
+                Some(page),
+                "no-cors"
+            ),
+            (
+                some("same-site"),
+                some("style"),
+                some("https://a.example.com/"),
+                some("text/css,")
+            )
+        );
+        assert_eq!(
+            said("http://other.test/api", "", Some(page), "cors"),
+            (some("cross-site"), some("empty"), None, some("*/*"))
+        );
+        assert_eq!(
+            said("https://a.example.com/", "document", None, "navigate"),
+            (some("none"), some("document"), None, some("text/html"))
+        );
+        // What a request says already stays.
+        let mut asked = Request::get("https://a.example.com/");
+        asked
+            .headers
+            .push(("Accept".to_owned(), "application/json".to_owned()));
+        fetch_metadata(&mut asked, Some(page), "cors");
+        assert_eq!(
+            asked
+                .headers
+                .iter()
+                .filter(|(name, _)| name == "Accept")
+                .count(),
+            1
+        );
+        assert_eq!(destination_of("https://x.test/a/b.woff2?v=3"), "font");
+    }
+
+    #[test]
+    fn headers_go_in_the_order_chrome_sends_them_in() {
+        let mut names = vec![
+            "accept-language",
+            "x-same-domain",
+            "user-agent",
+            "cookie",
+            "sec-fetch-mode",
+            "accept",
+            "sec-ch-ua",
+            "priority",
+            "content-type",
+        ];
+        names.sort_by_key(|name| rank(name));
+        assert_eq!(
+            names,
+            [
+                "sec-ch-ua",
+                "user-agent",
+                "accept",
+                "x-same-domain",
+                "content-type",
+                "sec-fetch-mode",
+                "accept-language",
+                "cookie",
+                "priority"
+            ]
+        );
     }
 
     #[test]

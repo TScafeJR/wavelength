@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::style::{ComputedStyle, Cx, Display, Float, LineHeight, Position, expand_shorthand};
+use super::style::{
+    ComputedStyle, Cx, Display, Float, LineHeight, Overflow, Position, expand_shorthand,
+};
 use crate::css::{self, Declaration, Media, PseudoElement, Specificity, Stylesheet};
 use crate::dom::{Changes, Document, Element, NodeId, State};
 use crate::values::{Token, Units, tokenize};
@@ -20,7 +22,8 @@ ul, ol, dl, dt, dd, form, center, blockquote, pre, hr, address, figure, figcapti
 details, summary, hgroup, search, menu, legend, optgroup, dir, listing, xmp, plaintext { display: block }
 li { display: list-item }
 head, base, link, meta, script, style, title, template, datalist, option, area, param,
-source, track, dialog:not([open]), video, audio, object, embed, noscript, [hidden] { display: none }
+source, track, dialog:not([open]), audio, object, embed, noscript, [hidden] { display: none }
+video { object-fit: contain }
 body { margin: 8px }
 p, dl, ul, ol, menu, pre, figure, dir, listing, xmp { margin: 1em 0 }
 blockquote, figure { margin: 1em 40px }
@@ -131,6 +134,41 @@ struct RuleIndex {
     host: Vec<(usize, usize)>,
     slotted: Vec<(usize, usize)>,
     parts: Vec<(usize, usize)>,
+    /// What the elements `::before` and `::after` rules are about carry.
+    generating: Keys,
+}
+
+/// The ids, classes and names that some rules' elements carry, or any element at all.
+#[derive(Debug, Clone, Default)]
+struct Keys {
+    any: bool,
+    ids: HashSet<String>,
+    classes: HashSet<String>,
+    tags: HashSet<String>,
+}
+
+impl Keys {
+    fn add(&mut self, selector: &css::Selector) {
+        match selector.subject_keys() {
+            (Some(id), _, _) => drop(self.ids.insert(id.to_owned())),
+            (None, Some(class), _) => drop(self.classes.insert(class.to_owned())),
+            (None, None, Some(tag)) => drop(self.tags.insert(tag.to_owned())),
+            (None, None, None) => self.any = true,
+        }
+    }
+
+    fn may_match(&self, element: &Element) -> bool {
+        self.any
+            || element
+                .attribute("id")
+                .is_some_and(|id| self.ids.contains(id))
+            || element.classes().any(|class| self.classes.contains(class))
+            || self.tags.contains(&element.name)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.any && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty()
+    }
 }
 
 impl RuleIndex {
@@ -149,6 +187,12 @@ impl RuleIndex {
                 if let Some(list) = across {
                     list.push(entry);
                     continue;
+                }
+                if matches!(
+                    selector.pseudo_element(),
+                    Some(PseudoElement::Before | PseudoElement::After)
+                ) {
+                    index.generating.add(selector);
                 }
                 match selector.subject_keys() {
                     (Some(id), _, _) => index.by_id.entry(id.to_owned()).or_default().push(entry),
@@ -195,10 +239,18 @@ pub struct StyleTree {
     pub styles: Vec<Rc<ComputedStyle>>,
     /// The `::placeholder` style of form fields that have a placeholder.
     pub placeholders: HashMap<NodeId, Rc<ComputedStyle>>,
+    /// The `::before` and `::after` styles of elements that have boxes made for them, by the
+    /// element and whether it is the one after.
+    pub generated: HashMap<(NodeId, bool), Rc<ComputedStyle>>,
     /// The custom properties each node passes on to its children.
     variables: Vec<Rc<Variables>>,
     /// How many nodes each one is inside.
     depths: Vec<u32>,
+    /// Whether an element's style takes from its parent's more than what is inherited, as
+    /// `inherit` on a property that is not does.
+    leans: Vec<bool>,
+    /// A digest of the custom properties each element declares itself.
+    locals: Vec<u64>,
 }
 
 /// Elements further inside others have no boxes, because laying boxes out takes stack. Parsed
@@ -242,6 +294,14 @@ pub struct StyleEngine {
     stateful: Vec<(State, css::Selector)>,
     /// Whether selectors ask what is inside or behind an element, with `:has()`.
     looks_ahead: bool,
+    /// Whether any selector asks about elements' `style` attributes.
+    reads_style: bool,
+    /// The selectors inside `:has()`, which say what an element has.
+    has_arguments: Vec<css::Selector>,
+    /// The classes that decide whether elements other than the one that has them match.
+    context_classes: HashSet<String>,
+    /// The attributes that do.
+    context_attributes: HashSet<String>,
     /// The addresses of imported stylesheets that have not arrived.
     missing: Vec<String>,
     /// The styles of each shadow root.
@@ -254,6 +314,19 @@ struct Scope {
     text: String,
     sheet: Stylesheet,
     index: RuleIndex,
+}
+
+/// Whether an element is part of a drawing, where nothing is put before or after elements.
+fn in_drawing(doc: &Document, id: NodeId) -> bool {
+    let mut above = doc.flat_parent(id);
+    while let Some(parent) = above {
+        match doc.element(parent).map(|element| element.name.as_str()) {
+            Some("svg" | "math") => return true,
+            Some("foreignobject") => return false,
+            _ => above = doc.flat_parent(parent),
+        }
+    }
+    false
 }
 
 /// Adds what has to be looked at when siblings change because of a stylesheet's selectors.
@@ -282,6 +355,34 @@ fn add_stateful(stateful: &mut Vec<(State, css::Selector)>, sheet: &Stylesheet) 
             }
         }
     }
+}
+
+/// Collects the classes that decide whether elements other than the one that has them match.
+fn add_context_classes(out: &mut HashSet<String>, sheet: &Stylesheet) {
+    for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+        selector.context_classes_into(out);
+    }
+}
+
+/// Collects the attributes that decide whether elements other than the one that has them
+/// match.
+fn add_context_attributes(out: &mut HashSet<String>, sheet: &Stylesheet) {
+    for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+        selector.context_attributes_into(out);
+    }
+}
+
+/// Collects the selectors inside a stylesheet's `:has()`.
+fn add_has_arguments(out: &mut Vec<css::Selector>, sheet: &Stylesheet) {
+    for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+        selector.has_arguments(out);
+    }
+}
+
+/// Whether a stylesheet's selectors ask about elements' `style` attributes.
+fn reads_style(sheet: &Stylesheet) -> bool {
+    let mut selectors = sheet.rules.iter().flat_map(|rule| &rule.selectors);
+    selectors.any(|selector| selector.reads_attribute("style"))
 }
 
 /// Whether a stylesheet's selectors ask what is inside or behind an element.
@@ -378,6 +479,15 @@ impl StyleEngine {
         add_unstable(&mut unstable, &user_agent);
         add_unstable(&mut unstable, &author);
         let looks_ahead = looks_ahead(&author);
+        let reads_style = reads_style(&user_agent) || reads_style(&author);
+        let mut has_arguments = Vec::new();
+        add_has_arguments(&mut has_arguments, &author);
+        let mut context_classes = HashSet::new();
+        add_context_classes(&mut context_classes, &user_agent);
+        add_context_classes(&mut context_classes, &author);
+        let mut context_attributes = HashSet::new();
+        add_context_attributes(&mut context_attributes, &user_agent);
+        add_context_attributes(&mut context_attributes, &author);
         let mut stateful = Vec::new();
         add_stateful(&mut stateful, &user_agent);
         add_stateful(&mut stateful, &author);
@@ -389,6 +499,10 @@ impl StyleEngine {
             unstable,
             stateful,
             looks_ahead,
+            reads_style,
+            has_arguments,
+            context_classes,
+            context_attributes,
             missing,
             scopes: HashMap::new(),
         };
@@ -422,6 +536,10 @@ impl StyleEngine {
                 add_unstable(&mut self.unstable, &scope.sheet);
                 add_stateful(&mut self.stateful, &scope.sheet);
                 self.looks_ahead |= looks_ahead(&scope.sheet);
+                self.reads_style |= reads_style(&scope.sheet);
+                add_has_arguments(&mut self.has_arguments, &scope.sheet);
+                add_context_classes(&mut self.context_classes, &scope.sheet);
+                add_context_attributes(&mut self.context_attributes, &scope.sheet);
             }
             self.scopes.insert(root, scope);
         }
@@ -431,10 +549,70 @@ impl StyleEngine {
     /// The nodes whose styles, and whose descendants' styles, may no longer hold.
     pub fn affected(&self, doc: &Document, changes: &Changes) -> Vec<NodeId> {
         // What an element has in it can decide about it and everything around.
-        if self.looks_ahead && !changes.is_empty() {
+        // Unless no `:has()` can see what changed: what elements declare in their own
+        // `style` attributes, or nodes coming and going that nothing inside a `:has()` is about.
+        let could_be_had = |node: NodeId| {
+            self.has_arguments
+                .iter()
+                .any(|selector| selector.ends_may_match(doc, node))
+        };
+        let has_names = || {
+            let (mut classes, mut ids) = (HashSet::new(), HashSet::new());
+            for selector in &self.has_arguments {
+                selector.names_into(&mut classes, &mut ids);
+            }
+            (classes, ids)
+        };
+        // An attribute is seen if a selector inside `:has()` asks about it; a class, if one
+        // that came or went is named there.
+        let attribute_seen = |(node, name, before): &(NodeId, String, String)| match name.as_str() {
+            "class" => {
+                let now = doc
+                    .element(*node)
+                    .and_then(|e| e.attribute("class"))
+                    .unwrap_or_default();
+                let tokens = |text: &str| -> HashSet<String> {
+                    text.split_ascii_whitespace().map(str::to_owned).collect()
+                };
+                let (was, is) = (tokens(before), tokens(now));
+                let (classes, _) = has_names();
+                was.symmetric_difference(&is)
+                    .any(|class| classes.contains(class))
+            }
+            "id" => !has_names().1.is_empty(),
+            _ => self
+                .has_arguments
+                .iter()
+                .any(|selector| selector.reads_attribute(name)),
+        };
+        let seen = || {
+            changes.seen
+                || changes.attributes.iter().any(attribute_seen)
+                || changes.stylesheets
+                || !changes.scopes.is_empty()
+                || (self.reads_style && !changes.declared.is_empty())
+                || changes
+                    .moved
+                    .iter()
+                    .any(|&id| doc.subtree(id).into_iter().any(could_be_had))
+                || changes.regrouped.iter().any(|&parent| {
+                    could_be_had(parent)
+                        || doc.node(parent).children.iter().any(|&c| could_be_had(c))
+                })
+        };
+        if self.looks_ahead && !changes.is_empty() && seen() {
             return vec![doc.root()];
         }
         let mut affected = changes.restyle.clone();
+        let reaching = self.reattributed(doc, changes, true);
+        affected.extend(&reaching);
+        // Later siblings can see an element through `+` and `~` only where its change reaches
+        // past it.
+        let mut followed = changes.followed.clone();
+        followed.extend(&reaching);
+        if self.reads_style {
+            followed.extend(&changes.declared);
+        }
         let later = |id: NodeId| {
             doc.node(id)
                 .parent
@@ -445,7 +623,7 @@ impl StyleEngine {
         };
         let Some(unstable) = &self.unstable else {
             affected.extend(&changes.regrouped);
-            let before = changes.followed.iter().chain(&changes.regrouped);
+            let before = followed.iter().chain(&changes.regrouped);
             affected.extend(before.copied().flat_map(later));
             return affected;
         };
@@ -454,7 +632,7 @@ impl StyleEngine {
                 .iter()
                 .any(|part| part.on_siblings && part.selector.may_match(doc, id))
         };
-        for &id in &changes.followed {
+        for &id in &followed {
             affected.extend(later(id).filter(|&sibling| sways(sibling)));
         }
         for &parent in &changes.regrouped {
@@ -474,6 +652,37 @@ impl StyleEngine {
     /// The addresses of imported stylesheets that have not arrived.
     pub fn wanted_imports(&self) -> &[String] {
         &self.missing
+    }
+
+    /// Elements whose attributes changed: those whose change can reach other elements, or
+    /// the others, which only their own style and what they pass on can show.
+    pub fn reattributed(&self, doc: &Document, changes: &Changes, reaching: bool) -> Vec<NodeId> {
+        let reaches = |node: NodeId, name: &str, before: &str| match name {
+            "class" => {
+                let now = doc
+                    .element(node)
+                    .and_then(|e| e.attribute("class"))
+                    .unwrap_or_default();
+                let tokens = |text: &str| -> HashSet<String> {
+                    text.split_ascii_whitespace().map(str::to_owned).collect()
+                };
+                tokens(before)
+                    .symmetric_difference(&tokens(now))
+                    .any(|class| self.context_classes.contains(class))
+            }
+            // A fieldset disables what is in it, and languages and directions are inherited.
+            "disabled" | "lang" | "dir" | "id" => true,
+            _ => self.context_attributes.contains(&name.to_ascii_lowercase()),
+        };
+        let mut nodes: Vec<NodeId> = changes
+            .attributes
+            .iter()
+            .filter(|(node, name, before)| reaches(*node, name, before) == reaching)
+            .map(|(node, _, _)| *node)
+            .collect();
+        nodes.sort_by_key(|node| node.0);
+        nodes.dedup();
+        nodes
     }
 
     /// Whether selectors ask if an element is hovered, pressed or has focus.
@@ -527,11 +736,12 @@ impl StyleEngine {
     /// the previous layout, which decides `@container` rules.
     pub fn compute(&self, doc: &Document, containers: &HashMap<NodeId, (f32, f32)>) -> StyleTree {
         let mut tree = StyleTree::default();
-        self.update(doc, &mut tree, &[doc.root()], containers);
+        self.update(doc, &mut tree, &[doc.root()], &[], containers);
         tree
     }
 
-    /// Computes the styles of the given nodes and their descendants again.
+    /// Computes the styles of the given nodes and their descendants again. Of `declared`,
+    /// elements whose own `style` attribute changed, only what that changes is computed again.
     ///
     /// Nodes that have since left the tree are skipped.
     pub fn update(
@@ -539,18 +749,33 @@ impl StyleEngine {
         doc: &Document,
         tree: &mut StyleTree,
         roots: &[NodeId],
+        declared: &[NodeId],
         containers: &HashMap<NodeId, (f32, f32)>,
     ) -> Restyled {
+        // Where selectors ask about `style` attributes, a change to one is like any other.
+        let (roots, declared): (Vec<NodeId>, Vec<NodeId>) = match self.reads_style {
+            true => ([roots, declared].concat(), Vec::new()),
+            false => (roots.to_vec(), declared.to_vec()),
+        };
         let initial = ComputedStyle::initial();
         let root_parent = Rc::new(initial.clone());
         let empty: Rc<Variables> = Rc::new(HashMap::new());
         let StyleTree {
             styles,
             placeholders,
+            generated,
             variables: inherited_variables,
             depths,
+            leans,
+            locals,
         } = tree;
+        let generates = self
+            .indexes
+            .iter()
+            .any(|index| !index.generating.is_empty());
         depths.resize(doc.len(), 0);
+        leans.resize(doc.len(), true);
+        locals.resize(doc.len(), u64::MAX);
         let known = styles.len();
         styles.resize_with(doc.len(), || Rc::clone(&root_parent));
         inherited_variables.resize_with(doc.len(), || Rc::clone(&empty));
@@ -561,10 +786,12 @@ impl StyleEngine {
             .find(|&&child| child.0 < known && doc.element(child).is_some())
             .map_or(16.0, |&child| styles[child.0].font_size);
 
-        let wanted: HashSet<NodeId> = roots.iter().copied().collect();
+        let deep_roots: HashSet<NodeId> = roots.iter().copied().collect();
+        let shallow_roots: HashSet<NodeId> = declared.iter().copied().collect();
+        let wanted: HashSet<NodeId> = deep_roots.union(&shallow_roots).copied().collect();
         let mut restyled = Restyled::default();
         let mut pending: Vec<NodeId> = Vec::new();
-        for &root in roots {
+        for &root in roots.iter().chain(&declared) {
             // A node inside another one on the list is reached from there.
             let mut above = doc.flat_parent(root);
             let mut covered = false;
@@ -579,8 +806,26 @@ impl StyleEngine {
             }
         }
 
+        // Below the nodes asked for, a node is styled again only if its parent changed in a
+        // way it can see: what is inherited, `display`, custom properties, or for those that
+        // lean on their parent's style, anything. Elements whose `transform` moves every frame
+        // then do not restyle everything inside them.
+        let mut passes_on = vec![false; doc.len()];
+        let mut touched = vec![false; doc.len()];
+        let mut deep = vec![false; doc.len()];
+        let mut new_variables = vec![false; doc.len()];
+        let mut everything = false;
         for id in pending {
             let parent_id = doc.flat_parent(id);
+            deep[id.0] = deep_roots.contains(&id) || parent_id.is_some_and(|p| deep[p.0]);
+            let asked = deep[id.0] || shallow_roots.contains(&id) || id.0 >= known;
+            let reached = parent_id.is_some_and(|p| {
+                passes_on[p.0] || (touched[p.0] && leans.get(id.0).copied().unwrap_or(true))
+            });
+            if !(asked || reached || everything) {
+                continue;
+            }
+            let before = Rc::clone(&styles[id.0]);
             let parent =
                 parent_id.map_or_else(|| Rc::clone(&root_parent), |p| Rc::clone(&styles[p.0]));
             let mut variables = parent_id.map_or_else(
@@ -622,6 +867,13 @@ impl StyleEngine {
             self.animate(&mut style, &parent, &initial, &lookup, root_font_size);
             if is_root {
                 root_font_size = style.font_size;
+                // The root's overflow is the viewport's: the page scrolls, and the root's own
+                // box, however small, clips nothing.
+                if style.overflow_x.clips() || style.overflow_y.clips() {
+                    style.viewport_overflow = Some((style.overflow_x, style.overflow_y));
+                    style.overflow_x = Overflow::Visible;
+                    style.overflow_y = Overflow::Visible;
+                }
             }
 
             // Flex and grid items, floats and positioned boxes are blockified.
@@ -657,6 +909,21 @@ impl StyleEngine {
             let patchable = id.0 < known && style.display != Display::ListItem;
             restyled.replace(&mut styles[id.0], style, patchable);
             let style = Rc::clone(&styles[id.0]);
+            leans[id.0] = matched.iter().any(|declaration| {
+                declaration.value.trim().eq_ignore_ascii_case("inherit")
+                    && !inherited_by_default(&declaration.name)
+            });
+            if !Rc::ptr_eq(&before, &style) {
+                touched[id.0] = true;
+                if is_root && before.font_size != style.font_size {
+                    // Lengths in `rem` everywhere follow the root's font size.
+                    everything = true;
+                }
+                passes_on[id.0] = id.0 >= known
+                    || !before.inherits_like(&style)
+                    || before.display != style.display;
+            }
+            passes_on[id.0] |= id.0 >= known;
             if element.attribute("placeholder").is_some()
                 && matches!(element.name.as_str(), "input" | "textarea")
             {
@@ -687,6 +954,80 @@ impl StyleEngine {
             } else if placeholders.remove(&id).is_some() {
                 restyled.layout = true;
             }
+            // Boxes made before and after what is in the element, for elements that hold
+            // things. Pictures, fields and drawings hold nothing of the kind.
+            let holds = style.display != Display::None
+                && !matches!(
+                    element.name.as_str(),
+                    "img"
+                        | "input"
+                        | "select"
+                        | "textarea"
+                        | "video"
+                        | "audio"
+                        | "iframe"
+                        | "canvas"
+                        | "embed"
+                        | "object"
+                        | "br"
+                        | "wbr"
+                        | "svg"
+                )
+                && !in_drawing(doc, id);
+            for after in [false, true] {
+                let pseudo = if after {
+                    PseudoElement::After
+                } else {
+                    PseudoElement::Before
+                };
+                let made = (holds
+                    && generates
+                    && self
+                        .indexes
+                        .iter()
+                        .any(|index| index.generating.may_match(element)))
+                .then(|| self.matched(doc, id, element, Some(pseudo), styles, containers))
+                .filter(|matched| !matched.is_empty())
+                .and_then(|matched| {
+                    let mut pseudo_variables = Rc::clone(&variables);
+                    let mut pseudo_local = local.clone();
+                    self.collect_variables(
+                        &matched,
+                        &mut pseudo_variables,
+                        &mut pseudo_local,
+                        Some(&variables),
+                    );
+                    let lookup = Lookup {
+                        engine: self,
+                        inherited: &pseudo_variables,
+                        local: &pseudo_local,
+                    };
+                    let made =
+                        self.apply(&matched, &style, &initial, &lookup, root_font_size, false);
+                    (made.content.is_some() && made.display != Display::None).then_some(made)
+                });
+                match made {
+                    Some(made) => {
+                        let slot = generated.entry((id, after)).or_insert_with(|| {
+                            restyled.layout = true;
+                            Rc::clone(&style)
+                        });
+                        restyled.replace(slot, made, true);
+                    }
+                    None => {
+                        if generated.remove(&(id, after)).is_some() {
+                            restyled.layout = true;
+                        }
+                    }
+                }
+            }
+            // Custom properties reach the children when the element's own changed, or what it
+            // was given did.
+            let declares = local_hash(&local);
+            let given = parent_id.is_some_and(|p| new_variables[p.0]);
+            new_variables[id.0] = given || locals.get(id.0) != Some(&declares);
+            passes_on[id.0] |= new_variables[id.0];
+            locals[id.0] = declares;
             inherited_variables[id.0] = variables;
         }
         restyled
@@ -1191,7 +1532,10 @@ fn substitute(
         None => substitute(fallback?, depth + 1, lookup)?,
     };
     let rest = substitute(&after[close + 1..], depth, lookup)?;
-    Some(format!("{}{replacement}{rest}", &value[..start]))
+    // What a variable holds is put in as tokens of its own, which never run together with
+    // what is next to them: `var(--a)var(--b)` with `none` and `rgb(…)` is two values, not
+    // `nonergb(…)`. Spaces around it say the same in text.
+    Some(format!("{} {replacement} {rest}", &value[..start]))
 }
 
 /// Styles carried by presentational attributes, as declarations of the lowest author priority.
@@ -1363,4 +1707,25 @@ pub fn is_svg_element(name: &str) -> bool {
             | "mask"
             | "symbol"
     )
+}
+
+/// Whether a property, longhand or shorthand, takes its parent's value where nothing is
+/// declared for it.
+fn inherited_by_default(name: &str) -> bool {
+    name.starts_with("--")
+        || ComputedStyle::is_inherited(name)
+        || matches!(
+            name,
+            "font" | "font-variant" | "font-synthesis" | "list-style" | "text-emphasis"
+        )
+}
+
+/// A digest of a set of custom properties, the same whatever order they are in.
+fn local_hash(local: &Variables) -> u64 {
+    use std::hash::{Hash, Hasher};
+    local.iter().fold(local.len() as u64, |sum, (name, value)| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (name, value).hash(&mut hasher);
+        sum ^ hasher.finish()
+    })
 }

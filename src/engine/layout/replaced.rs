@@ -134,6 +134,11 @@ impl Layout<'_> {
                 )
             }
             "iframe" => (Some(300.0), Some(150.0), None),
+            // Its frames' size, or its poster's, or the size every browser gives it until then.
+            "video" => match self.image_sizes.get(&node) {
+                Some(&natural) => natural,
+                None => (Some(300.0), Some(150.0), Some(2.0)),
+            },
             _ => (None, None, None),
         }
     }
@@ -353,7 +358,7 @@ impl Layout<'_> {
     ) -> Lu {
         let style = Rc::clone(&frag.style);
         match self.tag(node) {
-            "svg" | "img" | "canvas" | "iframe" => {
+            "svg" | "img" | "video" | "canvas" | "iframe" => {
                 frag.content = if self.tag(node) == "svg" {
                     Content::Svg
                 } else {

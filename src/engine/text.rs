@@ -49,8 +49,36 @@ impl Default for Overrides {
 /// The fonts that have arrived, by address. Ones that failed are `None`.
 pub type FontFiles = HashMap<String, Option<FontFile>>;
 
-/// Reads a font file of any kind that pages use.
+/// Reads a font file of any kind that pages use. The files read last are remembered, since
+/// the browser's own pages and a site's pages ask for the same ones over and over, and taking
+/// a compressed font apart is slow.
 pub fn read_font(data: &[u8]) -> Option<FontFile> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, PoisonError};
+    const KEPT: usize = 48;
+    /// A file by its length and a hash of it, and what it read as.
+    type Read = ((usize, u64), Option<FontFile>);
+    static READ: Mutex<Vec<Read>> = Mutex::new(Vec::new());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    let key = (data.len(), hasher.finish());
+    let known = |read: &Vec<Read>| {
+        let found = read.iter().find(|(own, _)| *own == key);
+        found.map(|(_, file)| file.clone())
+    };
+    if let Some(file) = known(&READ.lock().unwrap_or_else(PoisonError::into_inner)) {
+        return file;
+    }
+    let file = read_font_anew(data);
+    let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
+    if read.len() == KEPT {
+        read.remove(0);
+    }
+    read.push((key, file.clone()));
+    file
+}
+
+fn read_font_anew(data: &[u8]) -> Option<FontFile> {
     if woff2::is_woff2(data) {
         FontFile::parse(woff2::decode(data)?, 0)
     } else if woff::is_woff(data) {
