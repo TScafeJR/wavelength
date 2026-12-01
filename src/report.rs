@@ -60,12 +60,14 @@ pub fn run(pages: &[PathBuf], out_dir: &Path, viewport: Viewport) -> Result<Vec<
         }
         let reference = Image::load(&reference_path)?;
 
-        let html = fs::read_to_string(page_path)?;
         let reference_viewport = Viewport {
             width: reference.width(),
             height: reference.height(),
         };
-        let render = Page::load(&html, reference_viewport).render();
+        // Loaded from where it is, so that its stylesheets, fonts and pictures come too, as
+        // they do for Chrome.
+        let address = crate::url::from_input(&fs::canonicalize(page_path)?.to_string_lossy());
+        let render = Page::fetch(&address, reference_viewport)?.render();
         render.save(&out_dir.join(format!("{name}.engine.png")))?;
 
         let diff = diff::compare(&render, &reference);

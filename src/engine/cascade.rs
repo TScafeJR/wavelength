@@ -131,6 +131,41 @@ struct RuleIndex {
     host: Vec<(usize, usize)>,
     slotted: Vec<(usize, usize)>,
     parts: Vec<(usize, usize)>,
+    /// What the elements `::before` and `::after` rules are about carry.
+    generating: Keys,
+}
+
+/// The ids, classes and names that some rules' elements carry, or any element at all.
+#[derive(Debug, Clone, Default)]
+struct Keys {
+    any: bool,
+    ids: HashSet<String>,
+    classes: HashSet<String>,
+    tags: HashSet<String>,
+}
+
+impl Keys {
+    fn add(&mut self, selector: &css::Selector) {
+        match selector.subject_keys() {
+            (Some(id), _, _) => drop(self.ids.insert(id.to_owned())),
+            (None, Some(class), _) => drop(self.classes.insert(class.to_owned())),
+            (None, None, Some(tag)) => drop(self.tags.insert(tag.to_owned())),
+            (None, None, None) => self.any = true,
+        }
+    }
+
+    fn may_match(&self, element: &Element) -> bool {
+        self.any
+            || element
+                .attribute("id")
+                .is_some_and(|id| self.ids.contains(id))
+            || element.classes().any(|class| self.classes.contains(class))
+            || self.tags.contains(&element.name)
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.any && self.ids.is_empty() && self.classes.is_empty() && self.tags.is_empty()
+    }
 }
 
 impl RuleIndex {
@@ -149,6 +184,12 @@ impl RuleIndex {
                 if let Some(list) = across {
                     list.push(entry);
                     continue;
+                }
+                if matches!(
+                    selector.pseudo_element(),
+                    Some(PseudoElement::Before | PseudoElement::After)
+                ) {
+                    index.generating.add(selector);
                 }
                 match selector.subject_keys() {
                     (Some(id), _, _) => index.by_id.entry(id.to_owned()).or_default().push(entry),
@@ -195,6 +236,9 @@ pub struct StyleTree {
     pub styles: Vec<Rc<ComputedStyle>>,
     /// The `::placeholder` style of form fields that have a placeholder.
     pub placeholders: HashMap<NodeId, Rc<ComputedStyle>>,
+    /// The `::before` and `::after` styles of elements that have boxes made for them, by the
+    /// element and whether it is the one after.
+    pub generated: HashMap<(NodeId, bool), Rc<ComputedStyle>>,
     /// The custom properties each node passes on to its children.
     variables: Vec<Rc<Variables>>,
     /// How many nodes each one is inside.
@@ -242,6 +286,8 @@ pub struct StyleEngine {
     stateful: Vec<(State, css::Selector)>,
     /// Whether selectors ask what is inside or behind an element, with `:has()`.
     looks_ahead: bool,
+    /// Whether any selector asks about elements' `style` attributes.
+    reads_style: bool,
     /// The addresses of imported stylesheets that have not arrived.
     missing: Vec<String>,
     /// The styles of each shadow root.
@@ -254,6 +300,19 @@ struct Scope {
     text: String,
     sheet: Stylesheet,
     index: RuleIndex,
+}
+
+/// Whether an element is part of a drawing, where nothing is put before or after elements.
+fn in_drawing(doc: &Document, id: NodeId) -> bool {
+    let mut above = doc.flat_parent(id);
+    while let Some(parent) = above {
+        match doc.element(parent).map(|element| element.name.as_str()) {
+            Some("svg" | "math") => return true,
+            Some("foreignobject") => return false,
+            _ => above = doc.flat_parent(parent),
+        }
+    }
+    false
 }
 
 /// Adds what has to be looked at when siblings change because of a stylesheet's selectors.
@@ -282,6 +341,12 @@ fn add_stateful(stateful: &mut Vec<(State, css::Selector)>, sheet: &Stylesheet) 
             }
         }
     }
+}
+
+/// Whether a stylesheet's selectors ask about elements' `style` attributes.
+fn reads_style(sheet: &Stylesheet) -> bool {
+    let mut selectors = sheet.rules.iter().flat_map(|rule| &rule.selectors);
+    selectors.any(|selector| selector.reads_attribute("style"))
 }
 
 /// Whether a stylesheet's selectors ask what is inside or behind an element.
@@ -378,6 +443,7 @@ impl StyleEngine {
         add_unstable(&mut unstable, &user_agent);
         add_unstable(&mut unstable, &author);
         let looks_ahead = looks_ahead(&author);
+        let reads_style = reads_style(&user_agent) || reads_style(&author);
         let mut stateful = Vec::new();
         add_stateful(&mut stateful, &user_agent);
         add_stateful(&mut stateful, &author);
@@ -389,6 +455,7 @@ impl StyleEngine {
             unstable,
             stateful,
             looks_ahead,
+            reads_style,
             missing,
             scopes: HashMap::new(),
         };
@@ -422,6 +489,7 @@ impl StyleEngine {
                 add_unstable(&mut self.unstable, &scope.sheet);
                 add_stateful(&mut self.stateful, &scope.sheet);
                 self.looks_ahead |= looks_ahead(&scope.sheet);
+                self.reads_style |= reads_style(&scope.sheet);
             }
             self.scopes.insert(root, scope);
         }
@@ -431,7 +499,14 @@ impl StyleEngine {
     /// The nodes whose styles, and whose descendants' styles, may no longer hold.
     pub fn affected(&self, doc: &Document, changes: &Changes) -> Vec<NodeId> {
         // What an element has in it can decide about it and everything around.
-        if self.looks_ahead && !changes.is_empty() {
+        // Unless all that changed is what elements declare in their own `style` attributes,
+        // which no selector sees.
+        let declared_only = !changes.seen
+            && !self.reads_style
+            && !changes.stylesheets
+            && changes.regrouped.is_empty()
+            && changes.scopes.is_empty();
+        if self.looks_ahead && !changes.is_empty() && !declared_only {
             return vec![doc.root()];
         }
         let mut affected = changes.restyle.clone();
@@ -547,9 +622,14 @@ impl StyleEngine {
         let StyleTree {
             styles,
             placeholders,
+            generated,
             variables: inherited_variables,
             depths,
         } = tree;
+        let generates = self
+            .indexes
+            .iter()
+            .any(|index| !index.generating.is_empty());
         depths.resize(doc.len(), 0);
         let known = styles.len();
         styles.resize_with(doc.len(), || Rc::clone(&root_parent));
@@ -686,6 +766,73 @@ impl StyleEngine {
                 restyled.replace(slot, pseudo, id.0 < known);
             } else if placeholders.remove(&id).is_some() {
                 restyled.layout = true;
+            }
+            // Boxes made before and after what is in the element, for elements that hold
+            // things. Pictures, fields and drawings hold nothing of the kind.
+            let holds = style.display != Display::None
+                && !matches!(
+                    element.name.as_str(),
+                    "img"
+                        | "input"
+                        | "select"
+                        | "textarea"
+                        | "video"
+                        | "audio"
+                        | "iframe"
+                        | "canvas"
+                        | "embed"
+                        | "object"
+                        | "br"
+                        | "wbr"
+                        | "svg"
+                )
+                && !in_drawing(doc, id);
+            for after in [false, true] {
+                let pseudo = if after {
+                    PseudoElement::After
+                } else {
+                    PseudoElement::Before
+                };
+                let made = (holds
+                    && generates
+                    && self
+                        .indexes
+                        .iter()
+                        .any(|index| index.generating.may_match(element)))
+                .then(|| self.matched(doc, id, element, Some(pseudo), styles, containers))
+                .filter(|matched| !matched.is_empty())
+                .and_then(|matched| {
+                    let mut pseudo_variables = Rc::clone(&variables);
+                    let mut pseudo_local = local.clone();
+                    self.collect_variables(
+                        &matched,
+                        &mut pseudo_variables,
+                        &mut pseudo_local,
+                        Some(&variables),
+                    );
+                    let lookup = Lookup {
+                        engine: self,
+                        inherited: &pseudo_variables,
+                        local: &pseudo_local,
+                    };
+                    let made =
+                        self.apply(&matched, &style, &initial, &lookup, root_font_size, false);
+                    (made.content.is_some() && made.display != Display::None).then_some(made)
+                });
+                match made {
+                    Some(made) => {
+                        let slot = generated.entry((id, after)).or_insert_with(|| {
+                            restyled.layout = true;
+                            Rc::clone(&style)
+                        });
+                        restyled.replace(slot, made, true);
+                    }
+                    None => {
+                        if generated.remove(&(id, after)).is_some() {
+                            restyled.layout = true;
+                        }
+                    }
+                }
             }
             inherited_variables[id.0] = variables;
         }
@@ -1191,7 +1338,10 @@ fn substitute(
         None => substitute(fallback?, depth + 1, lookup)?,
     };
     let rest = substitute(&after[close + 1..], depth, lookup)?;
-    Some(format!("{}{replacement}{rest}", &value[..start]))
+    // What a variable holds is put in as tokens of its own, which never run together with
+    // what is next to them: `var(--a)var(--b)` with `none` and `rgb(…)` is two values, not
+    // `nonergb(…)`. Spaces around it say the same in text.
+    Some(format!("{} {replacement} {rest}", &value[..start]))
 }
 
 /// Styles carried by presentational attributes, as declarations of the lowest author priority.

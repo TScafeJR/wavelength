@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Blend modes</title>
+<style>
+  body { margin: 0; background: #f4f1ea; }
+  .grid { display: grid; grid-template-columns: repeat(4, 180px); gap: 20px; padding: 20px; }
+  .cell { position: relative; height: 120px; isolation: isolate; background: #ffffff; }
+  /* Stripes of colour under each element, for it to mix with. */
+  .under { position: absolute; inset: 0; background: linear-gradient(90deg, #035d44 0 25%, #e9c46a 25% 50%, #3bd3fd 50% 75%, #1d2026 75%); }
+  /* Not #c2410c: burning #3bd3fd with it gives exactly 212.5 for blue, a tie Chrome's renderer
+     rounds down through an approximate division and this engine rounds up. */
+  .top { position: absolute; left: 20px; top: 20px; width: 140px; height: 50px; background: #c2410d; }
+  .half { position: absolute; left: 20px; top: 70px; width: 140px; height: 30px; background: rgba(120, 80, 220, 0.6); }
+</style>
+</head>
+<body>
+  <div class="grid"><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:normal"></div><div class="half" style="mix-blend-mode:normal"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:multiply"></div><div class="half" style="mix-blend-mode:multiply"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:screen"></div><div class="half" style="mix-blend-mode:screen"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:overlay"></div><div class="half" style="mix-blend-mode:overlay"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:darken"></div><div class="half" style="mix-blend-mode:darken"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:lighten"></div><div class="half" style="mix-blend-mode:lighten"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:color-dodge"></div><div class="half" style="mix-blend-mode:color-dodge"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:color-burn"></div><div class="half" style="mix-blend-mode:color-burn"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:hard-light"></div><div class="half" style="mix-blend-mode:hard-light"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:soft-light"></div><div class="half" style="mix-blend-mode:soft-light"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:difference"></div><div class="half" style="mix-blend-mode:difference"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:exclusion"></div><div class="half" style="mix-blend-mode:exclusion"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:hue"></div><div class="half" style="mix-blend-mode:hue"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:saturation"></div><div class="half" style="mix-blend-mode:saturation"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:color"></div><div class="half" style="mix-blend-mode:color"></div></div><div class="cell"><div class="under"></div><div class="top" style="mix-blend-mode:luminosity"></div><div class="half" style="mix-blend-mode:luminosity"></div></div></div>
+</body>
+</html>

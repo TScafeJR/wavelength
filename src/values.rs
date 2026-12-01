@@ -75,9 +75,11 @@ fn tokenize_until(chars: &[char], position: &mut usize, close: Option<char>) -> 
                     break;
                 }
                 if inner == '\\' {
-                    if let Some(&escaped) = chars.get(*position) {
-                        text.push(escaped);
-                        *position += 1;
+                    // A backslash before a line break carries the string on to the next line.
+                    match chars.get(*position) {
+                        Some('\n') => *position += 1,
+                        Some(_) => text.extend(escape(chars, position)),
+                        None => {}
                     }
                 } else {
                     text.push(inner);
@@ -129,14 +131,43 @@ fn tokenize_until(chars: &[char], position: &mut usize, close: Option<char>) -> 
     tokens
 }
 
+/// The character an escape stands for, from just after its backslash: up to six hex digits and
+/// one space after them, or the next character as it is.
+fn escape(chars: &[char], position: &mut usize) -> Option<char> {
+    let first = *chars.get(*position)?;
+    if !first.is_ascii_hexdigit() {
+        *position += 1;
+        return Some(first);
+    }
+    let mut code = 0u32;
+    let mut digits = 0;
+    while digits < 6
+        && let Some(digit) = chars.get(*position).and_then(|c| c.to_digit(16))
+    {
+        code = code * 16 + digit;
+        *position += 1;
+        digits += 1;
+    }
+    if chars
+        .get(*position)
+        .is_some_and(|c| matches!(c, ' ' | '\t' | '\n'))
+    {
+        *position += 1;
+    }
+    // Nothing, half of a pair or more than there are stands for the replacement character.
+    Some(
+        char::from_u32(code)
+            .filter(|_| code != 0)
+            .unwrap_or('\u{fffd}'),
+    )
+}
+
 fn name(chars: &[char], position: &mut usize) -> String {
     let mut text = String::new();
     while let Some(&c) = chars.get(*position) {
         if c == '\\' {
-            if let Some(&escaped) = chars.get(*position + 1) {
-                text.push(escaped);
-            }
-            *position += 2;
+            *position += 1;
+            text.extend(escape(chars, position));
         } else if is_name(c) {
             text.push(c);
             *position += 1;
@@ -1065,5 +1096,30 @@ mod tests {
             Some(CssColor::Current(0.5))
         );
         assert_eq!(color("nonsense"), None);
+    }
+
+    #[test]
+    fn escapes_stand_for_the_characters_they_name() {
+        let strings = |css: &str| -> Vec<String> {
+            tokenize(css)
+                .into_iter()
+                .filter_map(|token| match token {
+                    Token::Str(text) | Token::Ident(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            strings(r#""\e30c" "\e06c x" "a\"b" "\0" "\110000" "\41 B""#),
+            [
+                "\u{e30c}",
+                "\u{e06c}x",
+                "a\"b",
+                "\u{fffd}",
+                "\u{fffd}",
+                "AB"
+            ]
+        );
+        assert_eq!(strings(r"\31 0px foo\.bar"), ["10px", "foo.bar"]);
     }
 }

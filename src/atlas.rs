@@ -63,6 +63,12 @@ const PRIVATE_WORDS: &[&str] = &[
     "lastpass",
 ];
 
+/// Whether a host is one where people bank, see doctors or read mail, by the words in its name.
+pub(crate) fn is_sensitive(host: &str) -> bool {
+    host.split(['.', '-'])
+        .any(|word| PRIVATE_WORDS.contains(&word))
+}
+
 /// Where the browser keeps the address of Atlas and the sites that are not sent.
 fn folder() -> Option<PathBuf> {
     crate::disk::folder()
@@ -590,8 +596,7 @@ impl Atlas {
         };
         let web = url.starts_with("https://") || url.starts_with("http://");
         let own = self.base.as_deref().and_then(crate::policy::host) == Some(host.clone());
-        let words = host.split(['.', '-']).collect::<Vec<_>>();
-        let private = words.iter().any(|word| PRIVATE_WORDS.contains(word));
+        let private = is_sensitive(&host);
         let site = crate::cookies::site(&host).to_owned();
         web && !own && !private && !crate::policy::is_private(url) && !self.excluded.contains(&site)
     }

@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 use crate::bookmarks::Bookmark;
 use crate::pdf::Why;
 use crate::session::{Visit, escape};
-use crate::settings::{Search, Settings, Theme};
+use crate::settings::{Search, Settings, Step, Theme};
 use crate::url::{encode_form, percent_decode};
 
 /// Where the interface's typeface is found. It is part of the program, not fetched.
@@ -103,6 +103,7 @@ p { margin: 0; color: var(--muted); }
 .reason { margin-top: 16px; padding: 10px 14px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
 .part { margin-top: 32px; }
 .part h2 { margin-bottom: 4px; }
+.part > .where { white-space: normal; margin-bottom: 12px; font-size: 13px; line-height: 18px; }
 .set { display: flex; align-items: center; gap: 24px; min-height: 56px; padding: 10px 0; border-top: 1px solid var(--rule); }
 .set:first-of-type { border-top: 0; }
 .set .title, .set .where { white-space: normal; }
@@ -117,6 +118,7 @@ p { margin: 0; color: var(--muted); }
 .field .edit:focus { border-color: var(--accent); }
 .more { flex: none; padding: 5px 12px; border: 1px solid var(--control); border-radius: 6px; font-size: 13px; font-weight: 500; }
 .more:hover { background: var(--raised); }
+.keys.vim { max-width: 420px; margin-top: 8px; }
 .refused { margin-top: 20px; padding: 10px 14px; border-radius: 8px; background: var(--raised); color: var(--w4); }
 @media (max-width: 820px) {
   main { padding: 32px 20px 48px; }
@@ -249,6 +251,8 @@ const KEYS: &[(&str, &str)] = &[
     ("Keep this page", "Cmd D"),
     ("Bookmarks bar", "Cmd Shift B"),
     ("History", "Cmd Y"),
+    ("Find in page", "Cmd F"),
+    ("Reopen a closed tab", "Cmd Shift T"),
     ("Settings", "Cmd ,"),
     ("Link in a new tab", "Cmd click"),
 ];
@@ -632,6 +636,30 @@ pub fn settings(chosen: &Settings, told: Told, dark: bool) -> String {
             &switch("scripts", !chosen.no_scripts),
         ));
     }
+    let steps = Step::ALL.map(|(step, kept, label)| (kept, label, step == chosen.scroll));
+    browsing.push(setting(
+        "Scroll step",
+        "How far the arrow keys move a page, and j and k with Vim keys.",
+        &choices("scroll", &steps),
+    ));
+    let help: String = crate::vim::HELP
+        .iter()
+        .map(|(keys, what)| format!("<div class=key><span>{what}</span>{keys}</div>"))
+        .collect();
+    let experimental = [
+        "<p class=where>Still being tried out. These may change or go away.</p>".to_owned(),
+        setting(
+            "Vim keys",
+            "Letters move through pages and tabs while nothing is being typed.",
+            &switch("vim", chosen.vim),
+        ),
+        setting(
+            "Link letters",
+            "The letters f puts over links, kept with Enter. Left empty, the usual ones.",
+            &field("hints", &chosen.hints, crate::vim::LETTERS),
+        ),
+        format!("<div class='keys vim'>{help}</div>"),
+    ];
     let private = [
         setting(
             "Remember history",
@@ -668,11 +696,12 @@ pub fn settings(chosen: &Settings, told: Told, dark: bool) -> String {
         "Settings",
         dark,
         &format!(
-            "<h1>Settings</h1><p>Changes are kept as they are made, for this window and the next.</p>{refused}{}{}{}{}{note}",
+            "<h1>Settings</h1><p>Changes are kept as they are made, for this window and the next.</p>{refused}{}{}{}{}{}{note}",
             part("Appearance", &look),
             part("Browsing", &browsing),
             part("Privacy", &private),
             part("Downloads", &saved),
+            part("Experimental", &experimental),
         ),
     )
 }
@@ -907,6 +936,13 @@ mod tests {
         // A build without scripts does not offer to turn them off.
         let html = settings(&chosen, Told::default(), true);
         assert!(!html.contains("JavaScript"));
+        assert!(html.contains("<a class=on href='wavelength://settings/set?vim=off'>"));
+        assert!(html.contains("<a class=on href='wavelength://settings/set?scroll=medium'>"));
+        assert!(html.contains("Follow a link, in a new tab"));
+        // Vim keys are still being tried out; how far a page scrolls is not.
+        let (before, tried) = html.split_once("<h2>Experimental</h2>").unwrap_or_default();
+        assert!(tried.contains("set?vim=off") && !before.contains("set?vim="));
+        assert!(before.contains("set?scroll=medium") && !tried.contains("set?scroll="));
     }
 
     #[test]

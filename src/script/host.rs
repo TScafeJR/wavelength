@@ -1278,13 +1278,19 @@ pub const OPERATIONS: &[(&str, Operation)] = &[
         })
     }),
     ("style", |h, a| {
-        h.page.borrow_mut().update();
+        // Only the width and the height need the page laid out; the rest are styles, which
+        // scripts read often while changing the page.
+        let sized = matches!(a.text(1), "width" | "height");
+        match sized {
+            true => h.page.borrow_mut().update(),
+            false => h.page.borrow_mut().update_styles(),
+        }
         on_node(h, a, |page, node| {
             if !page.document().is_connected(node) {
                 return None;
             }
-            let bounds = page.bounds(node).map(|r| (r.width, r.height));
-            computed(page.style(node), a.text(1), bounds).map(Value::Text)
+            let bounds = sized.then(|| page.bounds(node).map(|r| (r.width, r.height)));
+            computed(page.style(node), a.text(1), bounds.flatten()).map(Value::Text)
         })
     }),
     ("viewport", |h, _| {

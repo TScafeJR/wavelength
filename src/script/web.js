@@ -7,6 +7,8 @@
   const define = (target, name, value) =>
     Object.defineProperty(target, name, { value, writable: true, configurable: true, enumerable: false });
   const expose = (values) => { for (const name of Object.keys(values)) define(global, name, values[name]); };
+  // SVG's names with capitals, as HTML parsers give them back.
+  const SVG_CASE = Object.fromEntries('altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient radialGradient textPath'.split(' ').map((name) => [name.toLowerCase(), name]));
   const HTML_NS = 'http://www.w3.org/1999/xhtml';
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -600,14 +602,14 @@
   const prop = (element) => { let p = properties.get(element); if (!p) properties.set(element, p = {}); return p; };
   class Attr { constructor(owner, name) { this.ownerElement = owner; this.name = this.nodeName = this.localName = name; this.specified = true; this.namespaceURI = null; } get value() { return this.ownerElement.getAttribute(this.name); } set value(v) { this.ownerElement.setAttribute(this.name, v); } get nodeValue() { return this.value; } }
   class Element extends Node {
-    get localName() { return native.name(this[ID]); }
+    get localName() { const name = native.name(this[ID]); return SVG_CASE[name] && this.namespaceURI === SVG_NS ? SVG_CASE[name] : name; }
     get tagName() { const n = this.localName; return this.namespaceURI === HTML_NS ? n.toUpperCase() : n; }
     get nodeName() { return this.tagName; }
     get prefix() { return null; }
     get namespaceURI() {
       const known = namespaces.get(this); if (known) return known;
       let ns = HTML_NS;
-      for (let n = this; n && n.nodeType === 1; n = n.parentNode) { const name = n.localName; if (name === 'svg') { ns = SVG_NS; break; } if (name === 'foreignobject' && n !== this) break; }
+      for (let n = this; n && n.nodeType === 1; n = n.parentNode) { const name = native.name(n[ID]); if (name === 'svg') { ns = SVG_NS; break; } if (name === 'foreignobject' && n !== this) break; }
       return ns;
     }
     get id() { return this.getAttribute('id') || ''; } set id(v) { this.setAttribute('id', v); }

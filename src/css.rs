@@ -1105,7 +1105,29 @@ impl<'a> SelectorParser<'a> {
         while let Some(character) = self.peek() {
             if character == '\\' {
                 self.bump();
-                name.push(self.peek()?);
+                let first = self.peek()?;
+                if first.is_ascii_hexdigit() {
+                    // Up to six hex digits name a character, and one space may end them.
+                    let mut code = 0u32;
+                    let mut digits = 0;
+                    while digits < 6
+                        && let Some(digit) = self.peek().and_then(|c| c.to_digit(16))
+                    {
+                        code = code * 16 + digit;
+                        self.bump();
+                        digits += 1;
+                    }
+                    if self.peek().is_some_and(|c| matches!(c, ' ' | '\t' | '\n')) {
+                        self.bump();
+                    }
+                    name.push(
+                        char::from_u32(code)
+                            .filter(|_| code != 0)
+                            .unwrap_or('\u{fffd}'),
+                    );
+                    continue;
+                }
+                name.push(first);
             } else if is_identifier_character(character) {
                 name.push(character);
             } else {
@@ -1475,6 +1497,13 @@ impl Selector {
         self.compounds.iter().any(Compound::looks_ahead)
     }
 
+    /// Whether the selector asks about an attribute, anywhere in it.
+    pub fn reads_attribute(&self, name: &str) -> bool {
+        self.compounds
+            .iter()
+            .any(|compound| compound.reads_attribute(name))
+    }
+
     /// The elements whose hovering, pressing or focus the selector asks about, with which.
     pub fn stateful_parts(&self) -> Vec<(State, Self)> {
         let mut parts = Vec::new();
@@ -1680,6 +1709,19 @@ impl Compound {
                 _ => {}
             }
         }
+    }
+
+    fn reads_attribute(&self, name: &str) -> bool {
+        let named = |test: &AttributeTest| test.name.eq_ignore_ascii_case(name);
+        self.attributes.iter().any(named)
+            || self.pseudos.iter().any(|pseudo| match pseudo {
+                Pseudo::Has(list) => list.iter().any(|(_, s)| s.reads_attribute(name)),
+                Pseudo::Is(list, _)
+                | Pseudo::Not(list)
+                | Pseudo::HostContext(list)
+                | Pseudo::Host(Some(list)) => list.iter().any(|s| s.reads_attribute(name)),
+                _ => false,
+            })
     }
 
     fn looks_ahead(&self) -> bool {
@@ -2096,6 +2138,10 @@ mod tests {
         let matches = matcher("<div id='d' class='md:flex w-1/2'></div>");
         assert!(matches(".md\\:flex", "d"));
         assert!(matches(".w-1\\/2", "d"));
+        // Characters by their number, as `.\31 0` is the class `10`.
+        let matches = matcher("<div id='d' class='10 é'></div>");
+        assert!(matches(".\\31 0", "d"));
+        assert!(matches(".\\e9", "d"));
     }
 
     #[test]

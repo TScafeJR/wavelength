@@ -38,6 +38,42 @@ Cmd+T opens a tab, Cmd+W closes the current one, Cmd+1 to Cmd+9 and Ctrl+Tab swi
 
 Loading is synchronous, so the window does not respond while a page is being fetched, though a page's images and stylesheets are fetched in parallel. Requests send a generic user agent. Cookies and storage are kept in memory until the window closes, and only a page's own site gets its cookies. Forms can be sent with GET and POST. Many sites, Google among them, answer an unknown browser with a simpler page, which is the version the engine can draw. Pages that need JavaScript work only in a build with the `js` feature.
 
+### Agents
+
+`wavelength mcp` lets an agent use the browser. It speaks the [Model Context Protocol](https://modelcontextprotocol.io) on standard input and output, so any agent that can start an MCP server can use it: Claude Code, Codex, Gemini CLI, Cursor, or one you write yourself. Each agent that starts it gets tabs of its own. Nobody sees those tabs, and they're signed in wherever the browser window is, because both read and write the same file of cookies and site storage.
+
+An agent sees a page as the text a person would see on it, in reading order:
+
+```text
+# Rust (programming language)
+- [link e388: (Top)]
+- [link e397: History]
+[textbox e193: Search Wikipedia = ""] [button e201: Search]
+```
+
+Anything that can be pressed or typed in is shown in brackets with a reference like `e193`. The agent passes that reference back to `click`, `type` or `choose`. Text that's hidden from people is never given to the agent. That covers text set to `display: none`, invisible, transparent, tiny, clipped to a sliver or moved off the page, which is where pages hide instructions meant only for agents. Password fields show `••••`.
+
+The tools:
+
+- **Opening and moving:** `open` (an address, or words to search for), `back`, `forward`, `scroll` and `wait`.
+- **Reading:** `read` (in parts for long pages), `find` and `screenshot`.
+- **Acting:** `click`, `type`, `choose` and `press`.
+- **Tabs:** `tabs` and `close`.
+
+Tools that can send something are marked as destructive in the protocol, so clients that ask before acting will ask. Pages the agent visits stay out of your history. Sites for banking, health and mail are refused unless you start it with `--allow-sensitive`. Pass `--no-js` to keep pages from running scripts.
+
+To connect an agent, point it at the binary. In Claude Code, for example:
+
+```bash
+claude mcp add wavelength -- /Applications/Wavelength.app/Contents/MacOS/wavelength mcp
+```
+
+In clients configured with JSON, such as Cursor, Claude Desktop and Gemini CLI:
+
+```json
+{ "mcpServers": { "wavelength": { "command": "/Applications/Wavelength.app/Contents/MacOS/wavelength", "args": ["mcp"] } } }
+```
+
 ### The parity report
 
 `compare` renders each page with the engine and with headless Chrome, then writes both images, a diff overlay and an `index.html` that shows the three side by side with the number of differing pixels. Pass `--max-diff 0` to make the command fail when any page is not an exact match, which is how the test suite uses it. If Chrome is installed somewhere unusual, set `WAVELENGTH_CHROME` to the path of its binary. When no browser is found, `compare` reuses the reference screenshots left in the output directory by an earlier run.

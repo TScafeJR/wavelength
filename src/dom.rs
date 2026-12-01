@@ -109,6 +109,9 @@ pub struct Changes {
     pub stylesheets: bool,
     /// Shadow roots whose stylesheets have to be read again.
     pub scopes: Vec<NodeId>,
+    /// Whether anything selectors can see changed. Changing an element's `style` attribute
+    /// changes only what it declares itself, unless a selector asks about that attribute.
+    pub seen: bool,
 }
 
 impl Changes {
@@ -195,6 +198,11 @@ pub struct Document {
     /// The address of the page, and the stylesheets that others import.
     address: Option<String>,
     imports: crate::css::Imports,
+    /// The boxes made before and after what is in elements, for `::before` and `::after`: an
+    /// element of their own with their text in it, by the element and whether it is the one
+    /// after. They have the element as their parent but are not among its children, so that
+    /// nothing that walks the tree finds them.
+    generated: HashMap<(NodeId, bool), NodeId>,
 }
 
 impl Default for Document {
@@ -225,12 +233,82 @@ impl Document {
             sheets: HashMap::new(),
             address: None,
             imports: crate::css::Imports::new(),
+            generated: HashMap::new(),
         }
     }
 
     /// The document root.
     pub fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// The element made before, or after, what is in an element, if it has one.
+    pub fn generated(&self, owner: NodeId, after: bool) -> Option<NodeId> {
+        self.generated.get(&(owner, after)).copied()
+    }
+
+    /// The elements that have boxes made before or after what is in them.
+    pub fn generating(&self) -> Vec<(NodeId, bool)> {
+        self.generated.keys().copied().collect()
+    }
+
+    /// Makes the box before or after what is in an element hold `text`, or takes it away.
+    /// Returns the element made for it and the text in it.
+    pub fn set_generated(
+        &mut self,
+        owner: NodeId,
+        after: bool,
+        text: Option<&str>,
+    ) -> Option<(NodeId, NodeId)> {
+        let Some(text) = text else {
+            self.generated.remove(&(owner, after));
+            return None;
+        };
+        if let Some(&made) = self.generated.get(&(owner, after)) {
+            let inner = *self.nodes[made.0].children.first()?;
+            if let NodeData::Text(own) = &mut self.nodes[inner.0].data
+                && own != text
+            {
+                text.clone_into(own);
+            }
+            return Some((made, inner));
+        }
+        let (made, inner) = (NodeId(self.nodes.len()), NodeId(self.nodes.len() + 1));
+        let name = if after { "::after" } else { "::before" };
+        self.nodes.push(Node {
+            parent: Some(owner),
+            children: vec![inner],
+            data: NodeData::Element(Element {
+                name: name.to_owned(),
+                attributes: Vec::new(),
+            }),
+        });
+        self.nodes.push(Node {
+            parent: Some(made),
+            children: Vec::new(),
+            data: NodeData::Text(text.to_owned()),
+        });
+        self.generated.insert((owner, after), made);
+        Some((made, inner))
+    }
+
+    /// The node of the tree a node stands for: itself, or for a box made before or after what
+    /// is in an element, that element.
+    pub fn real(&self, id: NodeId) -> NodeId {
+        let mut id = id;
+        while let Some(parent) = self.node(id).parent {
+            let made = self
+                .element(id)
+                .is_some_and(|element| element.name.starts_with("::"))
+                || self
+                    .element(parent)
+                    .is_some_and(|element| element.name.starts_with("::"));
+            if !made {
+                break;
+            }
+            id = parent;
+        }
+        id
     }
 
     /// The number of nodes ever created, which is also one past the largest [`NodeId`].
@@ -1023,7 +1101,10 @@ impl Document {
                 self.note_restyle(parent);
             }
         }
-        self.note_restyle(id);
+        match name {
+            "style" => self.note_declared(id),
+            _ => self.note_restyle(id),
+        }
         if self.changes.followed.last() != Some(&id) {
             self.changes.followed.push(id);
         }
@@ -1140,6 +1221,12 @@ impl Document {
     }
 
     fn note_restyle(&mut self, id: NodeId) {
+        self.changes.seen = true;
+        self.note_declared(id);
+    }
+
+    /// Notes that what an element declares in its own `style` attribute changed.
+    fn note_declared(&mut self, id: NodeId) {
         if self.changes.restyle.last() != Some(&id) {
             self.changes.restyle.push(id);
         }

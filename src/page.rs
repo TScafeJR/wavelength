@@ -101,6 +101,9 @@ pub struct Page {
     fragments: Option<BoxFragment>,
     /// How far each box that scrolls by itself is scrolled down.
     scrolls: HashMap<NodeId, f32>,
+    /// Whether styles have changed in ways that move boxes, and the page has not been laid
+    /// out again since.
+    layout_pending: bool,
     revision: u64,
     canvases: HashMap<NodeId, Bitmap>,
     paint_cache: Rc<paint::Cache>,
@@ -130,7 +133,7 @@ impl Page {
     ) -> Self {
         let document = html::parse(html);
         let mut stylesheets = HashMap::new();
-        let mut images = HashMap::new();
+        let mut pictures = Vec::new();
         for (id, is_stylesheet, resource) in resource_references(&document, base_url, viewport) {
             let Some(bytes) = url::data(&resource).or_else(|| loader(&resource)) else {
                 continue;
@@ -138,10 +141,11 @@ impl Page {
             if is_stylesheet {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
                 stylesheets.insert(id, css::absolute_urls(&text, &resource));
-            } else if let Some(picture) = Media::decode(&bytes) {
-                images.insert(id, Rc::new(picture));
+            } else {
+                pictures.push((id, bytes));
             }
         }
+        let images = decode_all(pictures);
         let mut page = Self::build(
             document,
             Some(base_url.to_owned()),
@@ -311,9 +315,11 @@ impl Page {
     pub fn add_image(&mut self, node: NodeId, bytes: &[u8]) -> bool {
         match Media::decode(bytes) {
             Some(picture) => {
-                self.update();
+                self.update_styles();
                 self.images.insert(node, Rc::new(picture));
-                self.relayout();
+                // Pictures often arrive many at once, so the page is laid out again once, when
+                // it is next looked at.
+                self.layout_pending = true;
                 self.revision += 1;
                 true
             }
@@ -541,6 +547,7 @@ impl Page {
             flow: None,
             fragments: None,
             scrolls: HashMap::new(),
+            layout_pending: false,
             revision: 0,
             canvases: HashMap::new(),
             paint_cache: Rc::default(),
@@ -548,6 +555,16 @@ impl Page {
         page.read_faces();
         page.restyle_all();
         page
+    }
+
+    /// Reads the stylesheets again and computes every style, leaving layout for later. Query
+    /// containers keep the sizes they had until then.
+    fn restyle_later(&mut self) {
+        let size = (self.viewport.width as f32, self.viewport.height as f32);
+        self.engine = Rc::new(StyleEngine::new(&self.document, &self.stylesheets, size));
+        self.read_faces();
+        self.tree = self.engine.compute(&self.document, &self.containers);
+        self.layout_pending = true;
     }
 
     /// Reads the stylesheets again, then computes every style and lays the page out.
@@ -786,7 +803,7 @@ impl Page {
 
     /// Whether the document has changed since the last [`Page::update`].
     pub fn has_changes(&self) -> bool {
-        self.document.has_changes()
+        self.layout_pending || self.document.has_changes()
     }
 
     /// A number that goes up whenever the page may look different.
@@ -799,13 +816,31 @@ impl Page {
     ///
     /// Stylesheets that a new `link` element refers to are not loaded by this.
     pub fn update(&mut self) {
+        self.refresh(true);
+    }
+
+    /// Brings styles up to date with the document, and leaves laying the page out until
+    /// something asks where its boxes are. Scripts that read styles between changes then do
+    /// not lay the whole page out for each read.
+    pub fn update_styles(&mut self) {
+        self.refresh(false);
+    }
+
+    fn refresh(&mut self, lay_out: bool) {
         let changes = self.document.take_changes();
         if changes.is_empty() {
+            if lay_out && self.layout_pending {
+                self.revision += 1;
+                self.lay_out_again();
+            }
             return;
         }
         self.revision += 1;
         if changes.stylesheets {
-            self.restyle();
+            match lay_out {
+                true => self.restyle(),
+                false => self.restyle_later(),
+            }
             return;
         }
         if !changes.scopes.is_empty() {
@@ -821,11 +856,10 @@ impl Page {
         let restyled =
             self.engine
                 .update(&self.document, &mut self.tree, &affected, &self.containers);
-        if changes.layout || restyled.layout {
-            let measured = self.relayout();
-            if measured != self.containers {
-                self.containers = measured;
-                self.restyle_all();
+        if changes.layout || restyled.layout || self.layout_pending {
+            match lay_out {
+                true => self.lay_out_again(),
+                false => self.layout_pending = true,
             }
             return;
         }
@@ -842,8 +876,58 @@ impl Page {
         }
     }
 
+    /// Puts the text the styles say in the boxes made before and after elements' content,
+    /// makes those that are new and gives each its style.
+    fn sync_generated(&mut self) {
+        for (owner, after) in self.document.generating() {
+            if !self.tree.generated.contains_key(&(owner, after)) {
+                self.document.set_generated(owner, after, None);
+            }
+        }
+        let wanted: Vec<((NodeId, bool), Rc<ComputedStyle>)> = self
+            .tree
+            .generated
+            .iter()
+            .map(|(&key, style)| (key, Rc::clone(style)))
+            .collect();
+        for ((owner, after), style) in wanted {
+            let element = self.document.element(owner);
+            let mut text = String::new();
+            for piece in style.content.iter().flat_map(|pieces| pieces.iter()) {
+                match piece {
+                    style::ContentPiece::Text(own) => text.push_str(own),
+                    style::ContentPiece::Attr(name) => {
+                        text.push_str(element.and_then(|e| e.attribute(name)).unwrap_or_default());
+                    }
+                    style::ContentPiece::Quote(open) => {
+                        text.push(if *open { '\u{201c}' } else { '\u{201d}' })
+                    }
+                }
+            }
+            let Some((made, inner)) = self.document.set_generated(owner, after, Some(&text)) else {
+                continue;
+            };
+            let initial = Rc::new(ComputedStyle::initial());
+            let length = self.tree.styles.len().max(inner.0 + 1);
+            self.tree.styles.resize_with(length, || Rc::clone(&initial));
+            self.tree.styles[inner.0] = Rc::new(ComputedStyle::inherit(&style));
+            self.tree.styles[made.0] = style;
+        }
+    }
+
+    /// Lays the page out again, and computes styles again if query containers changed size.
+    fn lay_out_again(&mut self) {
+        let measured = self.relayout();
+        if measured != self.containers {
+            self.containers = measured;
+            self.restyle_all();
+        }
+    }
+
     /// Lays the page out with the styles it has, returning the size of each query container.
     fn relayout(&mut self) -> HashMap<NodeId, (f32, f32)> {
+        self.layout_pending = false;
+        self.sync_generated();
         let image_sizes = self
             .images
             .iter()
@@ -930,7 +1014,7 @@ impl Page {
     pub fn content_height(&self) -> f32 {
         self.fragments
             .as_ref()
-            .map_or(0.0, |root| root.rect.bottom().to_f32())
+            .map_or(0.0, |root| layout::page_bottom(root).to_f32())
     }
 
     /// Paints the top of the page, as much as fits in the viewport.
@@ -955,7 +1039,7 @@ impl Page {
         let content = self
             .fragments
             .as_ref()
-            .map_or(0, |root| root.rect.bottom().round());
+            .map_or(0, |root| layout::page_bottom(root).round());
         self.paint(content.max(self.viewport.height as i32) as u32, 0.0, scale)
     }
 
@@ -1128,18 +1212,19 @@ impl Page {
 
     /// The node drawn at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.fragments.as_ref()?.hit_test(x, y)
+        let found = self.fragments.as_ref()?.hit_test(x, y)?;
+        Some(self.document.real(found))
     }
 
     /// The node drawn at a point in the viewport, with the page scrolled down by `scroll_y`.
     pub fn hit_test_at(&self, x: f32, y: f32, scroll_y: f32) -> Option<NodeId> {
-        layout::place(
+        let placed = layout::place(
             self.flow.as_ref()?,
             self.viewport.height,
             scroll_y,
             &self.scrolls,
-        )
-        .hit_test(x, y + scroll_y)
+        );
+        Some(self.document.real(placed.hit_test(x, y + scroll_y)?))
     }
 
     /// The nearest ancestor of `node`, or the node itself, that is an element named one of `names`.
@@ -2087,6 +2172,51 @@ fn best_source(srcset: &str, sizes: Option<&str>, media: css::Media) -> Option<S
         .map(|(_, address)| (*address).to_owned())
 }
 
+/// Decodes pictures on as many threads as there are cores to spare, since a page may have
+/// dozens and some formats are slow to decode.
+fn decode_all(pictures: Vec<(NodeId, Vec<u8>)>) -> HashMap<NodeId, Rc<Media>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const MOST_THREADS: usize = 8;
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MOST_THREADS)
+        .min(pictures.len());
+    let next = AtomicUsize::new(0);
+    let decode = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some((_, bytes)) = pictures.get(at) else {
+                break;
+            };
+            done.push((at, crate::image::Image::decode(bytes).ok()));
+        }
+        done
+    };
+    let mut still: Vec<Option<crate::image::Image>> = Vec::new();
+    still.resize_with(pictures.len(), || None);
+    if threads > 1 {
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(decode)).collect();
+            for worker in workers {
+                for (at, image) in worker.join().unwrap_or_default() {
+                    still[at] = image;
+                }
+            }
+        });
+    } else {
+        for (at, image) in decode() {
+            still[at] = image;
+        }
+    }
+    // What moves, and drawings, are read here, where the page that draws them lives.
+    pictures
+        .iter()
+        .zip(still)
+        .filter_map(|((id, bytes), image)| Some((*id, Rc::new(Media::decoded(bytes, image)?))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2822,5 +2952,308 @@ mod tests {
             )
             .scrolls_rigidly()
         );
+    }
+
+    #[test]
+    fn gaps_go_by_their_old_grid_names_too() {
+        let html = "<style>body{margin:0}.f{display:flex;grid-column-gap:10px}.c{display:flex;flex-direction:column;grid-row-gap:24px}
+            i{display:block;width:20px;height:20px}</style><div class=f><i></i><i></i></div><div class=c><i></i><i></i></div>";
+        assert_eq!(
+            place(html, "i"),
+            [
+                (0.0, 0.0, 20.0, 20.0),
+                (30.0, 0.0, 20.0, 20.0),
+                (0.0, 20.0, 20.0, 20.0),
+                (0.0, 64.0, 20.0, 20.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn variables_side_by_side_stay_apart() {
+        let html =
+            "<style>i{display:block;height:10px;background:var(--image,none)var(--color)}</style>
+            <i style='--color: rgb(3, 93, 68)'></i>";
+        let page = Page::load(
+            html,
+            Viewport {
+                width: 100,
+                height: 40,
+            },
+        );
+        assert_eq!(page.render().pixel(50, 13), Some([3, 93, 68, 255]));
+    }
+
+    #[test]
+    fn pictures_sized_by_a_share_ask_for_no_width_at_their_narrowest() {
+        // A picture wider than its grid, at `width: 100%`, takes the grid's width.
+        let picture = "<svg xmlns='http://www.w3.org/2000/svg' width='900' height='90'/>";
+        let html = format!(
+            "<div style='display:grid;grid-template-columns:1fr;width:200px'><img style='width:100%' src=\"data:image/svg+xml,{picture}\"></div>"
+        );
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let page = Page::open(&html, "about:blank", viewport, &mut |_| None);
+        let img = page.select("img").unwrap_or_default();
+        let bounds = img.first().and_then(|&node| page.bounds(node));
+        let size = bounds.map(|rect| (rect.width, rect.height));
+        assert_eq!(size, Some((200.0, 20.0)), "loaded, and as wide as the grid");
+    }
+
+    #[test]
+    fn grid_items_flow_down_columns_when_asked() {
+        // As Chrome places them: around those placed by hand, then down before across.
+        let html = "<style>.g{display:grid;width:400px;grid-template-columns:auto auto;grid-auto-flow:column}
+            i{display:block;width:40px;height:20px} .c3{grid-area:1/3/2/4} .c2{grid-area:1/2/2/3}</style>
+            <div class=g><i></i><i></i><i class=c3></i><i class=c2></i></div>
+            <div class=g style='grid-template-rows:auto auto'><i></i><i></i><i></i></div>";
+        let at: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, y, _, _)| (x, y))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (0.0, 0.0),
+                (300.0, 0.0),
+                (200.0, 0.0),
+                (100.0, 0.0),
+                (0.0, 20.0),
+                (0.0, 40.0),
+                (200.0, 20.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn negative_margins_pull_up_the_end_of_what_holds_them() {
+        // A box that keeps its children's margins ends at the last one's margin, however far up;
+        // one that passes it on does not.
+        let html =
+            "<div style='overflow:hidden'><p style='margin:0 0 -30px;height:100px'></p></div>
+            <div style='display:flow-root'><p style='margin:0 0 -130px;height:100px'></p></div>
+            <div><p style='margin:0 0 -30px;height:100px'></p></div>";
+        let heights: Vec<f32> = place(html, "body > div")
+            .into_iter()
+            .map(|(_, _, _, h)| h)
+            .collect();
+        assert_eq!(heights, [70.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn clipped_flex_items_of_a_set_width_keep_it_when_squeezed() {
+        // Overlapping badges beside a long text: the badges are not squeezed below their width.
+        let html = "<style>.c{display:flex;width:300px} .t{display:flex} .l{width:40px;height:10px;margin-right:-10px;flex:none;overflow:hidden}</style>
+            <div class=c><div class=t><div class=l></div><div class=l></div><div class=l></div></div>
+            <p style='margin:0'>words words words words words words words words words words words words</p></div>";
+        let widths: Vec<f32> = place(html, ".t")
+            .into_iter()
+            .map(|(_, _, w, _)| w)
+            .collect();
+        assert_eq!(widths, [90.0]);
+    }
+
+    #[test]
+    fn grid_items_placed_both_ways_go_first_and_dense_packing_fills_gaps() {
+        // As Chrome places them: the item set in both directions takes its cell before the one
+        // set in one, and dense packing goes back for the holes.
+        let html = "<style>.g{display:grid;grid-template-rows:20px 20px 20px;grid-auto-columns:40px;grid-auto-flow:column dense}
+            i{display:block} .big{grid-area:1/2/3/4} .col3{grid-column:3}</style>
+            <div class=g><i class=col3></i><i class=big></i><i></i><i></i><i></i><i></i></div>
+            <div class=g style='grid-auto-flow:row dense;grid-template-columns:40px 40px 40px;grid-template-rows:none;grid-auto-rows:20px'>
+            <i style='grid-column:span 2'></i><i style='grid-column:span 2'></i><i></i><i></i></div>";
+        let at: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, y, _, _)| (x, y))
+            .collect();
+        assert_eq!(
+            at,
+            [
+                (80.0, 40.0),
+                (40.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 20.0),
+                (0.0, 40.0),
+                (40.0, 40.0),
+                (0.0, 60.0),
+                (0.0, 80.0),
+                (80.0, 60.0),
+                (80.0, 80.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn items_across_tracks_grow_the_tracks_that_have_room() {
+        // As Chrome sizes them: a spanning item fills each track up to what its own items want
+        // first, and gives what is left to tracks nothing has sized yet.
+        let html = "<style>.g{display:grid;grid-template-columns:auto auto auto;gap:12px;width:max-content} i{display:block;height:20px}
+            .a{width:140px} .b{width:96px} .c{grid-column:1/3;width:248px} .d{width:30px} .e{grid-column:2/4;width:300px}</style>
+            <div class=g><i class=a></i><i class=b></i><i class=d></i><i class=c></i><i class=e></i></div>
+            <div class=g style='width:800px'><i class=a style='width:auto'></i><i style='grid-column:1/3;min-width:0'><b style='display:block;width:400px'></b></i></div>";
+        let lefts: Vec<(f32, f32)> = place(html, "i")
+            .into_iter()
+            .map(|(x, _, w, _)| (x, w.round()))
+            .collect();
+        assert_eq!(
+            lefts,
+            [
+                (0.0, 140.0),
+                (152.0, 96.0),
+                (341.0, 30.0),
+                (0.0, 248.0),
+                (152.0, 300.0),
+                (0.0, 129.0),
+                (0.0, 659.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn flexible_rows_leave_the_gaps_an_item_crosses_out_of_what_it_needs() {
+        // As Chrome sizes them: an item across a 1fr row, a gap and a 279px row needs 216px of
+        // the 1fr row, not 232.
+        let html = "<style>.g{display:grid;grid-template-rows:1fr auto 1fr;grid-template-columns:100px 100px;gap:16px} i{display:block}
+            .a{grid-area:1/1/3/2;height:511px} .b{grid-area:1/2/2/3;height:100px} .c{grid-area:2/2/3/3;height:279px} .d{grid-area:3/1/4/3;height:50px}</style>
+            <div class=g><i class=a></i><i class=b></i><i class=c></i><i class=d></i></div>";
+        let tops: Vec<f32> = place(html, "i").into_iter().map(|(_, y, _, _)| y).collect();
+        assert_eq!(tops, [0.0, 0.0, 232.0, 527.0]);
+    }
+
+    #[test]
+    fn items_with_an_aspect_ratio_take_their_width_from_a_definite_height() {
+        // As Chrome lays them out: stretched to a container of definite height, a square is as
+        // wide as it is tall; in a container whose height comes from its content, it is not.
+        let html = "<style>.q{aspect-ratio:1;flex:none} .q p{margin:0;padding-top:80%}</style>
+            <div style='display:flex;height:200px;width:500px'><div class=q><p></p></div><div style='flex:1'>text</div></div>
+            <div style='display:flex;width:500px'><div class=q><p></p></div><div style='flex:1;height:120px'>text</div></div>";
+        let squares: Vec<(f32, f32)> = place(html, ".q")
+            .into_iter()
+            .map(|(_, _, w, h)| (w, h))
+            .collect();
+        assert_eq!(squares, [(200.0, 200.0), (0.0, 120.0)]);
+    }
+
+    #[test]
+    fn styles_can_be_brought_up_to_date_without_laying_the_page_out() {
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let mut page = Page::load("<div style='width:50px;height:10px'></div>", viewport);
+        let div = page.select("div").unwrap_or_default()[0];
+        let width = |page: &Page| page.bounds(div).map(|rect| rect.width);
+        page.document_mut()
+            .set_attribute(div, "style", "width:120px;height:10px;color:red");
+        page.update_styles();
+        // The style is new, the boxes are as they were, and the page knows it is behind.
+        assert_eq!(
+            page.style(div).color,
+            crate::values::Rgba::from_u8(255, 0, 0, 255)
+        );
+        assert_eq!(width(&page), Some(50.0));
+        assert!(page.has_changes());
+        page.update();
+        assert_eq!(width(&page), Some(120.0));
+        assert!(!page.has_changes());
+    }
+
+    #[test]
+    fn has_selectors_see_classes_change_but_not_style_attributes() {
+        // A change to what an element declares itself cannot change what `:has()` matches,
+        // so it restyles only that element; a class can, so it restyles the document.
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let html = "<style>.a:has(.x) { color: rgb(255, 0, 0) } p { color: rgb(0, 0, 255) }</style>\
+            <div class=a><p>one</p></div><div class=b>two</div>";
+        let mut page = Page::load(html, viewport);
+        let (a, p, b) = match page.select(".a, p, .b").unwrap_or_default()[..] {
+            [a, p, b] => (a, p, b),
+            _ => panic!("three elements"),
+        };
+        let red = crate::values::Rgba::from_u8(255, 0, 0, 255);
+        page.document_mut()
+            .set_attribute(b, "style", "color: rgb(0, 128, 0)");
+        page.update_styles();
+        assert_eq!(
+            page.style(b).color,
+            crate::values::Rgba::from_u8(0, 128, 0, 255)
+        );
+        assert_ne!(page.style(a).color, red);
+        page.document_mut().set_attribute(p, "class", "x");
+        page.update_styles();
+        assert_eq!(page.style(a).color, red);
+    }
+
+    #[test]
+    fn pictures_decoded_together_all_arrive() {
+        let png = |color: [u8; 4], side: u32| {
+            let bytes = Image::new(side, side, color).encode().unwrap_or_default();
+            let encoded: String = bytes.iter().map(|byte| format!("%{byte:02X}")).collect();
+            format!("data:image/png,{encoded}")
+        };
+        let html = format!(
+            "<img src='{}'><img src='{}'><img src='{}'><img src='not a picture'>",
+            png([255, 0, 0, 255], 3),
+            png([0, 255, 0, 255], 5),
+            png([0, 0, 255, 255], 7)
+        );
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let page = Page::open(&html, "about:blank", viewport, &mut |_| None);
+        let widths: Vec<f32> = page
+            .select("img")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|node| page.bounds(node).map(|rect| rect.width))
+            .collect();
+        assert_eq!(widths[..3], [3.0, 5.0, 7.0]);
+    }
+
+    #[test]
+    fn gradients_are_painted_on_boxes_moved_off_whole_pixels() {
+        // Carousels centre their slides by percentages, which leaves them between pixels.
+        // The colours are Chrome's, to within its dithering.
+        let html = "<style>body{margin:0;background:#fff} div{position:absolute;width:140px;height:100px;transform:translate(0.5px,0)}</style>
+            <div style='left:20px;top:20px;background-image:linear-gradient(#c2410c,#1d2026)'></div>
+            <div style='left:200px;top:20px;background-image:linear-gradient(90deg,#035d44 0 30%,#e9c46a 30% 60%,#3bd3fd 60%)'></div>";
+        let viewport = Viewport {
+            width: 400,
+            height: 140,
+        };
+        let image = Page::load(html, viewport).render();
+        let near = |at: (u32, u32), chrome: [u8; 3]| {
+            let pixel = image.pixel(at.0, at.1).unwrap_or_default();
+            let close = (0..3).all(|i| pixel[i].abs_diff(chrome[i]) <= 2);
+            assert!(close, "{at:?}: {pixel:?} where Chrome has {chrome:?}");
+        };
+        near((60, 20), [193, 64, 12]);
+        near((60, 60), [127, 51, 22]);
+        near((60, 110), [44, 35, 35]);
+        // Half of the first column is covered, and a pixel on a hard stop takes the later colour.
+        near((20, 60), [191, 153, 139]);
+        near((242, 60), [233, 196, 106]);
+        near((241, 60), [3, 93, 68]);
+    }
+
+    #[test]
+    fn pages_scroll_as_far_as_what_overflows_the_root() {
+        // Sites often make the root as tall as the window; what goes past it still scrolls.
+        let viewport = Viewport {
+            width: 300,
+            height: 200,
+        };
+        let tall = "<style>html{height:100%} body{margin:0;height:100%}</style><div style='height:1500px'></div>
+            <div style='position:fixed;top:0;height:5000px'></div>";
+        assert_eq!(Page::load(tall, viewport).content_height(), 1500.0);
+        let clipped =
+            "<style>html{height:100%;overflow:hidden}</style><div style='height:1500px'></div>";
+        assert_eq!(Page::load(clipped, viewport).content_height(), 200.0);
     }
 }

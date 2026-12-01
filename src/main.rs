@@ -11,10 +11,15 @@ A from-scratch browser engine, measured against Chrome.
 Usage:
   wavelength render <page.html or URL> [--out FILE] [--width N] [--height N] [--full] [--scale N] [--no-js]
   wavelength browse [URL]...
+  wavelength mcp [--no-js] [--allow-sensitive]
   wavelength compare <page.html>... [--out DIR] [--width N] [--height N] [--max-diff PERCENT]
 
 Commands:
   browse   Open the browser window, with one tab per URL given
+  mcp      Serve the Model Context Protocol on standard input and output, so that
+           any agent can open, read and use pages in background tabs, signed in
+           where the browser is. --allow-sensitive lets it open sites for
+           banking, health and mail, which it otherwise refuses
   render   Paint one page, local or on the web, and write a PNG (default: render.png)
   compare  Render each page with the engine and with Chrome, then write the
            images, diff overlays and an index.html report (default: report/)
@@ -65,6 +70,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "render" => render(parse_options(arguments)?),
         "compare" => compare(parse_options(arguments)?),
         "browse" => browse(arguments.collect()),
+        "mcp" => mcp(arguments.collect()),
         "boxes" => boxes(parse_options(arguments)?),
         "texts" => texts(parse_options(arguments)?),
         "" | "-h" | "--help" | "help" => {
@@ -82,6 +88,30 @@ fn run(arguments: Vec<String>) -> Result<()> {
 #[cfg(feature = "window")]
 fn browse(addresses: Vec<String>) -> Result<()> {
     wavelength::browse::run(&addresses)
+}
+
+#[cfg(feature = "window")]
+fn mcp(flags: Vec<String>) -> Result<()> {
+    let mut allowed = wavelength::agent::Allowed {
+        scripts: cfg!(feature = "js"),
+        sensitive: false,
+    };
+    for flag in flags {
+        match flag.as_str() {
+            "--no-js" => allowed.scripts = false,
+            "--allow-sensitive" => allowed.sensitive = true,
+            other => return Err(Error::Usage(format!("unknown option for mcp: {other}"))),
+        }
+    }
+    wavelength::agent::serve(allowed)
+}
+
+#[cfg(not(feature = "window"))]
+fn mcp(_flags: Vec<String>) -> Result<()> {
+    Err(Error::Usage(
+        "this build has no browser; rebuild with `cargo build --release --features window`"
+            .to_owned(),
+    ))
 }
 
 #[cfg(not(feature = "window"))]

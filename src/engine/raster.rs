@@ -1238,6 +1238,17 @@ impl Canvas {
     }
 
     /// The premultiplied colour of a pixel.
+    /// Sets one pixel to a colour, whatever was there.
+    pub fn put(&mut self, x: usize, y: usize, color: Premul) {
+        let offset = (y * self.width + x) * 4;
+        let pixel = &mut self.data[offset..offset + 4];
+        pixel[0] = quantize(color.r);
+        pixel[1] = quantize(color.g);
+        pixel[2] = quantize(color.b);
+        pixel[3] = quantize(color.a);
+    }
+
+    /// One pixel's colour, premultiplied by its alpha.
     pub fn pixel(&self, x: usize, y: usize) -> Premul {
         let offset = (y * self.width + x) * 4;
         let pixel = &self.data[offset..offset + 4];

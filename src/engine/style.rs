@@ -691,7 +691,10 @@ properties! {
     };
     "grid-auto-columns" => grid_auto_columns: Track = Track::AUTO, false, |t, cx| track(one(t)?, cx);
     "grid-auto-rows" => grid_auto_rows: Track = Track::AUTO, false, |t, cx| track(one(t)?, cx);
-    "grid-auto-flow" => grid_flow_column: bool = false, false, |t, _| Some(t.iter().any(|token| token.is_ident("column")));
+    "grid-auto-flow" => grid_auto_flow: (bool, bool) = (false, false), false, |t, _| Some((
+        t.iter().any(|token| token.is_ident("column")),
+        t.iter().any(|token| token.is_ident("dense")),
+    ));
     "grid-column-start" => grid_column_start: GridLine = GridLine::Auto, false, grid_line;
     "grid-column-end" => grid_column_end: GridLine = GridLine::Auto, false, grid_line;
     "grid-row-start" => grid_row_start: GridLine = GridLine::Auto, false, grid_line;
@@ -715,6 +718,7 @@ properties! {
     "user-select" => selectable: bool = true, true, |t, _| Some(!one(t)?.is_ident("none"));
     "cursor" => cursor: Pointer = Pointer::Auto, true, |t, _| pointer(t);
     "isolation" => isolate: bool = false, false, |t, _| keyword(t, &[("auto", false), ("isolate", true)]);
+    "mix-blend-mode" => blend: super::blend::Blend = super::blend::Blend::Normal, false, |t, _| super::blend::Blend::named(one(t)?.ident()?);
     "text-decoration-line" => decoration_line: DecorationLines = DecorationLines::default(), false, |t, _| {
         let has = |name: &str| t.iter().any(|token| token.is_ident(name));
         (has("none") || has("underline") || has("line-through") || has("overline")).then(|| DecorationLines {
@@ -759,11 +763,7 @@ properties! {
     };
     "appearance" => appearance_none: bool = false, false, |t, _| Some(one(t)?.is_ident("none"));
     "table-layout" => table_fixed: bool = false, false, |t, _| keyword(t, &[("auto", false), ("fixed", true)]);
-    "content" => content: Option<Rc<str>> = None, false, |t, _| match t {
-        [Token::Str(text)] => Some(Some(Rc::from(text.as_str()))),
-        [token] if token.is_ident("none") || token.is_ident("normal") => Some(None),
-        _ => None,
-    };
+    "content" => content: Option<Rc<[ContentPiece]>> = None, false, |t, _| content(t);
 
     "color" => color: Rgba = Rgba::BLACK, true, |t, cx| Some(parse_color(one(t)?, &cx.units)?.resolve(cx.parent.color));
     "font-family" => font_family: Rc<Vec<String>> = Rc::new(Vec::new()), true, font_family;
@@ -1008,6 +1008,7 @@ impl ComputedStyle {
             || self.has_transform()
             || self.will_change_stacking
             || self.isolate
+            || self.blend != super::blend::Blend::Normal
             || !self.filters.is_empty()
             || !self.backdrop.is_empty()
             || self.clip_inset.is_some()
@@ -1201,6 +1202,48 @@ fn align(tokens: &[Token], _: &Cx<'_>) -> Option<Align> {
         "space-evenly" => Align::SpaceEvenly,
         _ => return None,
     })
+}
+
+/// A part of what `content` puts in a `::before` or `::after` box.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContentPiece {
+    /// Text as it is.
+    Text(Rc<str>),
+    /// The value of the element's attribute.
+    Attr(Rc<str>),
+    /// An opening or closing quotation mark.
+    Quote(bool),
+}
+
+/// What `content` gives: nothing for `none` and `normal`, or the pieces of the text. Pictures and
+/// counters are not drawn yet, and the text that stands for them after a `/` is left aside.
+fn content(tokens: &[Token]) -> Option<Option<Rc<[ContentPiece]>>> {
+    if let [token] = tokens
+        && (token.is_ident("none") || token.is_ident("normal"))
+    {
+        return Some(None);
+    }
+    let mut pieces = Vec::new();
+    for token in tokens {
+        match token {
+            Token::Slash => break,
+            Token::Str(text) => pieces.push(ContentPiece::Text(Rc::from(text.as_str()))),
+            Token::Function(name, arguments) if name == "attr" => {
+                let name = arguments.first().and_then(Token::ident)?;
+                pieces.push(ContentPiece::Attr(Rc::from(name)));
+            }
+            Token::Function(name, _)
+                if matches!(
+                    name.as_str(),
+                    "counter" | "counters" | "url" | "image-set" | "linear-gradient"
+                ) => {}
+            token if token.is_ident("open-quote") => pieces.push(ContentPiece::Quote(true)),
+            token if token.is_ident("close-quote") => pieces.push(ContentPiece::Quote(false)),
+            token if token.is_ident("no-open-quote") || token.is_ident("no-close-quote") => {}
+            _ => return None,
+        }
+    }
+    Some(Some(pieces.into()))
 }
 
 fn gap(tokens: &[Token], cx: &Cx<'_>) -> Option<Lp> {
@@ -2174,6 +2217,9 @@ pub fn expand_shorthand(name: &str, tokens: &[Token], cx: &Cx<'_>) -> Option<Exp
             push("row-gap", both[0]);
             push("column-gap", both[1]);
         }
+        // The names gaps had when only grids had them, which browsers still take for both.
+        "grid-row-gap" => push("row-gap", tokens),
+        "grid-column-gap" => push("column-gap", tokens),
         "place-items" | "place-content" | "place-self" => {
             let both = if wide {
                 [tokens; 2]

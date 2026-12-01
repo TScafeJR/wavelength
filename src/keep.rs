@@ -52,6 +52,12 @@ impl Keeper {
         &self.profile
     }
 
+    /// Takes in what another window has written since, so that what it signed in to here is
+    /// signed in to there.
+    pub fn refresh(&mut self) {
+        self.read();
+    }
+
     /// Takes in what another window has written.
     fn read(&mut self) {
         let Some((when, text)) = self.path.as_ref().and_then(|path| newer(path, self.seen)) else {

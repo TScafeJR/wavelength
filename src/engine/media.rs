@@ -51,7 +51,12 @@ const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
 impl Media {
     /// Decodes a picture file. One that nothing here understands is `None`.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let kind = match (Movie::decode(bytes), Image::decode(bytes)) {
+        Self::decoded(bytes, Image::decode(bytes).ok())
+    }
+
+    /// A picture whose still image has been decoded already, perhaps on another thread.
+    pub fn decoded(bytes: &[u8], image: Option<Image>) -> Option<Self> {
+        let kind = match (Movie::decode(bytes), image.ok_or(())) {
             (Some(movie), Ok(_)) => Kind::Moving(Box::new(Moving {
                 movie: RefCell::new(movie),
                 start: Cell::new(None),

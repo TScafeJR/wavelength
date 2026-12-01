@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Boxes made before and after content</title>
+<style>
+  body { margin: 0; background: #f4f1ea; }
+  .row { display: flex; gap: 20px; padding: 20px; }
+  .card { position: relative; width: 160px; height: 120px; background: #ffffff; border: 2px solid #1d2026; }
+  /* A block before the content, and one after it. */
+  .stack::before { content: ""; display: block; height: 30px; background: #035d44; }
+  .stack::after { content: ""; display: block; height: 20px; margin: 10px; background: #cfdc19; }
+  /* An overlay that covers its element, as cards and links often have. */
+  .overlay::after { content: ""; position: absolute; inset: 20px; background: rgba(3, 93, 68, 0.4); }
+  /* Small squares in a line, as bullets and dividers are drawn. */
+  .dots::before, .dots::after { content: ""; display: inline-block; width: 24px; height: 24px; margin: 8px; background: #1d2026; }
+  .dots::after { background: #c2410c; }
+  /* Taken away again. */
+  .gone::before { content: ""; display: block; height: 40px; background: #ff0000; }
+  .gone.none::before { content: none; }
+  .gone.hidden::before { display: none; }
+  /* Inside a flex container the boxes are items of their own. */
+  .flex { display: flex; align-items: flex-end; gap: 10px; padding: 10px; }
+  .flex::before { content: ""; width: 30px; height: 60px; background: #035d44; }
+  .flex::after { content: ""; flex: 1; height: 30px; background: #1d2026; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="card stack"></div>
+    <div class="card overlay"></div>
+    <div class="card dots"></div>
+  </div>
+  <div class="row">
+    <div class="card gone none"></div>
+    <div class="card gone hidden"></div>
+    <div class="card flex"></div>
+  </div>
+</body>
+</html>

@@ -36,8 +36,7 @@ body { padding: 5px; border: 1px solid var(--control); border-radius: 10px; over
   color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .way.hover { background: var(--active); }
 .way span { color: var(--muted); margin-left: 6px; font-variant-numeric: tabular-nums; }
-.hint { flex: none; }
-@media (max-width: 520px) { .when, .hint { display: none; } }
+@media (max-width: 520px) { .when { display: none; } }
 ";
 
 /// What can be pressed on the list.
@@ -121,8 +120,6 @@ pub struct State {
     pub slipped: bool,
     /// The ways the address goes on.
     pub turns: Vec<Turn>,
-    /// Whether the rest of the address can be taken a part at a time.
-    pub can_walk: bool,
     /// The page that was moved to.
     pub picked: Option<usize>,
     /// What the mouse is over.
@@ -131,8 +128,8 @@ pub struct State {
 
 impl State {
     fn has_foot(&self) -> bool {
-        // Kept while there is room, so that the list does not jump while typing.
-        !self.turns.is_empty() || self.width > 520
+        // Only for the ways an address goes on: the list says nothing about how to use it.
+        !self.turns.is_empty()
     }
 
     /// The height of the list.
@@ -301,12 +298,7 @@ fn body(state: &State) -> String {
             turn.pages
         ));
     }
-    let hint = match (state.slipped, state.can_walk) {
-        (true, _) => "Closest to what you typed",
-        (_, true) => "Tab takes the next part",
-        _ => "Arrows choose a page",
-    };
-    html.push_str(&format!("</div><span class=hint>{hint}</span></div>"));
+    html.push_str("</div></div>");
     html
 }
 
@@ -350,7 +342,6 @@ mod tests {
                 .collect(),
             slipped,
             turns: Vec::new(),
-            can_walk: true,
             picked: None,
             over: None,
         }
@@ -384,6 +375,9 @@ mod tests {
         assert_eq!(list.choice_at(160.0, 180.0), Some(Choice::Turn(1)));
         assert_eq!(list.choice_at(500.0, 180.0), None);
         assert_eq!((list.image(2).width(), list.image(2).height()), (1280, 408));
+        // Without ways on there is nothing under the pages, and nothing about keys anywhere.
+        assert_eq!(self::state().height(), 4 * 38 + 12);
+        assert!(!body(&state).contains("Tab ") && !body(&state).contains("Arrows"));
         assert!(list.show(None)? && list.size().is_none());
         Ok(())
     }
@@ -420,7 +414,6 @@ mod tests {
                 "slipped",
                 State {
                     slipped: true,
-                    can_walk: false,
                     over: Some(Choice::Open(0)),
                     ..state()
                 },

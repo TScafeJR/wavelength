@@ -2420,3 +2420,54 @@ fn clicks_focus_without_a_ring() {
         "[document.activeElement === l, l.matches(':focus'), l.matches(':focus-visible')].join()";
     assert_eq!(eval(live, state), "true,true,false");
 }
+
+#[test]
+fn drawings_keep_the_capitals_of_their_names() {
+    let mut live = open(
+        "<svg><clipPath id=c><rect/></clipPath><linearGradient id=\"g\"/></svg><p>x",
+        &[],
+    );
+    let names = "[c.localName, c.tagName, g.nodeName, document.querySelector('clipPath') === c, document.querySelector('p').tagName, c.namespaceURI].join()";
+    assert_eq!(
+        eval(&mut live, names),
+        "clipPath,clipPath,linearGradient,true,P,http://www.w3.org/2000/svg"
+    );
+}
+
+#[test]
+fn boxes_made_before_content_belong_to_their_element() {
+    let html = "<style>body{margin:0} #a::before{content:'';display:block;height:40px} #a::after{content:'end'}</style><div id=a>text</div>";
+    let mut live = open(html, &[]);
+    // The page's tree has only what it was given.
+    assert_eq!(
+        eval(
+            &mut live,
+            "[a.childNodes.length, a.textContent, a.innerHTML].join('|')"
+        ),
+        "1|text|text"
+    );
+    // A box made before the content is hit as its element.
+    assert_eq!(
+        eval(&mut live, "document.elementFromPoint(5, 5) === a"),
+        "true"
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "Math.round(a.getBoundingClientRect().height) > 40"
+        ),
+        "true"
+    );
+    // Taking the rule away takes the box away.
+    eval(
+        &mut live,
+        "document.querySelector('style').textContent = 'body{margin:0}'",
+    );
+    assert_eq!(
+        eval(
+            &mut live,
+            "Math.round(a.getBoundingClientRect().height) < 40"
+        ),
+        "true"
+    );
+}

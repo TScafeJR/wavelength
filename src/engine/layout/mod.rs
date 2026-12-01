@@ -372,6 +372,32 @@ pub fn scroll_room(root: &BoxFragment, node: NodeId) -> Option<(f32, f32)> {
     Some((client.to_f32(), total.to_f32()))
 }
 
+/// How far down a page goes, for scrolling: as far as anything on it reaches, past the root
+/// element's own box, down to boxes that clip what is in them. Boxes fixed to the window go
+/// with it, and a root that clips what overflows it ends the page at its own edge.
+pub fn page_bottom(root: &BoxFragment) -> Lu {
+    use super::style::Position;
+    fn reach(frag: &BoxFragment, deepest: &mut Lu) {
+        for child in &frag.children {
+            match child {
+                Fragment::Box(child) if child.style.position == Position::Fixed => {}
+                Fragment::Box(child) => {
+                    *deepest = (*deepest).max(child.rect.bottom());
+                    if !child.style.overflow_y.clips() {
+                        reach(child, deepest);
+                    }
+                }
+                Fragment::Text(text) => *deepest = (*deepest).max(text.baseline + text.descent),
+            }
+        }
+    }
+    let mut deepest = root.rect.bottom();
+    if !root.style.overflow_y.clips() {
+        reach(root, &mut deepest);
+    }
+    deepest
+}
+
 /// The lowest edge of what is in a box, down to boxes that clip what is in them.
 fn lowest(frag: &BoxFragment, deepest: &mut Lu) {
     for child in &frag.children {
@@ -602,6 +628,17 @@ impl<'a> Layout<'a> {
                 .doc
                 .element(node)
                 .is_some_and(|element| element.attribute("open").is_none());
+        let made = |after: bool| {
+            let made = self.doc.generated(node, after)?;
+            (made.0 < self.tree.styles.len() && self.style(made).display != Display::None)
+                .then_some(made)
+        };
+        out.extend(made(false));
+        self.collect_flat_children(node, details_closed, out);
+        out.extend(made(true));
+    }
+
+    fn collect_flat_children(&self, node: NodeId, details_closed: bool, out: &mut Vec<NodeId>) {
         for child in self.doc.flat_children(node) {
             match &self.doc.node(child).data {
                 NodeData::Text(_) => {
@@ -826,6 +863,12 @@ impl<'a> Layout<'a> {
             let width = (height - model.pb_h()).scale(ratio) + extra;
             result = (width, width);
         }
+        // Pictures sized by a share of what holds them can be made as narrow as need be, so they
+        // ask for no width of their own at their narrowest.
+        let share = |size: &Size| matches!(size, Size::Length(length) if length.pct != 0.0);
+        if self.is_replaced(node) && (share(&style.width) || share(&style.max_width)) {
+            result.0 = extra;
+        }
         self.intrinsic.borrow_mut().insert(node, result);
         if clamped {
             self.clamp_intrinsic(style, result)
@@ -1042,7 +1085,9 @@ impl<'a> Layout<'a> {
                     } else if !bfc_root && !has_bottom_edge && auto_height && !flow.empty {
                         bottom_strut.merge(flow.bottom_strut);
                     } else if !flow.empty || bfc_root || has_bottom_edge || !auto_height {
-                        height += flow.bottom_strut.sum().clamp_min_zero();
+                        // What is inside ends at the last child's bottom margin, which may be
+                        // negative and pull it up.
+                        height = (height + flow.bottom_strut.sum()).clamp_min_zero();
                         if flow.empty && (bfc_root || has_top_edge) {
                             // Margins of empty children stay inside a box that cannot pass them on.
                         }

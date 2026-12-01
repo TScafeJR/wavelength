@@ -182,6 +182,17 @@ pub struct Toolbar {
     page: Page,
     state: Option<State>,
     drawn: Option<(u32, Image)>,
+    /// Whether the picture is out of date, and only where the address is.
+    stale: Option<Stale>,
+}
+
+/// How much of the picture of the interface is out of date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    /// Only the row the address is in.
+    Address,
+    /// All of it.
+    All,
 }
 
 /// The height of the interface, with or without the bookmarks bar.
@@ -205,6 +216,7 @@ impl Toolbar {
             page: Page::open(&html, "wavelength://window", viewport, &mut loader),
             state: None,
             drawn: None,
+            stale: None,
         }
     }
 
@@ -248,7 +260,11 @@ impl Toolbar {
             self.page.select_text(field, state.selection);
         }
         self.state = Some(state);
-        self.drawn = None;
+        // While an address is typed, the rest of the picture stays as it is.
+        self.stale = match (same, self.stale) {
+            (true, None | Some(Stale::Address)) => Some(Stale::Address),
+            _ => Some(Stale::All),
+        };
         Ok(true)
     }
 
@@ -256,7 +272,8 @@ impl Toolbar {
     pub fn animate(&mut self, now: f64) -> bool {
         let changed = self.page.animate(now);
         if changed {
-            self.drawn = None;
+            // Only the cursor in the address blinks.
+            self.stale.get_or_insert(Stale::Address);
         }
         changed
     }
@@ -281,13 +298,27 @@ impl Toolbar {
     /// The interface as a picture, with `scale` pixels to a CSS pixel.
     pub fn image(&mut self, scale: u32) -> &Image {
         let current = matches!(&self.drawn, Some((drawn, _)) if *drawn == scale);
-        if !current {
+        if !current || self.stale == Some(Stale::All) {
             self.drawn = None;
         }
-        if self.drawn.is_none() {
-            let mut image = self.page.render_scaled(0.0, scale);
-            self.lay_icons(&mut image, scale);
-            self.drawn = Some((scale, image));
+        let stale = self.stale.take();
+        // The row of the address is painted alone when nothing else changed, which is what
+        // happens with every letter that is typed.
+        let row = self.page.select(".bar").ok();
+        let row = row.and_then(|rows| self.page.bounds(*rows.first()?));
+        match (&mut self.drawn, stale, row) {
+            (Some((_, image)), Some(Stale::Address), Some(row)) => {
+                let (top, bottom) = (row.y.floor().max(0.0), (row.y + row.height).ceil());
+                let band = self.page.render_band(top, (bottom - top) as u32, scale);
+                let rows = band.height() as usize;
+                image.copy_rows(&band, 0, top as usize * scale as usize, rows);
+            }
+            (Some(_), None, _) => {}
+            _ => {
+                let mut image = self.page.render_scaled(0.0, scale);
+                self.lay_icons(&mut image, scale);
+                self.drawn = Some((scale, image));
+            }
         }
         match &self.drawn {
             Some((_, image)) => image,
@@ -564,6 +595,37 @@ mod tests {
             hover: None,
             pressed: false,
         }
+    }
+
+    #[test]
+    fn typing_paints_only_the_address_and_looks_the_same() -> Result<()> {
+        let typing = |address: &str| State {
+            editing: true,
+            address: address.to_owned(),
+            selection: Selection::at(address.len()),
+            ..state()
+        };
+        // One letter after another, each painted over the picture before.
+        let mut typed = Toolbar::new(false);
+        for address in ["", "e", "ex", "exa"] {
+            assert!(typed.show(typing(address))?);
+            typed.image(2);
+        }
+        assert_eq!(typed.stale, None);
+        typed.show(typing("exam"))?;
+        assert_eq!(typed.stale, Some(Stale::Address));
+        // The same as painting all of it at once.
+        let mut whole = Toolbar::new(false);
+        whole.show(typing("exam"))?;
+        assert_eq!(whole.stale, Some(Stale::All));
+        assert!(typed.image(2).data() == whole.image(2).data());
+        // What is not the address is painted whole.
+        typed.show(State {
+            hover: Some(Action::Reload),
+            ..typing("exam")
+        })?;
+        assert_eq!(typed.stale, Some(Stale::All));
+        Ok(())
     }
 
     #[test]
