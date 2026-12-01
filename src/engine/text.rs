@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::style::ComputedStyle;
+use crate::gridfit::GridFit;
 use crate::sfnt::{Face, FontFile, PathCommand};
 use crate::shape::{self, Feature};
 use crate::woff2;
@@ -97,6 +98,7 @@ fn tracking_at(table: &[(f32, f32)], size: f32) -> f32 {
 struct Instance {
     source: usize,
     face: Face,
+    fit: std::cell::OnceCell<Option<GridFit>>,
 }
 
 /// A positioned glyph of shaped text.
@@ -460,6 +462,7 @@ impl FontContext {
         instances.push(Instance {
             source: source_index,
             face,
+            fit: std::cell::OnceCell::new(),
         });
         let index = instances.len() - 1;
         self.instance_keys.borrow_mut().insert(key, index);
@@ -509,6 +512,12 @@ impl FontContext {
             .iter()
             .map(|&(tag, value)| Feature { tag, value })
             .collect();
+        // Letter spacing switches optional ligatures off, as the CSS specification asks.
+        if style.letter_spacing != 0.0 {
+            for tag in [*b"liga", *b"clig"] {
+                features.push(Feature { tag, value: 0 });
+            }
+        }
         if style.tabular_nums {
             features.push(Feature {
                 tag: *b"tnum",
@@ -589,6 +598,30 @@ impl FontContext {
             ),
             None => (Vec::new(), 1000.0),
         }
+    }
+
+    /// A glyph's outline at `size` pixels per em, as path commands in pixels, y up.
+    ///
+    /// Web fonts get the vertical grid fitting Chrome's text shows at small whole sizes.
+    pub fn glyph_path(&self, font: usize, glyph: u16, size: f32) -> Vec<PathCommand> {
+        let instances = self.instances.borrow();
+        let Some(instance) = instances.get(font) else {
+            return Vec::new();
+        };
+        let face = &instance.face;
+        let fit = (instance.source < self.web_count && std::env::var("WL_NOFIT").is_err())
+            .then(|| *instance.fit.get_or_init(|| GridFit::new(face)))
+            .flatten();
+        if let Some(fit) = fit {
+            return fit.fitted_path(face, glyph, size);
+        }
+        let scale = size / f32::from(face.units_per_em().max(1));
+        let mut outline = face.outline(glyph);
+        for point in outline.contours.iter_mut().flatten() {
+            point.x *= scale;
+            point.y *= scale;
+        }
+        outline.to_path()
     }
 
     /// The family name of a font instance, for debugging.

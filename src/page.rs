@@ -8,17 +8,17 @@
 //! [`Page::submit_url`].
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::dom::{Document, NodeId};
-use crate::engine::cascade::StyleEngine;
-use crate::engine::layout::{BoxFragment, Layout as BoxLayout};
+use crate::engine::cascade::{StyleEngine, StyleTree};
+use crate::engine::layout::{self, BoxFragment, Layout, Rect};
+use crate::engine::paint;
+use crate::engine::style::ComputedStyle;
 use crate::engine::text::{FontContext, WebFont, parse_font_face};
 use crate::error::{Error, Result};
-use crate::font::Fonts;
 use crate::image::Image;
-use crate::layout::{self, LayoutBox, Rect};
-use crate::style::{self, Style};
-use crate::{css, html, net, paint, url};
+use crate::{css, html, net, url};
 
 /// The size of the window a page is laid out for, in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +42,6 @@ impl Default for Viewport {
 #[derive(Debug, Clone)]
 pub struct Page {
     document: Document,
-    styles: Vec<Style>,
-    layout: Option<LayoutBox>,
     viewport: Viewport,
     /// The URL relative references resolve against, when the page has one.
     base_url: Option<String>,
@@ -53,25 +51,21 @@ pub struct Page {
     /// Text typed into form fields.
     values: HashMap<NodeId, String>,
     focused: Option<NodeId>,
-    /// Styles from the new engine.
-    pub tree: crate::engine::cascade::StyleTree,
-    fonts: std::rc::Rc<FontContext>,
+    fonts: Rc<FontContext>,
+    tree: StyleTree,
+    /// The fragment tree before relative, sticky and fixed offsets are applied.
+    flow: Option<BoxFragment>,
+    /// The fragment tree as it rests with the page scrolled to the top.
     fragments: Option<BoxFragment>,
 }
 
 impl Page {
     /// Parses `html` and lays it out for `viewport`, without loading any resources.
     pub fn load(html: &str, viewport: Viewport) -> Self {
-        Self::build(
-            html::parse(html),
-            None,
-            viewport,
-            HashMap::new(),
-            HashMap::new(),
-        )
+        Self::build(html::parse(html), None, viewport, HashMap::new(), HashMap::new(), &[])
     }
 
-    /// Like [`Page::load`], but also loads the stylesheets and images the page refers to.
+    /// Like [`Page::load`], but also loads the stylesheets, fonts and images the page refers to.
     ///
     /// `base_url` is the address of the page, and `loader` is asked for the
     /// bytes behind each absolute URL. Resources it cannot provide are skipped.
@@ -85,25 +79,21 @@ impl Page {
         let mut stylesheets = HashMap::new();
         let mut images = HashMap::new();
         let mut web_fonts = Vec::new();
-        let mut load_fonts =
-            |css: &str, base: &str, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>| {
-                for (family, weight, italic, ranges, target) in font_faces(css, base) {
-                    if let Some(data) = loader(&target) {
-                        web_fonts.push(WebFont {
-                            family,
-                            weight,
-                            italic,
-                            ranges,
-                            data: std::rc::Rc::new(data),
-                        });
-                    }
+        let mut load_fonts = |css: &str, base: &str, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>| {
+            for (family, weight, italic, ranges, target) in font_faces(css, base) {
+                if let Some(data) = loader(&target) {
+                    web_fonts.push(WebFont {
+                        family,
+                        weight,
+                        italic,
+                        ranges,
+                        data: Rc::new(data),
+                    });
                 }
-            };
+            }
+        };
         for id in document.ids() {
-            if document
-                .element(id)
-                .is_some_and(|element| element.name == "style")
-            {
+            if document.element(id).is_some_and(|element| element.name == "style") {
                 load_fonts(&document.text_content(id), base_url, loader);
             }
         }
@@ -119,16 +109,14 @@ impl Page {
                 images.insert(id, picture);
             }
         }
-        let mut page = Self::build(
+        Self::build(
             document,
             Some(base_url.to_owned()),
             viewport,
             stylesheets,
             images,
-        );
-        page.fonts = std::rc::Rc::new(FontContext::new(&web_fonts));
-        page.relayout();
-        page
+            &web_fonts,
+        )
     }
 
     /// Fetches the page at `target` and everything it refers to.
@@ -150,20 +138,13 @@ impl Page {
         for (target, body) in &fetched {
             if let Some(body) = body
                 && !body.contains(&0)
-                && target
-                    .split(['?', '#'])
-                    .next()
-                    .is_some_and(|path| !path.ends_with(".png"))
             {
                 note(&String::from_utf8_lossy(body), target);
             }
         }
         let parsed = html::parse(&html);
         for id in parsed.ids() {
-            if parsed
-                .element(id)
-                .is_some_and(|element| element.name == "style")
-            {
+            if parsed.element(id).is_some_and(|element| element.name == "style") {
                 note(&parsed.text_content(id), &response.url);
             }
         }
@@ -175,6 +156,7 @@ impl Page {
     /// The absolute URLs of the stylesheets and images a page refers to, without duplicates.
     ///
     /// Fetching these ahead of [`Page::open`] lets a caller load them in parallel.
+    /// Fonts are named inside stylesheets, so they are not part of this list.
     pub fn resource_urls(html: &str, base_url: &str) -> Vec<String> {
         let mut urls: Vec<String> = Vec::new();
         for (_, _, resource) in resource_references(&html::parse(html), base_url) {
@@ -191,59 +173,34 @@ impl Page {
         viewport: Viewport,
         stylesheets: HashMap<NodeId, String>,
         images: HashMap<NodeId, Image>,
+        web_fonts: &[WebFont],
     ) -> Self {
-        let size = (viewport.width as f32, viewport.height as f32);
-        let styles = style::compute(&document, &stylesheets, size);
         let mut page = Self {
             document,
-            styles,
-            stylesheets,
-            layout: None,
             viewport,
             base_url,
             images,
+            stylesheets,
             values: HashMap::new(),
             focused: None,
-            tree: Default::default(),
-            fonts: std::rc::Rc::new(FontContext::new(&[])),
+            fonts: Rc::new(FontContext::new(web_fonts)),
+            tree: StyleTree::default(),
+            flow: None,
             fragments: None,
         };
-        page.relayout();
+        page.restyle();
         page
     }
 
-    fn relayout(&mut self) {
-        let image_sizes = self
-            .images
-            .iter()
-            .map(|(&node, picture)| (node, (picture.width(), picture.height())))
-            .collect();
-        let context = layout::Context {
-            doc: &self.document,
-            styles: &self.styles,
-            fonts: Fonts::system(),
-            image_sizes: &image_sizes,
-            values: &self.values,
-            focused: self.focused,
-        };
-        self.layout = layout::layout(context, self.viewport.width as f32);
-
-        // The new engine. Container queries need sizes from a previous pass.
+    /// Computes styles and lays the page out. Container queries need sizes from
+    /// a previous pass, so this repeats until those sizes settle.
+    fn restyle(&mut self) {
         let size = (self.viewport.width as f32, self.viewport.height as f32);
         let engine = StyleEngine::new(&self.document, &self.stylesheets, size);
         let mut containers = HashMap::new();
         for _ in 0..4 {
             self.tree = engine.compute(&self.document, &containers);
-            let layout = BoxLayout::new(
-                &self.document,
-                &self.tree,
-                &self.fonts,
-                (self.viewport.width, self.viewport.height),
-                &image_sizes,
-                &self.values,
-            );
-            self.fragments = layout.run();
-            let measured = layout.containers.take();
+            let measured = self.relayout();
             if measured == containers {
                 break;
             }
@@ -251,48 +208,27 @@ impl Page {
         }
     }
 
-    /// Paints with the new engine: the viewport, or the whole page when `full` is set.
-    pub fn render_new(&self, full: bool) -> Image {
-        let scene = crate::engine::paint::Scene {
-            doc: &self.document,
-            tree: &self.tree,
-            fonts: &self.fonts,
-            images: &self.images,
-            root: self.fragments.as_ref(),
-        };
-        let height = if full {
-            fn bottom(frag: &BoxFragment) -> i32 {
-                let own = frag.rect.bottom().ceil();
-                frag.children
-                    .iter()
-                    .filter_map(|child| match child {
-                        crate::engine::layout::Fragment::Box(child)
-                            if !child.style.overflow_y.clips() || true =>
-                        {
-                            Some(bottom(child))
-                        }
-                        _ => None,
-                    })
-                    .fold(own, i32::max)
-            }
-            self.fragments
-                .as_ref()
-                .map_or(0, |root| {
-                    root.rect
-                        .bottom()
-                        .ceil()
-                        .max(bottom(root).min(root.rect.bottom().ceil()))
-                })
-                .max(self.viewport.height as i32) as u32
-        } else {
-            self.viewport.height
-        };
-        crate::engine::paint::paint(&scene, self.viewport.width, height, 0.0)
-    }
-
-    /// The root of the fragment tree, or `None` if the page generates no boxes.
-    pub fn fragments(&self) -> Option<&BoxFragment> {
-        self.fragments.as_ref()
+    /// Lays the page out with the styles it has, returning the size of each query container.
+    fn relayout(&mut self) -> HashMap<NodeId, (f32, f32)> {
+        let image_sizes = self
+            .images
+            .iter()
+            .map(|(&node, picture)| (node, (picture.width(), picture.height())))
+            .collect();
+        let layout = Layout::new(
+            &self.document,
+            &self.tree,
+            &self.fonts,
+            (self.viewport.width, self.viewport.height),
+            &image_sizes,
+            &self.values,
+        );
+        self.flow = layout.run();
+        self.fragments = self
+            .flow
+            .as_ref()
+            .map(|flow| layout::place(flow, self.viewport.height, 0.0));
+        layout.containers.take()
     }
 
     /// The document tree.
@@ -310,9 +246,7 @@ impl Page {
         if viewport != self.viewport {
             self.viewport = viewport;
             // Media queries and viewport units depend on the size, so styles are computed again.
-            let size = (viewport.width as f32, viewport.height as f32);
-            self.styles = style::compute(&self.document, &self.stylesheets, size);
-            self.relayout();
+            self.restyle();
         }
     }
 
@@ -329,22 +263,21 @@ impl Page {
     }
 
     /// The computed style of a node.
-    pub fn style(&self, node: NodeId) -> &Style {
-        &self.styles[node.0]
+    pub fn style(&self, node: NodeId) -> &ComputedStyle {
+        &self.tree.styles[node.index()]
     }
 
-    /// The root of the layout tree, or `None` if the page generates no boxes.
-    pub fn layout(&self) -> Option<&LayoutBox> {
-        self.layout.as_ref()
+    /// The root of the fragment tree with the page scrolled to the top, or
+    /// `None` if the page generates no boxes.
+    pub fn fragments(&self) -> Option<&BoxFragment> {
+        self.fragments.as_ref()
     }
 
     /// The height of the whole page, which may be more or less than the viewport's.
     pub fn content_height(&self) -> f32 {
-        fn bottom(layout_box: &LayoutBox) -> f32 {
-            let own = layout_box.rect.y + layout_box.rect.height;
-            layout_box.children.iter().map(bottom).fold(own, f32::max)
-        }
-        self.layout.as_ref().map_or(0.0, bottom)
+        self.fragments
+            .as_ref()
+            .map_or(0.0, |root| root.rect.bottom().to_f32())
     }
 
     /// Paints the top of the page, as much as fits in the viewport.
@@ -354,13 +287,34 @@ impl Page {
 
     /// Paints the viewport after scrolling down by `scroll_y` pixels.
     pub fn render_at(&self, scroll_y: f32) -> Image {
+        self.paint(self.viewport.height, scroll_y)
+    }
+
+    /// Paints the whole page from top to bottom in one image, the way a
+    /// full-page screenshot does: boxes fixed to the viewport appear once, where
+    /// they rest before any scrolling.
+    pub fn render_full(&self) -> Image {
+        let content = self
+            .fragments
+            .as_ref()
+            .map_or(0, |root| root.rect.bottom().round());
+        self.paint(content.max(self.viewport.height as i32) as u32, 0.0)
+    }
+
+    fn paint(&self, height: u32, scroll_y: f32) -> Image {
+        // Sticky and fixed boxes move with the scroll position, so they are placed for it.
+        let placed = match (&self.flow, scroll_y != 0.0) {
+            (Some(flow), true) => Some(layout::place(flow, self.viewport.height, scroll_y)),
+            _ => None,
+        };
         let scene = paint::Scene {
             doc: &self.document,
-            root: self.layout.as_ref(),
-            fonts: Fonts::system(),
+            tree: &self.tree,
+            fonts: &self.fonts,
             images: &self.images,
+            root: placed.as_ref().or(self.fragments.as_ref()),
         };
-        paint::paint(scene, self.viewport.width, self.viewport.height, scroll_y)
+        paint::paint(&scene, self.viewport.width, height, scroll_y)
     }
 
     /// The elements matching a selector list, in document order.
@@ -376,7 +330,7 @@ impl Page {
 
     /// The border box of a node in page coordinates, or `None` if it is not rendered.
     pub fn bounds(&self, node: NodeId) -> Option<Rect> {
-        Some(self.layout.as_ref()?.find(node)?.rect)
+        self.fragments.as_ref()?.bounds(node)
     }
 
     /// The text of the document body.
@@ -389,17 +343,17 @@ impl Page {
 
     /// The node drawn at a point in page coordinates.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.layout.as_ref()?.hit_test(x, y)
+        self.fragments.as_ref()?.hit_test(x, y)
     }
 
-    /// The nearest ancestor of `node`, or the node itself, that is an element named `name`.
-    fn enclosing(&self, node: NodeId, name: &str) -> Option<NodeId> {
+    /// The nearest ancestor of `node`, or the node itself, that is an element named one of `names`.
+    fn enclosing(&self, node: NodeId, names: &[&str]) -> Option<NodeId> {
         let mut current = Some(node);
         while let Some(id) = current {
             if self
                 .document
                 .element(id)
-                .is_some_and(|element| element.name == name)
+                .is_some_and(|element| names.contains(&element.name.as_str()))
             {
                 return Some(id);
             }
@@ -410,7 +364,7 @@ impl Page {
 
     /// Where the link at a point leads, as an absolute URL when the page has an address.
     pub fn link_at(&self, x: f32, y: f32) -> Option<String> {
-        let link = self.enclosing(self.hit_test(x, y)?, "a")?;
+        let link = self.enclosing(self.hit_test(x, y)?, &["a"])?;
         let reference = self.document.element(link)?.attribute("href")?;
         match &self.base_url {
             Some(base) => url::resolve(base, reference),
@@ -420,7 +374,7 @@ impl Page {
 
     /// The form control at a point, if there is one.
     pub fn control_at(&self, x: f32, y: f32) -> Option<NodeId> {
-        self.enclosing(self.hit_test(x, y)?, "input")
+        self.enclosing(self.hit_test(x, y)?, &["input", "textarea"])
     }
 
     /// Whether the control accepts typed text, as opposed to being a button or a checkbox.
@@ -430,18 +384,19 @@ impl Page {
                 .attribute("type")
                 .unwrap_or("text")
                 .to_ascii_lowercase();
-            element.name == "input"
-                && !matches!(
-                    kind.as_str(),
-                    "submit"
-                        | "button"
-                        | "reset"
-                        | "checkbox"
-                        | "radio"
-                        | "hidden"
-                        | "image"
-                        | "file"
-                )
+            element.name == "textarea"
+                || element.name == "input"
+                    && !matches!(
+                        kind.as_str(),
+                        "submit"
+                            | "button"
+                            | "reset"
+                            | "checkbox"
+                            | "radio"
+                            | "hidden"
+                            | "image"
+                            | "file"
+                    )
         })
     }
 
@@ -452,10 +407,7 @@ impl Page {
 
     /// Moves keyboard focus to a form field, or away from all of them.
     pub fn focus(&mut self, field: Option<NodeId>) {
-        if field != self.focused {
-            self.focused = field;
-            self.relayout();
-        }
+        self.focused = field;
     }
 
     /// The current text of a form field: what was typed, or else its `value` attribute.
@@ -478,7 +430,7 @@ impl Page {
     /// Only forms that submit with GET are supported. `control` is the field
     /// that had focus or the button that was pressed.
     pub fn submit_url(&self, control: NodeId) -> Option<String> {
-        let form = self.enclosing(control, "form")?;
+        let form = self.enclosing(control, &["form"])?;
         let form_element = self.document.element(form)?;
         if form_element
             .attribute("method")
@@ -495,7 +447,7 @@ impl Page {
             let name = element.attribute("name").unwrap_or_default();
             if element.name != "input"
                 || name.is_empty()
-                || self.enclosing(id, "form") != Some(form)
+                || self.enclosing(id, &["form"]) != Some(form)
             {
                 continue;
             }
@@ -587,10 +539,13 @@ mod tests {
             second.map(|r| (r.x, r.y, r.width, r.height)),
             Some((8.0, 18.0, 784.0, 20.0))
         );
-        assert_eq!(page.bounds(cards[2]), None);
+        // An inline element is bounded by its box on the line; one that is not rendered has no bounds.
+        assert_eq!(page.bounds(cards[2]).map(|r| (r.x, r.y)), Some((8.0, 38.0)));
+        let title = page.document().find_element("title");
+        assert_eq!(title.and_then(|title| page.bounds(title)), None);
         assert_eq!(
             page.hit_test(20.0, 20.0)
-                .map(|node| page.enclosing(node, "div")),
+                .map(|node| page.enclosing(node, &["div"])),
             Some(Some(cards[1]))
         );
         Ok(())

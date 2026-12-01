@@ -13,9 +13,8 @@ use crate::error::{Error, Result};
 use crate::font::{Face, Fonts};
 use crate::image::Image;
 use crate::page::{Page, Viewport};
-use crate::paint::{self, TextStyle};
+use crate::label::{self as paint, Color, TextStyle};
 use crate::session::{self, History, Visit};
-use crate::style::Color;
 use crate::{net, url};
 
 /// Set this environment variable to a file path to save the first frame there and exit.

@@ -4,9 +4,9 @@
 //!
 //! 1. [`html`] parses markup into a [`dom::Document`].
 //! 2. [`css`] parses stylesheets and matches selectors.
-//! 3. [`style`] runs the cascade and computes a style for every node.
-//! 4. [`layout`] turns styled elements into positioned boxes.
-//! 5. [`paint`] draws those boxes into an [`image::Image`].
+//! 3. [`engine::cascade`] runs the cascade and computes a style for every node.
+//! 4. [`engine::layout`] turns styled elements into positioned fragments.
+//! 5. [`engine::paint`] draws those fragments into an [`image::Image`].
 //!
 //! [`page::Page`] wraps the whole pipeline behind one type. The [`chrome`],
 //! [`diff`] and [`report`] modules exist to check the result against a real
@@ -25,6 +25,7 @@
 //! assert_eq!(page.render().pixel(8, 8), Some([0, 128, 128, 255]));
 //! ```
 
+pub mod autohint;
 pub mod brotli;
 #[cfg(feature = "window")]
 pub mod browse;
@@ -35,17 +36,16 @@ pub mod dom;
 pub mod engine;
 pub mod error;
 pub mod font;
+pub mod gridfit;
 pub mod html;
 pub mod image;
-pub mod layout;
+pub mod label;
 pub mod net;
 pub mod page;
-pub mod paint;
 pub mod report;
 pub mod session;
 pub mod sfnt;
 pub mod shape;
-pub mod style;
 pub mod units;
 pub mod url;
 pub mod values;

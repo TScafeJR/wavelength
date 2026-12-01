@@ -1,8 +1,11 @@
 //! Block flow: children stack down the page and adjoining margins collapse.
 
-use super::{BoxFragment, Fragment, Layout, Model, Pending, Space, Strut};
+use std::rc::Rc;
+
+use super::{BoxFragment, Content, Fragment, LRect, Layout, Model, Pending, Sides, Space, Strut, TextFragment};
 use crate::dom::NodeId;
-use crate::engine::style::ComputedStyle;
+use crate::engine::style::{ComputedStyle, ListStyle};
+use crate::values::{CssColor, LengthPct};
 use crate::units::Lu;
 
 /// What laying out a block container's children produced.
@@ -176,6 +179,107 @@ impl Layout<'_> {
             bottom_strut: strut,
             empty,
         }
+    }
+
+    /// Adds the marker of a list item, outside its content box, beside the first line.
+    pub(crate) fn add_marker(&self, node: NodeId, frag: &mut BoxFragment) {
+        let style = Rc::clone(&frag.style);
+        if style.list_style == ListStyle::None {
+            return;
+        }
+        let metrics = self.fonts.metrics(&style);
+        let ascent = metrics.ascent as i32;
+        let content_left = frag.border.left + frag.padding.left;
+        let baseline = frag.first_baseline.unwrap_or_else(|| {
+            let line_height = match style.line_height {
+                crate::engine::style::LineHeight::Normal => metrics.line_spacing,
+                crate::engine::style::LineHeight::Number(factor) => factor * style.font_size,
+                crate::engine::style::LineHeight::Px(px) => px,
+            };
+            let half_leading = ((line_height - metrics.ascent - metrics.descent) / 2.0).floor();
+            frag.border.top + frag.padding.top + Lu::from_f32(metrics.ascent + half_leading)
+        });
+        if style.list_style == ListStyle::Decimal {
+            // The item's number among its siblings, honouring `start`.
+            let parent = self.doc.node(node).parent;
+            let start = parent
+                .and_then(|parent| self.doc.element(parent))
+                .and_then(|element| element.attribute("start"))
+                .and_then(|value| value.trim().parse::<i64>().ok())
+                .unwrap_or(1);
+            let before = parent.map_or(0, |parent| {
+                self.doc
+                    .node(parent)
+                    .children
+                    .iter()
+                    .take_while(|&&sibling| sibling != node)
+                    .filter(|&&sibling| self.tag(sibling) == "li")
+                    .count()
+            });
+            let shaped = Rc::new(self.fonts.shape(&style, &format!("{}. ", start + before as i64)));
+            let width = Lu::from_f32_ceil(shaped.width);
+            frag.children.push(Fragment::Text(TextFragment {
+                node,
+                style: Rc::clone(&style),
+                x: content_left - width,
+                baseline,
+                width,
+                ascent: Lu::from_f32(metrics.ascent),
+                descent: Lu::from_f32(metrics.descent),
+                glyphs: (0, shaped.glyphs.len()),
+                shaped,
+            }));
+            return;
+        }
+        // Chrome sizes bullets from the font's ascent and keeps them seven pixels from the text.
+        let offset = ascent * 2 / 3;
+        let size = (offset + 1) / 2;
+        let mut marker = ComputedStyle::inherit(&style);
+        let half = LengthPct { px: 0.0, pct: 50.0 };
+        if style.list_style != ListStyle::Square {
+            marker.radius_top_left = (half, half);
+            marker.radius_top_right = (half, half);
+            marker.radius_bottom_right = (half, half);
+            marker.radius_bottom_left = (half, half);
+        }
+        let mut border = Sides::default();
+        if style.list_style == ListStyle::Circle {
+            for (width, line) in [
+                (&mut marker.border_top_width, &mut marker.border_top_style),
+                (&mut marker.border_right_width, &mut marker.border_right_style),
+                (&mut marker.border_bottom_width, &mut marker.border_bottom_style),
+                (&mut marker.border_left_width, &mut marker.border_left_style),
+            ] {
+                *width = 1.0;
+                *line = crate::engine::style::BorderStyle::Solid;
+            }
+            border = Sides {
+                top: Lu::px(1),
+                right: Lu::px(1),
+                bottom: Lu::px(1),
+                left: Lu::px(1),
+            };
+        } else {
+            marker.background_color = CssColor::Rgba(style.color);
+        }
+        frag.children.push(Fragment::Box(BoxFragment {
+            node,
+            style: Rc::new(marker),
+            rect: LRect {
+                x: content_left - Lu::px(offset + 7),
+                y: baseline - Lu::px(ascent) + Lu::px(3 * (ascent - offset) / 2),
+                w: Lu::px(size),
+                h: Lu::px(size),
+            },
+            border,
+            padding: Sides::default(),
+            content: Content::Anonymous,
+            children: Vec::new(),
+            first_baseline: None,
+            last_baseline: None,
+            pending: Vec::new(),
+            content_size: (Lu::ZERO, Lu::ZERO),
+        }));
     }
 
     /// The min-content and max-content widths of a block container's content.

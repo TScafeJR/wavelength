@@ -486,6 +486,45 @@ fn paint_node(painter: &mut Painter<'_>, node: NodeId, parent: &Transform, opaci
     if !style.visible || path.segments.is_empty() {
         return;
     }
+    // Circles, ellipses and rectangles that stay axis-aligned are drawn analytically, as Chrome's shaders do.
+    let [a, b, c, d, e, f] = transform.m;
+    let analytic = (b == 0.0 && c == 0.0 && a > 0.0 && d > 0.0)
+        .then(|| match element.name.as_str() {
+            "circle" | "ellipse" => {
+                let (rx, ry) = if element.name == "circle" {
+                    (number("r"), number("r"))
+                } else {
+                    (number("rx"), number("ry"))
+                };
+                let (cx, cy) = (number("cx") * a + e, number("cy") * d + f);
+                Some((
+                    (cx - rx * a, cy - ry * d, cx + rx * a, cy + ry * d),
+                    [(rx * a, ry * d); 4],
+                ))
+            }
+            "rect" => {
+                let (x, y, width, height) =
+                    (number("x"), number("y"), number("width"), number("height"));
+                let (rx, ry) = (number("rx"), number("ry"));
+                let (rx, ry) = match (rx > 0.0, ry > 0.0) {
+                    (true, false) => (rx, rx),
+                    (false, true) => (ry, ry),
+                    _ => (rx, ry),
+                };
+                let (rx, ry) = (rx.min(width / 2.0) * a, ry.min(height / 2.0) * d);
+                Some((
+                    (
+                        x * a + e,
+                        y * d + f,
+                        (x + width) * a + e,
+                        (y + height) * d + f,
+                    ),
+                    [(rx, ry); 4],
+                ))
+            }
+            _ => None,
+        })
+        .flatten();
     let device = path.transformed(&transform);
     painter.set_transform(Transform::IDENTITY);
     if let Paint::Color(color) = style.fill {
@@ -499,7 +538,10 @@ fn paint_node(painter: &mut Painter<'_>, node: NodeId, parent: &Transform, opaci
         };
         if color.a > 0.0 {
             // An open contour is filled as if it were closed.
-            painter.fill_path(&device, rule, color, false);
+            match analytic {
+                Some((rect, radii)) => painter.fill_device_rounded(rect, radii, color),
+                None => painter.fill_path(&device, rule, color, true),
+            }
         }
     }
     if let Paint::Color(color) = style.stroke {

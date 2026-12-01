@@ -6,7 +6,9 @@ use std::rc::Rc;
 
 use super::cascade::StyleTree;
 use super::layout::{BoxFragment, Content, Fragment, LRect, TextFragment};
-use super::raster::{Canvas, FillRule, Mask, Path, Premul, Transform, fill, fill_overlapping};
+use super::raster::{
+    Canvas, FillRule, Mask, Path, Premul, Transform, fill, fill_sampled, rounded_rect_mask,
+};
 use super::style::{BorderStyle, ComputedStyle, Image as CssImage, Position, TransformOp};
 use super::text::FontContext;
 use crate::dom::{Document, NodeId};
@@ -208,19 +210,29 @@ impl<'a> Painter<'a> {
     }
 
     /// Fills a path given in the current coordinate space.
-    pub(crate) fn fill_path(
-        &mut self,
-        path: &Path,
-        rule: FillRule,
-        color: Rgba,
-        overlapping: bool,
-    ) {
+    pub(crate) fn fill_path(&mut self, path: &Path, rule: FillRule, color: Rgba, sampled: bool) {
         let device = path.transformed(&self.transform);
-        let mask = if overlapping {
-            fill_overlapping(&device, self.bounds())
+        // Chrome recognises a rectangle and draws it with its analytic rectangle shader.
+        if sampled && let Some(rect) = device.as_rect() {
+            self.fill_device_rounded(rect, [(0.0, 0.0); 4], color);
+            return;
+        }
+        let mask = if sampled {
+            fill_sampled(&device, rule, self.bounds())
         } else {
             fill(&device, rule, self.bounds())
         };
+        self.fill_mask(&mask, Premul::from_rgba(color));
+    }
+
+    /// Fills an axis-aligned ellipse or rounded rectangle given in device pixels.
+    pub(crate) fn fill_device_rounded(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        radii: [(f32, f32); 4],
+        color: Rgba,
+    ) {
+        let mask = rounded_rect_mask(rect, &radii, None, self.bounds());
         self.fill_mask(&mask, Premul::from_rgba(color));
     }
 
@@ -241,30 +253,61 @@ impl<'a> Painter<'a> {
 
     /// Fills a pixel-snapped rectangle with optional corner radii.
     fn fill_box(&mut self, rect: (i32, i32, i32, i32), radii: [(f32, f32); 4], color: Rgba) {
+        self.fill_ring(rect, radii, None, color);
+    }
+
+    /// Fills a rounded rectangle, leaving out a rounded hole when one is given.
+    fn fill_ring(
+        &mut self,
+        rect: (i32, i32, i32, i32),
+        radii: [(f32, f32); 4],
+        hole: Option<((i32, i32, i32, i32), [(f32, f32); 4])>,
+        color: Rgba,
+    ) {
         if color.a <= 0.0 || rect.2 <= rect.0 || rect.3 <= rect.1 {
             return;
         }
         let rounded = radii.iter().any(|radius| radius.0 > 0.0 && radius.1 > 0.0);
-        if self.transform.is_integer_translation() && !rounded {
-            let (dx, dy) = (self.transform.m[4] as i32, self.transform.m[5] as i32);
-            self.fill_pixels(
-                (rect.0 + dx, rect.1 + dy, rect.2 + dx, rect.3 + dy),
-                Premul::from_rgba(color),
-            );
+        let as_f32 = |r: (i32, i32, i32, i32), dx: f32, dy: f32| {
+            (
+                r.0 as f32 + dx,
+                r.1 as f32 + dy,
+                r.2 as f32 + dx,
+                r.3 as f32 + dy,
+            )
+        };
+        if self.transform.is_integer_translation() {
+            let (dx, dy) = (self.transform.m[4], self.transform.m[5]);
+            if !rounded && hole.is_none() {
+                let (dx, dy) = (dx as i32, dy as i32);
+                self.fill_pixels(
+                    (rect.0 + dx, rect.1 + dy, rect.2 + dx, rect.3 + dy),
+                    Premul::from_rgba(color),
+                );
+                return;
+            }
+            let hole = hole.map(|(inner, inner_radii)| (as_f32(inner, dx, dy), inner_radii));
+            let mask = rounded_rect_mask(as_f32(rect, dx, dy), &radii, hole, self.bounds());
+            self.fill_mask(&mask, Premul::from_rgba(color));
             return;
         }
-        let (x, y, w, h) = (
-            rect.0 as f32,
-            rect.1 as f32,
-            (rect.2 - rect.0) as f32,
-            (rect.3 - rect.1) as f32,
-        );
-        let path = if rounded {
-            Path::rounded_rect(x, y, w, h, radii)
-        } else {
-            Path::rect(x, y, w, h)
+        let to_path = |r: (i32, i32, i32, i32), radii: [(f32, f32); 4]| {
+            Path::rounded_rect(
+                r.0 as f32,
+                r.1 as f32,
+                (r.2 - r.0) as f32,
+                (r.3 - r.1) as f32,
+                radii,
+            )
         };
-        self.fill_path(&path, FillRule::NonZero, color, false);
+        let mut path = to_path(rect, radii);
+        if let Some((inner, inner_radii)) = hole
+            && inner.2 > inner.0
+            && inner.3 > inner.1
+        {
+            path.segments.extend(to_path(inner, inner_radii).segments);
+        }
+        self.fill_path(&path, FillRule::EvenOdd, color, false);
     }
 
     /// Intersects the clip with a box, returning the clip to restore afterwards.
@@ -287,8 +330,13 @@ impl<'a> Painter<'a> {
                 clip.3.min(rect.3 + dy),
             );
             if rounded {
-                let path = Path::rounded_rect(x, y, w, h, radii).transformed(&self.transform);
-                let mask = fill(&path, FillRule::NonZero, self.bounds());
+                let device = (
+                    x + dx as f32,
+                    y + dy as f32,
+                    x + w + dx as f32,
+                    y + h + dy as f32,
+                );
+                let mask = rounded_rect_mask(device, &radii, None, self.bounds());
                 self.clip.masks.push(Rc::new(mask));
             }
         } else {
@@ -640,12 +688,16 @@ impl<'a> Painter<'a> {
                     (0.0, 0.0)
                 }
             });
-            let mut path = Path::rounded_rect(rect.0, rect.1, rect.2, rect.3, grown);
+            let path = Path::rounded_rect(rect.0, rect.1, rect.2, rect.3, grown);
             if shadow.blur <= 0.0 {
                 // The shadow is only seen outside the box, so the box is cut out of it.
-                let hole = Path::rounded_rect(outer.0 as f32, outer.1 as f32, width, height, radii);
-                path.segments.extend(hole.segments);
-                self.fill_path(&path, FillRule::EvenOdd, color, false);
+                let shadow_rect = (
+                    rect.0.round() as i32,
+                    rect.1.round() as i32,
+                    (rect.0 + rect.2).round() as i32,
+                    (rect.1 + rect.3).round() as i32,
+                );
+                self.fill_ring(shadow_rect, grown, Some((outer, radii)), color);
             } else {
                 self.blurred_shadow(&path, shadow.blur, color, Some((outer, radii)));
             }
@@ -653,7 +705,42 @@ impl<'a> Painter<'a> {
 
         if self.skip_background != Some(frag.node) {
             let background = style.background_color.resolve(style.color);
-            self.fill_box(outer, radii, background);
+            // Under an opaque rounded border Chrome shrinks the background by half the
+            // border width, so that it cannot bleed through the antialiased outer edge.
+            let widths = [
+                frag.border.top.round(),
+                frag.border.right.round(),
+                frag.border.bottom.round(),
+                frag.border.left.round(),
+            ];
+            let rounded = radii.iter().any(|radius| radius.0 > 0.0 && radius.1 > 0.0);
+            let colors = [
+                style.border_top_color,
+                style.border_right_color,
+                style.border_bottom_color,
+                style.border_left_color,
+            ];
+            let obscured = rounded
+                && widths.iter().all(|width| *width > 0)
+                && colors
+                    .iter()
+                    .all(|color| color.resolve(style.color).a >= 1.0)
+                && self.transform.is_integer_translation();
+            if obscured && background.a > 0.0 {
+                let half = widths.map(|width| width as f32 / 2.0);
+                let (dx, dy) = (self.transform.m[4], self.transform.m[5]);
+                let rect = (
+                    outer.0 as f32 + half[3] + dx,
+                    outer.1 as f32 + half[0] + dy,
+                    outer.2 as f32 - half[1] + dx,
+                    outer.3 as f32 - half[2] + dy,
+                );
+                let inner_radii = Self::inner_radii(radii, half[0], half[1], half[2], half[3]);
+                let mask = rounded_rect_mask(rect, &inner_radii, None, self.bounds());
+                self.fill_mask(&mask, Premul::from_rgba(background));
+            } else {
+                self.fill_box(outer, radii, background);
+            }
         }
         for image in style.background_image.iter().rev() {
             self.paint_gradient(image, outer, radii, style);
@@ -665,20 +752,42 @@ impl<'a> Painter<'a> {
             if color.a <= 0.0 {
                 continue;
             }
-            let saved = self.push_clip(outer, radii);
+            // Inset shadows are cast by the padding edge, inside the border.
+            let widths = [
+                frag.border.top.round(),
+                frag.border.right.round(),
+                frag.border.bottom.round(),
+                frag.border.left.round(),
+            ];
+            let inner = (
+                outer.0 + widths[3],
+                outer.1 + widths[0],
+                outer.2 - widths[1],
+                outer.3 - widths[2],
+            );
+            let inner_radii = Self::inner_radii(
+                radii,
+                widths[0] as f32,
+                widths[1] as f32,
+                widths[2] as f32,
+                widths[3] as f32,
+            );
+            let (inner_w, inner_h) = ((inner.2 - inner.0) as f32, (inner.3 - inner.1) as f32);
+            let saved = self.push_clip(inner, inner_radii);
             let big = 4.0 * shadow.blur + shadow.spread.abs() + 64.0;
             let mut path = Path::rect(
-                outer.0 as f32 - big,
-                outer.1 as f32 - big,
-                width + 2.0 * big,
-                height + 2.0 * big,
+                inner.0 as f32 - big,
+                inner.1 as f32 - big,
+                inner_w + 2.0 * big,
+                inner_h + 2.0 * big,
             );
             let hole = Path::rounded_rect(
-                outer.0 as f32 + shadow.x + shadow.spread,
-                outer.1 as f32 + shadow.y + shadow.spread,
-                (width - 2.0 * shadow.spread).max(0.0),
-                (height - 2.0 * shadow.spread).max(0.0),
-                radii.map(|(h, v)| ((h - shadow.spread).max(0.0), (v - shadow.spread).max(0.0))),
+                inner.0 as f32 + shadow.x + shadow.spread,
+                inner.1 as f32 + shadow.y + shadow.spread,
+                (inner_w - 2.0 * shadow.spread).max(0.0),
+                (inner_h - 2.0 * shadow.spread).max(0.0),
+                inner_radii
+                    .map(|(h, v)| ((h - shadow.spread).max(0.0), (v - shadow.spread).max(0.0))),
             );
             path.segments.extend(hole.segments);
             if shadow.blur <= 0.0 {
@@ -840,31 +949,14 @@ impl<'a> Painter<'a> {
             outer.3 - widths[2],
         );
         if uniform && (rounded || !self.transform.is_integer_translation()) {
-            let mut path = Path::rounded_rect(
-                outer.0 as f32,
-                outer.1 as f32,
-                (outer.2 - outer.0) as f32,
-                (outer.3 - outer.1) as f32,
+            let inner_radii = Self::inner_radii(
                 radii,
+                widths[0] as f32,
+                widths[1] as f32,
+                widths[2] as f32,
+                widths[3] as f32,
             );
-            if inner.2 > inner.0 && inner.3 > inner.1 {
-                let inner_radii = Self::inner_radii(
-                    radii,
-                    widths[0] as f32,
-                    widths[1] as f32,
-                    widths[2] as f32,
-                    widths[3] as f32,
-                );
-                let hole = Path::rounded_rect(
-                    inner.0 as f32,
-                    inner.1 as f32,
-                    (inner.2 - inner.0) as f32,
-                    (inner.3 - inner.1) as f32,
-                    inner_radii,
-                );
-                path.segments.extend(hole.segments);
-            }
-            self.fill_path(&path, FillRule::EvenOdd, colors[0], false);
+            self.fill_ring(outer, radii, Some((inner, inner_radii)), colors[0]);
             return;
         }
         // Straight sides, each a rectangle; the top and bottom take the corners.
@@ -980,6 +1072,23 @@ impl<'a> Painter<'a> {
             }
             stops[stops.len() - 1].1
         };
+        // Chrome dithers gradients with an 8x8 ordered matrix, half a level either way.
+        let dither = |color: Premul, x: i32, y: i32| -> Premul {
+            let (x, y) = (x as u32, y as u32);
+            let m = (y & 1) << 5
+                | (x & 1) << 4
+                | (y & 2) << 2
+                | (x & 2) << 1
+                | (y & 4) >> 1
+                | (x & 4) >> 2;
+            let offset = (m as f32 / 64.0 - 63.0 / 128.0) / 255.0;
+            Premul {
+                r: (color.r + offset).clamp(0.0, color.a),
+                g: (color.g + offset).clamp(0.0, color.a),
+                b: (color.b + offset).clamp(0.0, color.a),
+                a: color.a,
+            }
+        };
         let bounds = self.bounds();
         let x_range = (rect.0 + dx).max(bounds.0)..(rect.2 + dx).min(bounds.2);
         let y_range = (rect.1 + dy).max(bounds.1)..(rect.3 + dy).min(bounds.3);
@@ -1010,7 +1119,7 @@ impl<'a> Painter<'a> {
                     for x in x_range.clone() {
                         let (px, py) = ((x - dx) as f32 + 0.5 - cx, (y - dy) as f32 + 0.5 - cy);
                         let t = (px * sin - py * cos) / length.max(1e-6) + 0.5;
-                        let color = color_at(&stops, t);
+                        let color = dither(color_at(&stops, t), x, y);
                         let coverage = self.clip_coverage(x, y);
                         if color.a > 0.0 && coverage > 0.0 {
                             self.canvas
@@ -1050,7 +1159,7 @@ impl<'a> Painter<'a> {
                             (y - dy - rect.1) as f32 + 0.5 - cy,
                         );
                         let t = ((px / rx.max(1e-6)).powi(2) + (py / ry.max(1e-6)).powi(2)).sqrt();
-                        let color = color_at(&stops, t);
+                        let color = dither(color_at(&stops, t), x, y);
                         let coverage = self.clip_coverage(x, y);
                         if color.a > 0.0 && coverage > 0.0 {
                             self.canvas
@@ -1113,20 +1222,13 @@ impl<'a> Painter<'a> {
     }
 
     fn glyph_path(&self, font: usize, glyph: u16, size: f32, x: f32, y: f32) -> Path {
-        let (commands, units_per_em) = self.scene.fonts.outline(font, glyph);
-        let scale = size / units_per_em;
         let mut path = Path::new();
-        for command in commands {
+        for command in self.scene.fonts.glyph_path(font, glyph, size) {
             match command {
-                PathCommand::MoveTo(px, py) => path.move_to(x + px * scale, y - py * scale),
-                PathCommand::LineTo(px, py) => path.line_to(x + px * scale, y - py * scale),
+                PathCommand::MoveTo(px, py) => path.move_to(x + px, y - py),
+                PathCommand::LineTo(px, py) => path.line_to(x + px, y - py),
                 PathCommand::QuadTo(cx, cy, px, py) => {
-                    path.quad_to(
-                        x + cx * scale,
-                        y - cy * scale,
-                        x + px * scale,
-                        y - py * scale,
-                    );
+                    path.quad_to(x + cx, y - cy, x + px, y - py);
                 }
                 PathCommand::Close => path.close(),
             }
@@ -1136,7 +1238,10 @@ impl<'a> Painter<'a> {
 
     fn paint_text(&mut self, text: &TextFragment) {
         let style = &text.style;
-        if !style.visible || style.color.a <= 0.0 {
+        if !style.visible
+            || style.color.a <= 0.0
+            || std::env::var_os("WAVELENGTH_NO_TEXT").is_some()
+        {
             return;
         }
         let glyphs = &text.shaped.glyphs[text.glyphs.0..text.glyphs.1];

@@ -393,7 +393,14 @@ impl Units {
                     px: a.px + sign * b.px,
                     pct: a.pct + sign * b.pct,
                 }),
-                // Chrome accepts a bare zero next to lengths in some legacy paths; be strict.
+                // A registered `<length>` property with initial value `0` substitutes as a bare zero.
+                (Some(Numeric::Length(a)), Numeric::Number(b)) if b == 0.0 => Numeric::Length(a),
+                (Some(Numeric::Number(a)), Numeric::Length(b)) if a == 0.0 => {
+                    Numeric::Length(LengthPct {
+                        px: sign * b.px,
+                        pct: sign * b.pct,
+                    })
+                }
                 _ => return None,
             });
         }
@@ -632,6 +639,8 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
         Some(token) => none_or(token, &|t| units.fraction(t))?.clamp(0.0, 1.0),
         None => 1.0,
     };
+    // Chrome keeps the alpha of legacy colour syntaxes in eight bits.
+    let legacy_alpha = (alpha * 255.0).round() / 255.0;
     let number_or_percent = |token: &Token, full: f32| match units.numeric(token)? {
         Numeric::Number(n) => Some(n),
         Numeric::Length(l) if l.px == 0.0 => Some(l.pct / 100.0 * full),
@@ -647,7 +656,7 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
                 channel(parts[0])?,
                 channel(parts[1])?,
                 channel(parts[2])?,
-                alpha,
+                legacy_alpha,
             )
         }
         "hsl" | "hsla" => {
@@ -655,7 +664,7 @@ fn color_function(name: &str, arguments: &[Token], units: &Units) -> Option<CssC
             let saturation = none_or(parts[1], &|t| number_or_percent(t, 100.0))? / 100.0;
             let lightness = none_or(parts[2], &|t| number_or_percent(t, 100.0))? / 100.0;
             let (r, g, b) = hsl_to_rgb(hue, saturation.clamp(0.0, 1.0), lightness.clamp(0.0, 1.0));
-            Rgba::new(r, g, b, alpha)
+            Rgba::new(r, g, b, legacy_alpha)
         }
         "oklab" => {
             let l = none_or(parts[0], &|t| number_or_percent(t, 1.0))?;

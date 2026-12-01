@@ -307,6 +307,36 @@ impl Path {
         contours
     }
 
+    /// The rectangle this path is, as (left, top, right, bottom), if it is one axis-aligned rectangle.
+    pub fn as_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let contours = self.flatten();
+        let [(points, _)] = &contours[..] else {
+            return None;
+        };
+        let mut points = points.clone();
+        if points.len() == 5 && points.first() == points.last() {
+            points.pop();
+        }
+        if points.len() != 4 {
+            return None;
+        }
+        let aligned = (0..4).all(|index| {
+            let (a, b) = (points[index], points[(index + 1) % 4]);
+            (a.0 == b.0) != (a.1 == b.1)
+        });
+        if !aligned {
+            return None;
+        }
+        let xs = points.iter().map(|point| point.0);
+        let ys = points.iter().map(|point| point.1);
+        Some((
+            xs.clone().fold(f32::MAX, f32::min),
+            ys.clone().fold(f32::MAX, f32::min),
+            xs.fold(f32::MIN, f32::max),
+            ys.fold(f32::MIN, f32::max),
+        ))
+    }
+
     /// The outline of the path stroked with the given pen, as a path to fill with the non-zero rule.
     ///
     /// `cap` is 0 for butt, 1 for round, 2 for square; `join` is 0 for miter, 1 for round, 2 for bevel.
@@ -490,6 +520,131 @@ impl Mask {
     }
 }
 
+/// The coverage of a rounded rectangle at a pixel centre, the way Chrome's GPU rasteriser computes it:
+/// full inside the straight edges, and in each corner half a pixel around an approximate distance to the ellipse.
+///
+/// `rect` is (left, top, right, bottom) and `radii` are (rx, ry) for the
+/// top-left, top-right, bottom-right and bottom-left corners.
+pub fn rounded_rect_coverage(
+    x: f32,
+    y: f32,
+    rect: (f32, f32, f32, f32),
+    radii: &[(f32, f32); 4],
+) -> f32 {
+    let (left, top, right, bottom) = rect;
+    // Straight edges are half a pixel wide ramps, which is a hard edge on whole-pixel boxes.
+    let edge = (x - left + 0.5)
+        .min(right - x + 0.5)
+        .min(y - top + 0.5)
+        .min(bottom - y + 0.5)
+        .clamp(0.0, 1.0);
+    if edge <= 0.0 {
+        return 0.0;
+    }
+    // Beyond a square corner the distance is to the corner point itself.
+    let (out_x, out_y) = ((left - x).max(x - right), (top - y).max(y - bottom));
+    if out_x > 0.0 && out_y > 0.0 {
+        let sharp = |radius: (f32, f32)| radius.0 <= 0.0 || radius.1 <= 0.0;
+        let which = match (x < left, y < top) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        if sharp(radii[which]) {
+            return (0.5 - (out_x * out_x + out_y * out_y).sqrt()).clamp(0.0, 1.0);
+        }
+    }
+    let corner =
+        |(rx, ry): (f32, f32), cx: f32, cy: f32, inside_x: bool, inside_y: bool| -> Option<f32> {
+            if rx <= 0.0 || ry <= 0.0 || inside_x || inside_y {
+                return None;
+            }
+            let (dx, dy) = (x - cx, y - cy);
+            let (zx, zy) = (dx / (rx * rx), dy / (ry * ry));
+            let implicit = dx * zx + dy * zy - 1.0;
+            let gradient = 4.0 * (zx * zx + zy * zy);
+            let distance = implicit / gradient.max(1e-12).sqrt();
+            Some((0.5 - distance).clamp(0.0, 1.0))
+        };
+    let [tl, tr, br, bl] = *radii;
+    let covered = corner(
+        tl,
+        left + tl.0,
+        top + tl.1,
+        x >= left + tl.0,
+        y >= top + tl.1,
+    )
+    .or_else(|| {
+        corner(
+            tr,
+            right - tr.0,
+            top + tr.1,
+            x <= right - tr.0,
+            y >= top + tr.1,
+        )
+    })
+    .or_else(|| {
+        corner(
+            br,
+            right - br.0,
+            bottom - br.1,
+            x <= right - br.0,
+            y <= bottom - br.1,
+        )
+    })
+    .or_else(|| {
+        corner(
+            bl,
+            left + bl.0,
+            bottom - bl.1,
+            x >= left + bl.0,
+            y <= bottom - bl.1,
+        )
+    });
+    match covered {
+        Some(coverage) => coverage.min(edge),
+        None => edge,
+    }
+}
+
+/// The coverage mask of a rounded rectangle, optionally with a rounded hole cut out of it.
+pub fn rounded_rect_mask(
+    rect: (f32, f32, f32, f32),
+    radii: &[(f32, f32); 4],
+    hole: Option<((f32, f32, f32, f32), [(f32, f32); 4])>,
+    bounds: (i32, i32, i32, i32),
+) -> Mask {
+    let x0 = (rect.0.floor() as i32).max(bounds.0);
+    let y0 = (rect.1.floor() as i32).max(bounds.1);
+    let x1 = (rect.2.ceil() as i32).min(bounds.2);
+    let y1 = (rect.3.ceil() as i32).min(bounds.3);
+    if x1 <= x0 || y1 <= y0 {
+        return Mask::default();
+    }
+    let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut data = Vec::with_capacity(width * height);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let mut coverage = rounded_rect_coverage(cx, cy, rect, radii);
+            if coverage > 0.0
+                && let Some((inner, inner_radii)) = &hole
+            {
+                coverage *= 1.0 - rounded_rect_coverage(cx, cy, *inner, inner_radii);
+            }
+            data.push(coverage);
+        }
+    }
+    Mask {
+        x: x0,
+        y: y0,
+        width,
+        height,
+        data,
+    }
+}
+
 /// The fill rule for overlapping contours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FillRule {
@@ -642,19 +797,23 @@ fn accumulate(
     }
 }
 
-/// Rasterises a path whose pieces overlap, such as a stroke outline, under the non-zero rule.
+/// Rasterises a path the way Chrome draws vector paths: every vertex is first
+/// snapped to the nearest quarter pixel vertically, as Skia's analytic rasteriser
+/// does, and coverage is then the area of the snapped shape.
 ///
-/// Rows are sampled sixteen times; coverage along each sample row is exact.
-pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
-    const SAMPLES: usize = 16;
-    let contours = path.flatten();
+/// Unlike [`fill`], this follows the winding of overlapping pieces, so it also
+/// suits stroke outlines. Rows are sampled finely enough to stand in for exact area.
+pub fn fill_sampled(path: &Path, rule: FillRule, bounds: (i32, i32, i32, i32)) -> Mask {
+    const SAMPLES: usize = 32;
+    let mut contours = path.flatten();
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for (points, _) in &contours {
-        for &(x, y) in points {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
+    for (points, _) in &mut contours {
+        for (x, y) in points.iter_mut() {
+            *y = (*y * 4.0 + 0.5).floor() / 4.0;
+            min_x = min_x.min(*x);
+            min_y = min_y.min(*y);
+            max_x = max_x.max(*x);
+            max_y = max_y.max(*y);
         }
     }
     if min_x > max_x
@@ -690,18 +849,23 @@ pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
             let y = y0 as f32 + row as f32 + (sample as f32 + 0.5) * weight;
             crossings.clear();
             for &(top, bottom, direction) in &edges {
-                if y >= top.1 && y < bottom.1 {
+                // An edge covers the sample rows in (top, bottom].
+                if y > top.1 && y <= bottom.1 {
                     let x = top.0 + (y - top.1) * (bottom.0 - top.0) / (bottom.1 - top.1);
                     crossings.push((x, direction));
                 }
             }
             crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut winding = 0;
+            let mut winding = 0i32;
+            let inside = |winding: i32| match rule {
+                FillRule::NonZero => winding != 0,
+                FillRule::EvenOdd => winding % 2 != 0,
+            };
             let mut span_start = 0.0f32;
             for &(x, direction) in &crossings {
-                let was_inside = winding != 0;
+                let was_inside = inside(winding);
                 winding += direction;
-                let is_inside = winding != 0;
+                let is_inside = inside(winding);
                 if !was_inside && is_inside {
                     span_start = x;
                 } else if was_inside && !is_inside {
@@ -725,7 +889,8 @@ pub fn fill_overlapping(path: &Path, bounds: (i32, i32, i32, i32)) -> Mask {
         }
     }
     for value in &mut data {
-        *value = value.min(1.0);
+        // Skia turns coverage into alpha in 256ths, saturating at 255.
+        *value = (*value * 256.0).round().min(255.0) / 255.0;
     }
     Mask {
         x: x0,

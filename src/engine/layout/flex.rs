@@ -616,11 +616,16 @@ impl Layout<'_> {
                 })
                 .sum();
             let (mut cursor, mut between) = (Lu::ZERO, Lu::ZERO);
+            // Space-between offsets come from the running total, so their rounding never adds up.
+            let mut space_between: Option<i32> = None;
+            let mut placed = 0i64;
             if auto_margins == 0 || free.0 <= 0 {
                 match style.justify_content {
                     Align::Center => cursor = free / 2,
                     Align::End => cursor = free,
-                    Align::SpaceBetween if count > 1 && free.0 > 0 => between = free / (count - 1),
+                    Align::SpaceBetween if count > 1 && free.0 > 0 => {
+                        space_between = Some(count - 1)
+                    }
                     Align::SpaceAround if free.0 > 0 => {
                         between = free / count;
                         cursor = between / 2;
@@ -647,7 +652,15 @@ impl Layout<'_> {
                 if item.model.margin[start].is_none() {
                     cursor += auto_share;
                 }
-                item.main_pos = cursor + margin_start;
+                let spread = match space_between {
+                    Some(gaps) => {
+                        let scaled = i64::from(free.0) * placed * 2 / i64::from(gaps);
+                        Lu(((scaled + 1) / 2) as i32)
+                    }
+                    None => Lu::ZERO,
+                };
+                placed += 1;
+                item.main_pos = cursor + margin_start + spread;
                 cursor += margin_start + item.main + margin_end + main_gap + between;
                 if item.model.margin[end].is_none() {
                     cursor += auto_share;
