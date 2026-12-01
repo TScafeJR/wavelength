@@ -261,29 +261,11 @@ impl Page {
             root: self.fragments.as_ref(),
         };
         let height = if full {
-            fn bottom(frag: &BoxFragment) -> i32 {
-                let own = frag.rect.bottom().ceil();
-                frag.children
-                    .iter()
-                    .filter_map(|child| match child {
-                        crate::engine::layout::Fragment::Box(child)
-                            if !child.style.overflow_y.clips() || true =>
-                        {
-                            Some(bottom(child))
-                        }
-                        _ => None,
-                    })
-                    .fold(own, i32::max)
-            }
-            self.fragments
+            let content = self
+                .fragments
                 .as_ref()
-                .map_or(0, |root| {
-                    root.rect
-                        .bottom()
-                        .ceil()
-                        .max(bottom(root).min(root.rect.bottom().ceil()))
-                })
-                .max(self.viewport.height as i32) as u32
+                .map_or(0, |root| root.rect.bottom().round());
+            content.max(self.viewport.height as i32) as u32
         } else {
             self.viewport.height
         };

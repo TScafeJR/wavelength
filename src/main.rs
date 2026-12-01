@@ -59,6 +59,7 @@ fn run(arguments: Vec<String>) -> Result<()> {
         "browse" => browse(arguments.collect()),
         "styles" => styles(parse_options(arguments)?),
         "boxes" => boxes(parse_options(arguments)?),
+        "texts" => texts(parse_options(arguments)?),
         "" | "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())
@@ -272,6 +273,50 @@ fn boxes(options: Options) -> Result<()> {
             )),
             None => out.push_str(&format!("\n[\"{}\"]", element.name)),
         }
+    }
+    out.push_str("\n]");
+    println!("{out}");
+    Ok(())
+}
+
+fn texts(options: Options) -> Result<()> {
+    use wavelength::engine::layout::{BoxFragment, Fragment};
+    let target = url::from_input(&options.pages[0].to_string_lossy());
+    let page = Page::fetch(&target, options.viewport)?;
+    let mut out = String::from("[");
+    fn walk(frag: &BoxFragment, out: &mut String) {
+        for child in &frag.children {
+            match child {
+                Fragment::Box(child) => walk(child, out),
+                Fragment::Text(text) => {
+                    let glyphs = &text.shaped.glyphs[text.glyphs.0..text.glyphs.1];
+                    let start = glyphs.first().map_or(0, |g| g.cluster as usize);
+                    let end = text
+                        .shaped
+                        .glyphs
+                        .get(text.glyphs.1)
+                        .map_or(text.shaped.text.len(), |g| g.cluster as usize);
+                    let content: String = text.shaped.text[start..end]
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                        .collect();
+                    if out.len() > 1 {
+                        out.push(',');
+                    }
+                    out.push_str(&format!(
+                        "\n[{},{},{},{},\"{}\"]",
+                        text.x.to_f64(),
+                        (text.baseline - text.ascent).to_f64(),
+                        text.width.to_f64(),
+                        (text.ascent + text.descent).to_f64(),
+                        content.replace('"', "\\\"")
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(root) = page.fragments() {
+        walk(root, &mut out);
     }
     out.push_str("\n]");
     println!("{out}");

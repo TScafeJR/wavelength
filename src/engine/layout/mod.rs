@@ -805,6 +805,20 @@ impl<'a> Layout<'a> {
             None => self.clamp_h(style, &model, inner_h + extra_h, space.pct_h),
         };
         frag.rect.h = height;
+        // A button centres its content vertically when it is taller than the content.
+        if self.tag(node) == "button"
+            && matches!(
+                style.display,
+                Display::Block | Display::InlineBlock | Display::FlowRoot
+            )
+        {
+            let spare = height - extra_h - inner_h;
+            if spare.0 > 0 {
+                block::shift_children(&mut frag, 0, Lu::ZERO, spare / 2);
+                frag.first_baseline = frag.first_baseline.map(|baseline| baseline + spare / 2);
+                frag.last_baseline = frag.last_baseline.map(|baseline| baseline + spare / 2);
+            }
+        }
         if frag.rect.h.0 > 0 || extra_h.0 > 0 {
             collapses_through = false;
         }

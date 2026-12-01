@@ -509,6 +509,12 @@ impl FontContext {
             .iter()
             .map(|&(tag, value)| Feature { tag, value })
             .collect();
+        // Letter spacing switches optional ligatures off, as the CSS specification asks.
+        if style.letter_spacing != 0.0 {
+            for tag in [*b"liga", *b"clig"] {
+                features.push(Feature { tag, value: 0 });
+            }
+        }
         if style.tabular_nums {
             features.push(Feature {
                 tag: *b"tnum",

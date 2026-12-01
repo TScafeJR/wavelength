@@ -85,6 +85,8 @@ struct Line {
     /// Whether the line ends the paragraph or was ended by a forced break.
     last: bool,
     block: Option<NodeId>,
+    /// Where the next line starts.
+    next: Option<(usize, usize)>,
 }
 
 struct Snapshot {
@@ -252,14 +254,16 @@ impl Layout<'_> {
         atomics: &mut HashMap<usize, Laid>,
         layout_w: Lu,
         pct_h: Option<Lu>,
+        hang: bool,
+        start: ((usize, usize), &[usize]),
     ) -> Vec<Line> {
         let items = &items.items;
         let mut lines: Vec<Line> = Vec::new();
         let mut pieces: Vec<Piece> = Vec::new();
-        let mut open: Vec<usize> = Vec::new();
-        let mut line_open: Vec<usize> = Vec::new();
+        let mut open: Vec<usize> = start.1.to_vec();
+        let mut line_open: Vec<usize> = start.1.to_vec();
         let mut snapshot: Option<Snapshot> = None;
-        let mut cursor = (0usize, 0usize);
+        let mut cursor = start.0;
 
         let width_of = |pieces: &[Piece], atomics: &HashMap<usize, Laid>, trailing: bool| -> Lu {
             let last_text = pieces
@@ -320,10 +324,16 @@ impl Layout<'_> {
                 open: std::mem::replace(line_open, next_open),
                 last,
                 block,
+                next: None,
             });
         };
 
         while cursor.0 < items.len() {
+            if let Some(line) = lines.last_mut()
+                && line.next.is_none()
+            {
+                line.next = Some(cursor);
+            }
             let (index, segment_index) = cursor;
             match &items[index] {
                 Item::Text { segments, .. } => {
@@ -364,7 +374,7 @@ impl Layout<'_> {
                             },
                         }),
                     }
-                    if !segment.space && width_of(&pieces, atomics, false) > avail {
+                    if (!segment.space || !hang) && width_of(&pieces, atomics, !hang) > avail {
                         if let Some(snap) = snapshot.take() {
                             pieces.truncate(snap.pieces);
                             if let (Some(last), Some(slot)) = (snap.last, pieces.last_mut()) {
@@ -480,6 +490,7 @@ impl Layout<'_> {
         line: &Line,
         atomics: &HashMap<usize, Laid>,
         layout_w: Lu,
+        reshaped: Option<&Rc<ShapedText>>,
     ) -> Lu {
         let mut total = Lu::ZERO;
         let last_text = line
@@ -495,7 +506,10 @@ impl Layout<'_> {
             total += match piece {
                 Piece::Text { width, trim, .. } => {
                     let hangs = Some(index) == last_text && !content_after;
-                    Lu::from_f32_ceil(if hangs { trim.1 } else { *width })
+                    match reshaped.filter(|_| hangs) {
+                        Some(reshaped) => Lu::from_f32_ceil(reshaped.width),
+                        None => Lu::from_f32_ceil(if hangs { trim.1 } else { *width }),
+                    }
                 }
                 Piece::Open(item) | Piece::Close(item) => {
                     let Item::Open { style, .. } = &items.items[*item] else {
@@ -517,12 +531,65 @@ impl Layout<'_> {
         total
     }
 
+    /// Shapes the last text of a line again without the space that was trimmed from its end.
+    ///
+    /// Chrome does this wherever the space is removed rather than left hanging:
+    /// everywhere except a wrapped line of start-aligned text.
+    fn reshape_line_end(
+        &self,
+        items: &InlineItems,
+        line: &Line,
+        start_aligned: bool,
+    ) -> Option<Rc<ShapedText>> {
+        if start_aligned && !line.last {
+            return None;
+        }
+        let index = line
+            .pieces
+            .iter()
+            .rposition(|piece| matches!(piece, Piece::Text { .. }))?;
+        if line.pieces[index + 1..]
+            .iter()
+            .any(|piece| matches!(piece, Piece::Atomic(_)))
+        {
+            return None;
+        }
+        let Piece::Text {
+            item, glyphs, trim, ..
+        } = &line.pieces[index]
+        else {
+            return None;
+        };
+        let Item::Text { style, shaped, .. } = &items.items[*item] else {
+            return None;
+        };
+        if trim.0 >= glyphs.1 || trim.0 <= glyphs.0 {
+            return None;
+        }
+        let start = shaped.glyphs.get(glyphs.0)?.cluster as usize;
+        let end = shaped
+            .glyphs
+            .get(trim.0)
+            .map_or(shaped.text.len(), |glyph| glyph.cluster as usize);
+        Some(Rc::new(
+            self.fonts.shape(style, shaped.text.get(start..end)?),
+        ))
+    }
+
     /// The min-content and max-content widths of a run of inline content.
     pub(crate) fn inline_min_max(&self, key: (NodeId, usize), children: &[NodeId]) -> (Lu, Lu) {
         let items = self.items(key, children);
         let measure = |avail: Lu| {
             let mut atomics = HashMap::new();
-            let lines = self.break_lines(&items, avail, &mut atomics, avail, None);
+            let lines = self.break_lines(
+                &items,
+                avail,
+                &mut atomics,
+                avail,
+                None,
+                true,
+                ((0, 0), &[]),
+            );
             lines
                 .iter()
                 .map(|line| match line.block {
@@ -530,7 +597,10 @@ impl Layout<'_> {
                         let (min, max) = self.min_max(node);
                         if avail.0 == 0 { min } else { max }
                     }
-                    None => self.line_width(&items, line, &atomics, Lu::ZERO),
+                    None => {
+                        let reshaped = self.reshape_line_end(&items, line, true);
+                        self.line_width(&items, line, &atomics, Lu::ZERO, reshaped.as_ref())
+                    }
                 })
                 .fold(Lu::ZERO, Lu::max)
         };
@@ -551,29 +621,100 @@ impl Layout<'_> {
         let block_style = Rc::clone(&frag.style);
         let strut_metrics = self.fonts.metrics(&block_style);
         let mut atomics: HashMap<usize, Laid> = HashMap::new();
-        let mut lines = self.break_lines(&items, content_w, &mut atomics, content_w, pct_h);
+        let mut lines = self.break_lines(
+            &items,
+            content_w,
+            &mut atomics,
+            content_w,
+            pct_h,
+            true,
+            ((0, 0), &[]),
+        );
 
-        if block_style.text_wrap_style == TextWrapStyle::Balance
-            && lines.len() > 1
-            && lines.len() <= 10
-        {
-            // Find the narrowest width that still needs no more lines.
-            let count = lines.len();
-            let (mut low, mut high) = (Lu::ZERO, content_w);
-            while high.0 - low.0 > 64 {
-                let middle = Lu((low.0 + high.0) / 2);
-                let attempt = self.break_lines(&items, middle, &mut atomics, content_w, pct_h);
-                let fits = attempt.len() <= count
-                    && attempt
-                        .iter()
-                        .all(|line| self.line_width(&items, line, &atomics, content_w) <= middle);
-                if fits {
-                    high = middle;
+        // Chrome balances a paragraph line by line: for each line it bisects the width at
+        // which the rest of the text still needs no more lines, then breaks one line there.
+        if block_style.text_wrap_style == TextWrapStyle::Balance && lines.len() > 1 {
+            const MAX_LINES: usize = 6;
+            let mut balanced: Vec<Line> = Vec::new();
+            let mut start: ((usize, usize), Vec<usize>) = ((0, 0), Vec::new());
+            let mut rest = lines;
+            loop {
+                let count = rest.len();
+                let plain =
+                    count < 2 || count > MAX_LINES || rest.iter().any(|line| line.block.is_some());
+                let width = if plain {
+                    content_w
                 } else {
-                    low = middle;
+                    let sum: Lu = rest
+                        .iter()
+                        .map(|line| self.line_width(&items, line, &atomics, content_w, None))
+                        .sum();
+                    let average = sum / count as i32;
+                    let (mut low, mut high) =
+                        (Lu::from_f32_round(average.to_f32() * 0.8), content_w);
+                    while low + Lu::px(1) < high {
+                        let middle = Lu((low.0 + high.0) / 2);
+                        // While bisecting, the space after each line has to fit as well.
+                        let attempt = self.break_lines(
+                            &items,
+                            middle,
+                            &mut atomics,
+                            content_w,
+                            pct_h,
+                            false,
+                            (start.0, &start.1),
+                        );
+                        if attempt.len() <= count {
+                            high = middle;
+                        } else {
+                            low = middle;
+                        }
+                    }
+                    high
+                };
+                let mut broken = self.break_lines(
+                    &items,
+                    width,
+                    &mut atomics,
+                    content_w,
+                    pct_h,
+                    true,
+                    (start.0, &start.1),
+                );
+                if broken.is_empty() {
+                    break;
+                }
+                let line = broken.remove(0);
+                let Some(next) = line.next else {
+                    balanced.push(line);
+                    break;
+                };
+                let mut open = line.open.clone();
+                for piece in &line.pieces {
+                    match piece {
+                        Piece::Open(item) => open.push(*item),
+                        Piece::Close(_) => {
+                            open.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                balanced.push(line);
+                start = (next, open);
+                rest = self.break_lines(
+                    &items,
+                    content_w,
+                    &mut atomics,
+                    content_w,
+                    pct_h,
+                    true,
+                    (start.0, &start.1),
+                );
+                if rest.is_empty() {
+                    break;
                 }
             }
-            lines = self.break_lines(&items, high, &mut atomics, content_w, pct_h);
+            lines = balanced;
         }
 
         let first_child = frag.children.len();
@@ -626,7 +767,12 @@ impl Layout<'_> {
                 }
                 continue;
             }
-            let width = self.line_width(&items, line, &atomics, content_w);
+            let start_aligned = matches!(
+                block_style.text_align,
+                TextAlign::Start | TextAlign::Left | TextAlign::Justify
+            );
+            let reshaped = self.reshape_line_end(&items, line, start_aligned);
+            let width = self.line_width(&items, line, &atomics, content_w, reshaped.as_ref());
             let free = content_w - width;
             let offset = match block_style.text_align {
                 TextAlign::Center | TextAlign::WebkitCenter => (free / 2).clamp_min_zero(),
@@ -640,6 +786,7 @@ impl Layout<'_> {
                 &block_style,
                 &strut_metrics,
                 content_w,
+                reshaped,
             );
             let line_origin = (origin.0 + offset, origin.1 + y);
             for fragment in placed.fragments {
@@ -678,6 +825,7 @@ impl Layout<'_> {
         block_style: &Rc<ComputedStyle>,
         strut_metrics: &FontMetrics,
         content_w: Lu,
+        reshaped: Option<Rc<ShapedText>>,
     ) -> Placed {
         struct OpenBox {
             item: Option<usize>,
@@ -919,6 +1067,10 @@ impl Layout<'_> {
                     };
                     let hangs = Some(index) == last_text && !content_after;
                     let (end, used) = if hangs { *trim } else { (glyphs.1, *width) };
+                    let (shaped, glyphs, end, used) = match reshaped.as_ref().filter(|_| hangs) {
+                        Some(reshaped) => (reshaped, (0, 0), reshaped.glyphs.len(), reshaped.width),
+                        None => (shaped, *glyphs, end, used),
+                    };
                     let advance = Lu::from_f32_ceil(used);
                     if end > glyphs.0 {
                         let shift = stack[stack.len() - 1].shift;
