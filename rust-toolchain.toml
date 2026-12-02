@@ -1,0 +1,6 @@
+# The Rust that builds and checks this project, on every machine and in CI. A newer clippy
+# brings new lints, which fail the build under `-D warnings`, so moving to a newer Rust is
+# done here on purpose: change the version, fix what it reports, and commit both together.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]
