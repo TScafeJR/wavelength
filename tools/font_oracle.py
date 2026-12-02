@@ -23,11 +23,14 @@ The fonts in tests/data/fonts were converted from WOFF2 with
     f = TTFont(path); f.flavor = None; f.save(out)
 
 Line formats (fields separated by tabs):
-    C  font  weight:coord ...          normalised wght coordinate, 2.14 fixed
-    A  font  instance  advance ...     HarfBuzz advance of every glyph
-    U  font  instance  advance ...     fontTools unrounded advance of every glyph
-    O  font  instance  glyph  M x y L x y Q cx cy x y Z ...
-    S  font  instance  features  codepoints(hex)  glyph:cluster:advance[:dx:dy] ...
+    C  font  weight:coord,...          normalised wght coordinate, 2.14 fixed
+    A  font  instance  advance,...     HarfBuzz advance of every glyph
+    U  font  instance  advance,...     fontTools unrounded advance of every glyph
+    O  font  instance  glyph  M,x,y,L,x,y,Q,cx,cy,x,y,Z,...
+    S  font  instance  features  codepoints(hex),...  glyph:cluster:advance[:dx:dy],...
+Values within a field are separated by commas, not spaces, because long runs of
+digits with only spaces between look like card numbers to tools that scan for
+personal data.
 An instance is "-" for the font's defaults or axis settings like "wght=600".
 A font is a key of FONTS below, or a path with an optional #N.
 """
@@ -92,17 +95,17 @@ def path_tokens(font, glyph):
     tokens = []
     for op, pts in pen.value:
         if op == "moveTo":
-            tokens.append(f"M {num(pts[0][0])} {num(pts[0][1])}")
+            tokens.append(f"M,{num(pts[0][0])},{num(pts[0][1])}")
         elif op == "lineTo":
-            tokens.append(f"L {num(pts[0][0])} {num(pts[0][1])}")
+            tokens.append(f"L,{num(pts[0][0])},{num(pts[0][1])}")
         elif op == "qCurveTo":
             assert len(pts) == 2, pts
-            tokens.append("Q " + " ".join(num(v) for p in pts for v in p))
+            tokens.append("Q," + ",".join(num(v) for p in pts for v in p))
         elif op == "closePath":
             tokens.append("Z")
         else:
             raise SystemExit(f"unexpected pen op {op}")
-    return " ".join(tokens)
+    return ",".join(tokens)
 
 
 def emit(out, key, path, index, shaped, outlined, strings, full):
@@ -119,11 +122,11 @@ def emit(out, key, path, index, shaped, outlined, strings, full):
         font.set_variations(instance)
         font.scale = (upem, upem)
         advances = [font.get_glyph_h_advance(g) for g in range(face.glyph_count)]
-        out.write(f"A\t{key}\t{label(instance)}\t{' '.join(map(str, advances))}\n")
+        out.write(f"A\t{key}\t{label(instance)}\t{','.join(map(str, advances))}\n")
         if instance and has_glyf:
             glyphs = tt.getGlyphSet(location=instance)
             unrounded = [num(glyphs[name].width) for name in order]
-            out.write(f"U\t{key}\t{label(instance)}\t{' '.join(unrounded)}\n")
+            out.write(f"U\t{key}\t{label(instance)}\t{','.join(unrounded)}\n")
         if has_glyf:
             for glyph in range(0, face.glyph_count, 1 if full else 12):
                 out.write(f"O\t{key}\t{label(instance)}\t{glyph}\t{path_tokens(font, glyph)}\n")
@@ -150,8 +153,8 @@ def emit(out, key, path, index, shaped, outlined, strings, full):
                     + (f":{num(p.x_offset / SCALE)}:{num(p.y_offset / SCALE)}" if p.x_offset or p.y_offset else "")
                     for i, p in zip(buf.glyph_infos or [], buf.glyph_positions or [])
                 ]
-                codes = " ".join(f"{ord(c):x}" for c in text)
-                out.write(f"S\t{key}\t{label(instance)}\t{feature_label}\t{codes}\t{' '.join(glyphs)}\n")
+                codes = ",".join(f"{ord(c):x}" for c in text)
+                out.write(f"S\t{key}\t{label(instance)}\t{feature_label}\t{codes}\t{','.join(glyphs)}\n")
 
 
 def normalised_weights(out, key, path):
@@ -164,7 +167,7 @@ def normalised_weights(out, key, path):
             font.set_variations({"wght": value})
             coord = round(font.get_var_coords_normalized()[0] * 16384)
             pairs.append(f"{num(value)}:{coord}")
-    out.write(f"C\t{key}\t{' '.join(pairs)}\n")
+    out.write(f"C\t{key}\t{','.join(pairs)}\n")
 
 
 def main():

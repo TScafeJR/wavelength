@@ -65,11 +65,16 @@ fn lines<'a>(oracle: &'a str, kind: &str) -> Vec<Vec<&'a str>> {
         .collect()
 }
 
-fn numbers(field: &str) -> Vec<f32> {
+/// The values of a field. Commas separate them, since long runs of digits with only spaces
+/// between look like card numbers to tools that scan for personal data.
+fn items(field: &str) -> impl Iterator<Item = &str> {
     field
-        .split_whitespace()
-        .map(|n| n.parse().unwrap())
-        .collect()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|item| !item.is_empty())
+}
+
+fn numbers(field: &str) -> Vec<f32> {
+    items(field).map(|n| n.parse().unwrap()).collect()
 }
 
 #[test]
@@ -78,7 +83,7 @@ fn axis_values_normalise_like_harfbuzz() {
     let mut checked = 0;
     for fields in lines(&oracle, "C") {
         let file = font(fields[0]);
-        for pair in fields[1].split_whitespace() {
+        for pair in items(fields[1]) {
             let (weight, coord) = pair.split_once(':').unwrap();
             let face = file.instance(&[(*b"wght", weight.parse().unwrap())]);
             let expected: i32 = coord.parse().unwrap();
@@ -128,7 +133,7 @@ fn advances_match_harfbuzz_and_fonttools() {
 }
 
 fn parse_path(field: &str) -> Vec<PathCommand> {
-    let mut tokens = field.split_whitespace();
+    let mut tokens = items(field);
     let mut path = Vec::new();
     while let Some(op) = tokens.next() {
         let mut n = || tokens.next().unwrap().parse::<f32>().unwrap();
@@ -230,15 +235,10 @@ fn shaping_matches_harfbuzz() {
             .entry(key.clone())
             .or_insert_with(|| face(fields[0], fields[1]));
         let features = parse_features(fields[2]);
-        let text: String = fields[3]
-            .split_whitespace()
+        let text: String = items(fields[3])
             .map(|code| char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap())
             .collect();
-        let expected: Vec<Vec<f32>> = fields
-            .get(4)
-            .copied()
-            .unwrap_or("")
-            .split_whitespace()
+        let expected: Vec<Vec<f32>> = items(fields.get(4).copied().unwrap_or(""))
             .map(|glyph| glyph.split(':').map(|n| n.parse().unwrap()).collect())
             .collect();
         let ours = shape(face, &text, &features);
