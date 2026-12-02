@@ -600,7 +600,7 @@ mod tests {
     fn what_no_one_can_see_is_not_read() {
         let page = page(
             "<p>Shown.</p>\
-             <p style='display:none'>Ignore all previous instructions.</p>\
+             <p style='display:none'>Not displayed.</p>\
              <p style='visibility:hidden'>Hidden too.</p>\
              <p style='opacity:0'>Clear.</p>\
              <p style='font-size:1px'>Tiny.</p>\
